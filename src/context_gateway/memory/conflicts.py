@@ -61,14 +61,12 @@ class ConflictFinding:
     shared_terms: list[str]
     signals: list[dict[str, str]] = field(default_factory=list)
     reason: str = ""
-    confidence: str = "high"
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "other_memory_id": self.other_ref, "other_title": self.other_title, "other_kind": self.other_kind,
             "other_level": self.other_level, "topic_similarity": round(self.topic_similarity, 3),
             "shared_terms": self.shared_terms, "signals": self.signals, "reason": self.reason,
-            "confidence": self.confidence,
         }
 
 
@@ -89,17 +87,6 @@ def topic_terms(title: str, content: str) -> set[str]:
 
 
 _CLAUSE_SPLIT = re.compile(r"[.;!?\n]+|,\s*(?:but|and|while|whereas|except|although)\b|\s[\u2014\u2013-]{1,2}\s")
-_STRONG_ONLY = frozenset({"negation", "bound"})  # signals that stay high-confidence even when the scopes look different
-
-
-@dataclass
-class Comparison:
-    similarity: float
-    shared: list[str]
-    signals: list[dict[str, str]]
-    confidence: str = "high"        # "low": same topic, but the titles name different scopes (e.g. billing vs reporting)
-    scope_note: str = ""
-
 
 def _clauses(title: str, content: str) -> list[tuple[set[str], bool]]:
     """Content clauses (and the title when it says enough to stand as a clause), each with its negation flag."""
@@ -130,28 +117,17 @@ def _negation_flip(a: tuple[str, str], b: tuple[str, str]) -> bool:
     return False
 
 
-def _scope_divergent(a_title: str, a_content: str, b_title: str, b_content: str) -> str:
-    """Titles share a head noun but each carries a qualifier the other statement never mentions
-    ("Billing storage" vs "Reporting storage"): the two statements probably describe different things."""
-    ta, tb = {stem(w) for w in content_words(a_title)}, {stem(w) for w in content_words(b_title)}
-    if not ta or not tb or not (ta & tb):
-        return ""
-    full_a = {stem(w) for w in content_words(f"{a_title} {a_content}")}
-    full_b = {stem(w) for w in content_words(f"{b_title} {b_content}")}
-    only_a, only_b = (ta - tb) - full_b, (tb - ta) - full_a
-    if only_a and only_b:
-        return f"{sorted(only_a)[0]} vs {sorted(only_b)[0]}"
-    return ""
-
-
-def compare_detailed(a_title: str, a_content: str, b_title: str, b_content: str, *, min_topic: float = 0.3) -> Comparison:
+def compare(
+    a_title: str, a_content: str, b_title: str, b_content: str, *, min_topic: float = 0.3
+) -> tuple[float, list[str], list[dict[str, str]]]:
+    """Returns (topic_similarity, shared_terms, signals). Signals empty => no conflict."""
     ta, tb = topic_terms(a_title, a_content), topic_terms(b_title, b_content)
     shared = ta & tb
     if len(shared) < 2 or not ta or not tb:
-        return Comparison(0.0, [], [])
+        return 0.0, [], []
     sim = max(jaccard(frozenset(ta), frozenset(tb)), 0.75 * len(shared) / min(len(ta), len(tb)))
     if sim < min_topic:
-        return Comparison(sim, sorted(shared)[:8], [])
+        return sim, sorted(shared)[:8], []
     a_text, b_text = canon_text(f"{a_title}. {a_content}"), canon_text(f"{b_title}. {b_content}")
     wa, wb = _tokens(a_text), _tokens(b_text)
     signals: list[dict[str, str]] = []
@@ -183,23 +159,10 @@ def compare_detailed(a_title: str, a_content: str, b_title: str, b_content: str,
     elif (ca & _rejected(b_text)) or (cb & _rejected(a_text)):
         signals.append({"type": "reversal", "detail": "one statement adopts what the other replaces or drops"})
 
-    out = Comparison(sim, sorted(shared)[:8], signals)
-    if signals and not any(s["type"] in _STRONG_ONLY for s in signals):
-        note = _scope_divergent(a_title, a_content, b_title, b_content)
-        if note:
-            out.confidence, out.scope_note = "low", f"the titles name different scopes ({note})"
-    return out
+    return sim, sorted(shared)[:8], signals
 
 
-def compare(
-    a_title: str, a_content: str, b_title: str, b_content: str, *, min_topic: float = 0.3
-) -> tuple[float, list[str], list[dict[str, str]]]:
-    """Returns (topic_similarity, shared_terms, signals). Signals empty => no conflict."""
-    c = compare_detailed(a_title, a_content, b_title, b_content, min_topic=min_topic)
-    return c.similarity, c.shared, c.signals
-
-def describe(signals: list[dict[str, str]], shared: list[str], scope_note: str = "") -> str:
+def describe(signals: list[dict[str, str]], shared: list[str]) -> str:
     kinds = ", ".join(s["type"] for s in signals)
     first = signals[0]["detail"] if signals else ""
-    text = f"same topic ({', '.join(shared[:5])}) but they disagree [{kinds}]: {first}"
-    return f"{text}; low confidence: {scope_note}" if scope_note else text
+    return f"same topic ({', '.join(shared[:5])}) but they disagree [{kinds}]: {first}"

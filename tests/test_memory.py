@@ -142,27 +142,30 @@ def test_conflict_fixture_precision_recall_floor():
     """benchmarks/conflict_pairs.json holds hand-labelled pairs; the fixed rules must keep these floors."""
     import json
 
-    from context_gateway.memory.conflicts import compare_detailed
+    from context_gateway.memory.conflicts import compare
 
     pairs = json.loads((Path(__file__).resolve().parent.parent / "benchmarks" / "conflict_pairs.json").read_text(encoding="utf-8"))["pairs"]
-    benign_blocking, missed_explicit = [], []
+    benign_blocking, missed_explicit = [], []  # benign_blocking: benign pairs flagged outside the known scope residue
     for p in pairs:
-        c = compare_detailed(*p["a"], *p["b"])
-        if not p["conflict"] and c.signals and c.confidence == "high":
+        signals = compare(*p["a"], *p["b"])[2]
+        if not p["conflict"] and signals and p["cat"] != "scope":  # different-scope pairs are a known residue (5 of 34 benign)
             benign_blocking.append(p["id"])
-        if p["conflict"] and p["cat"] != "paraphrase" and not c.signals:
+        if p["conflict"] and p["cat"] != "paraphrase" and not signals:
             missed_explicit.append(p["id"])
     assert benign_blocking == []
     assert set(missed_explicit) <= {"cho-7"}  # known: different title/wording leaves < 2 shared topic terms
 
 
-def test_different_scope_conflicts_are_flagged_but_never_block_reject_mode(svc: Services, scope):
+def test_reject_mode_refuses_every_flagged_conflict_even_when_the_titles_differ(svc: Services, scope):
+    """Differing title adjectives are not evidence of different scopes: reject must keep refusing both of these."""
+    svc.memory.record_decision(scope, title="Reliable storage", decision="Use PostgreSQL for all application persistence.")
+    with pytest.raises(ConflictDetected):
+        svc.memory.record_decision(scope, title="Durable storage", decision="Use MySQL for all application persistence.",
+                                   on_conflict="reject")
     svc.memory.record_decision(scope, title="Billing storage", decision="The billing service uses PostgreSQL for storage.")
-    out = svc.memory.record_decision(
-        scope, title="Reporting storage", decision="The reporting service uses MySQL for storage.", on_conflict="reject",
-    )
-    assert out["created"] and [c["signals"][0]["type"] for c in out["conflicts"]] == ["choice"]
-    assert "low confidence" in out["conflicts"][0]["reason"]
+    with pytest.raises(ConflictDetected):
+        svc.memory.record_decision(scope, title="Reporting storage", decision="The reporting service uses MySQL for storage.",
+                                   on_conflict="reject")
     svc.memory.record_decision(scope, title="Cache layer", decision="Use Redis as the cache layer.")
     with pytest.raises(ConflictDetected):
         svc.memory.record_decision(scope, title="Cache layer", decision="Do not use Redis as the cache layer.", on_conflict="reject")

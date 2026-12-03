@@ -25,7 +25,7 @@ from ..security.secrets import SecretScanner
 from ..storage.scope import ProjectScope
 from ..tokens.counter import TokenCounter
 from ..util import content_words, iso, jdumps, jloads, new_id, now, sha256_text
-from .conflicts import ConflictFinding, compare_detailed, describe
+from .conflicts import ConflictFinding, compare, describe
 from .types import (
     DEFAULT_CONFIDENCE,
     DEFAULT_IMPORTANCE,
@@ -163,13 +163,12 @@ class MemoryEngine:
         for r in rows:
             if r["ref"] in exclude:
                 continue
-            c = compare_detailed(title, content, r["title"], r["content"], min_topic=self.cfg.conflict_topic_overlap)
-            if c.signals:
+            sim, shared, signals = compare(title, content, r["title"], r["content"], min_topic=self.cfg.conflict_topic_overlap)
+            if signals:
                 out.append(ConflictFinding(
-                    r["ref"], r["title"], r["kind"], int(r["level"]), c.similarity, c.shared, c.signals,
-                    describe(c.signals, c.shared, c.scope_note), c.confidence,
+                    r["ref"], r["title"], r["kind"], int(r["level"]), sim, shared, signals, describe(signals, shared)
                 ))
-        out.sort(key=lambda f: (f.confidence != "high", -len(f.signals), -f.topic_similarity))
+        out.sort(key=lambda f: (-len(f.signals), -f.topic_similarity))
         return out
 
     def _record_conflicts(self, scope: ProjectScope, ref: str, findings: list[ConflictFinding]) -> list[dict[str, Any]]:
@@ -347,12 +346,11 @@ class MemoryEngine:
         findings: list[ConflictFinding] = []
         if on_conflict != "ignore" and kind in self.cfg.conflict_kinds:
             findings = self._detect(scope, title, content, exclude={supersedes} if supersedes else set())
-            blocking = [f for f in findings if f.confidence == "high"]  # low confidence (different scopes) is flagged, never blocks
-            if blocking and on_conflict == "reject":
+            if findings and on_conflict == "reject":
                 raise ConflictDetected(
-                    f"this memory appears to conflict with {len(blocking)} existing memory(ies); nothing was stored",
+                    f"this memory appears to conflict with {len(findings)} existing memory(ies); nothing was stored",
                     hint="resolve it: pass supersedes=<memory_id> to replace the old one, or use on_conflict='flag' to store both and record the conflict",
-                    details={"conflicts": [f.as_dict() for f in blocking]},
+                    details={"conflicts": [f.as_dict() for f in findings]},
                 )
 
         chash = sha256_text(text)
@@ -611,12 +609,11 @@ class MemoryEngine:
         findings: list[ConflictFinding] = []
         if substantive and on_conflict != "ignore" and new_kind in self.cfg.conflict_kinds:
             findings = self._detect(scope, new_title, new_content, exclude={ref})
-            blocking = [f for f in findings if f.confidence == "high"]
-            if blocking and on_conflict == "reject":
+            if findings and on_conflict == "reject":
                 raise ConflictDetected(
-                    f"the updated text appears to conflict with {len(blocking)} existing memory(ies); nothing was changed",
+                    f"the updated text appears to conflict with {len(findings)} existing memory(ies); nothing was changed",
                     hint="use supersedes via memory_create/project_record_decision, or on_conflict='flag'",
-                    details={"conflicts": [f.as_dict() for f in blocking]},
+                    details={"conflicts": [f.as_dict() for f in findings]},
                 )
         text = f"{new_title}\n{new_content}"
         chash = sha256_text(text)
