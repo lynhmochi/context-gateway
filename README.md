@@ -232,9 +232,10 @@ versioned migrations; `context-gateway backup` / `restore` (restore with the ser
 * stdio transport only; no authentication (the server trusts its local client). Tested only with `mcp` 2.3.x.
 * The query cache is per process (a measured cross-process cache could save only 36 ms of a 1.14 s one-shot CLI
   search, so none exists); the file watcher's index-run count for a burst depends on timing (a 200-file burst took
-  1 run; a single write is searchable after about 0.45 s at the 0.3 s debounce); junction protection was
-  exercised on Windows only. A backup restored on another machine keeps its recorded roots and reports missing ones
-  as `stale_roots`; moving a project needs an explicit `--remap ID=PATH`, which clears its file index until you run
+  1 run; a single write is searchable after about 0.45 s at the 0.3 s debounce); the suite also passes on Linux
+  (container, non-root) including the symlink-escape test, while Windows covers junctions only because creating
+  symlinks needs a privilege; macOS was not run. A backup restored on another machine keeps its recorded roots and
+  reports missing ones as `stale_roots`; moving a project needs an explicit `--remap ID=PATH`, which clears its file index until you run
   `index` (memories are kept) or pass `--reindex` to rebuild exactly the remapped projects in the same command.
   Nothing is relocated or guessed automatically.
 * Model output tokens cannot be observed by an MCP server; only client-reported figures are accepted.
