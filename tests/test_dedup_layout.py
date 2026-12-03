@@ -1,10 +1,13 @@
-"""Brace-language dedup: only layout-only copies are dropped; any content, case, literal or line-break change is kept."""
+"""Brace languages get no layout-insensitive dedup: a reformatted copy is kept (and may be flagged similar_but_different).
+
+Spelling is observable by code outside the chunk (Function.prototype.toString, C# CallerArgumentExpression, C `#x`
+stringification, __LINE__/line!/CallerLineNumber), so no token-equality rule was found that is safe without a
+per-language semantic oracle. Every pair below must therefore survive DupIndex as not-a-copy."""
 
 from __future__ import annotations
 
 import pytest
 
-from context_gateway.assembly.bracekey import brace_token_key
 from context_gateway.assembly.dedup import DupIndex
 
 
@@ -22,7 +25,10 @@ C = '#define F(x) x\nint f(int a) {\n    return a / 2; /* half */\n}\n'
 JAVA = 'class A {\n  String s = """\n      a  b\n      """;\n  int f() { return 1; }\n}\n'
 CS = 'class A {\n  string s = @"a  b";\n  int F() { return 1; }\n}\n'
 KT = 'fun f(a: Int): Int {\n    return a + 1\n}\n'
+STR = "#define STR(x) #x\nconst char *s = STR(a + b);\n"
+ASSERTS = "#include <assert.h>\nvoid f(void) {\n  assert(x);\n\n  assert(y);\n}\n"
 
+# formatting-only variants: deliberately NOT dropped (see the module docstring)
 SAME_LAYOUT = [
     ("javascript", JS, 'function f(a,b){\n\tif (a>b) { return a+b; }\n\treturn "x  y";\n}'),
     ("javascript", JS, '\n\nfunction f( a , b ) {\r\n        if(a > b){return a +b;}\n\n\n    return "x  y";   \n}\n\n'),
@@ -35,6 +41,13 @@ SAME_LAYOUT = [
     ("java", JAVA, 'class A {\n    String s = """\n      a  b\n      """;\n    int f() {return 1;}\n}\n'),
     ("csharp", CS, 'class A {\n    string s = @"a  b";\n    int F() { return 1; }\n}'),
     ("kotlin", KT, "fun f(a:Int):Int {\n  return a+1\n}"),
+    # C `#x` collapses runs of blanks, but the macro may come from an include, so even this is kept
+    ("c", STR, STR.replace("STR(a + b)", "STR(a  +  b)")),
+    ("c", STR, STR.replace("STR(a + b)", "STR (a + b)")),
+    ("c", "int f(int a) {\n  return a*2;\n}\n", "int f(int a){\n\treturn a  *  2;\n}\n"),
+    ("csharp", "var n = a+b;\nF(a + b);\n", "var   n = a + b;\nF(a  +  b);\n"),
+    ("rust", "let n=a+b;\nlet m = f!(a + b);\n", "let n = a + b;\nlet m = f!(a  +  b);\n"),
+    ("javascript", "const a = 1;\n\nconst b = 2;\n", "const a = 1;\n\n\n\nconst b = 2;\n"),
 ]
 
 CONTENT_CHANGES = [
@@ -81,13 +94,37 @@ CONTENT_CHANGES = [
     ("kotlin", 'val s = "a ${f(" x")}"\n', 'val s = "a ${f("x")}"\n'),
     ("kotlin", KT, KT.replace("a + 1", "a + 2")),
     ("kotlin", KT, KT.replace("fun f", "Fun f")),
+    # reproduced with real runtimes: Node `f.toString()` returns the exact source text, C# CallerArgumentExpression
+    # yields "a + b" vs "a  +  b" and CallerLineNumber counts blank lines, C `#x` keeps spelling
+    ("javascript", "function f(){ return f.toString(); }", "function f(){return f.toString();}"),
+    ("csharp", "var s = Cap(a + b);\n", "var s = Cap(a  +  b);\n"),
+    ("csharp", "var l = Line();\n\nvar m = Line();\n", "var l = Line();\nvar m = Line();\n"),
+    # C/C++: `#x` stringifies the argument text, and a macro from an include cannot be ruled out
+    ("c", STR, STR.replace("STR(a + b)", "STR(a+b)")),
+    ("cpp", STR, STR.replace("STR(a + b)", "STR(a+ b)")),
+    ("c", STR, STR.replace("STR(a + b)", "STR((a + b))")),
+    ("c", STR, STR.replace("STR(a + b)", "STR((a)+ (b))")),
+    # C/C++: `__LINE__` (directly or via assert/logging macros) counts blank lines
+    ("c", ASSERTS, ASSERTS.replace("\n\n", "\n\n\n")),
+    ("cpp", ASSERTS, ASSERTS.replace("\n\n", "\n")),
+    ("c", "int l = __LINE__;\n\nint m = 1;\n", "int l = __LINE__;\nint m = 1;\n"),
+    # explicit source-location constructs make blank lines significant in other languages too
+    ("csharp", "void F([CallerLineNumber] int n = 0) {}\n\nint x;\n", "void F([CallerLineNumber] int n = 0) {}\nint x;\n"),
+    ("csharp", "#line 10\nint x;\n\nint y;\n", "#line 10\nint x;\nint y;\n"),
+    ("rust", "let n = line!();\n\nlet m = 1;\n", "let n = line!();\nlet m = 1;\n"),
+    ("javascript", "const l = __LINE__;\n\nconst m = 1;\n", "const l = __LINE__;\nconst m = 1;\n"),
+    # source-text capture: `[CallerArgumentExpression]` in C#, `stringify!` in Rust
+    ("csharp", "Debug.Assert(a+b > 0);\n", "Debug.Assert(a + b > 0);\n"),
+    ("rust", "let s = stringify!(a+b);\n", "let s = stringify!(a + b);\n"),
+    ("rust", "let s = m![a+b];\n", "let s = m![a + b];\n"),
+    ("rust", "let s = m!{a+b};\n", "let s = m!{a + b};\n"),
 ]
 
 
 @pytest.mark.parametrize("language,base,variant", SAME_LAYOUT)
-def test_layout_only_variants_are_dropped(language, base, variant):
-    assert brace_token_key(base, language) is not None
-    assert kind(base, variant, language) == "near_duplicate"
+def test_layout_only_variants_are_kept_not_equated(language, base, variant):
+    assert base != variant
+    assert kind(base, variant, language) in (None, "similar_but_different")
 
 
 @pytest.mark.parametrize("language,base,variant", CONTENT_CHANGES)
@@ -104,28 +141,10 @@ def test_languages_without_a_lexer_keep_indentation_and_spacing_variants(languag
     assert kind("a b\n", "a  b\n", language) in (None, "similar_but_different")
 
 
-def test_unknown_constructs_return_no_key_instead_of_guessing():
-    for language, text in [
-        ("javascript", 'const s = "unterminated;\n'),
-        ("javascript", "const r = /x y;\n"),
-        ("javascript", "const e = <A b={1} />;\n"),
-        ("javascript", "const t = `a ${`b`} c`;\n"),
-        ("c", 'char *s = R"(a)";\n'),
-        ("go", "func f() {\n"),
-        ("go", "}\n"),
-        ("rust", "let a = \"x;\n"),
-        ("java", 'String s = """\nunterminated\n'),
-        ("csharp", 'var s = $"{a}";\n'),
-        ("kotlin", 'val s = "${a("b")}"\n'),
-        ("c", "int a\u00a0= 1;\n"),
-    ]:
-        assert brace_token_key(text, language) is None, (language, text)
+def test_exact_and_outer_whitespace_copies_are_still_dropped_in_brace_languages():
+    assert kind(JS, JS, "javascript") == "exact_duplicate"
+    assert kind(JS, "\n\n" + JS.replace("\n", "\r\n").rstrip() + "\n\n", "javascript") == "normalized_duplicate"
 
-
-def test_division_is_not_mistaken_for_a_regex_but_keeps_its_operands():
-    assert kind("const h = (a + b) / 2;\n", "const h = (a+b)/2;\n", "javascript") == "near_duplicate"
-    assert kind("const h = (a + b) / 2;\n", "const h = (a + b) / 3;\n", "javascript") in (None, "similar_but_different")
-    assert kind("x = a[1] / b;\n", "x=a[1]/b;\n", "typescript") == "near_duplicate"
 
 PROSE_PAIRS = [  # whitespace changes the meaning (markdown rendering or plain-text layout), so none may be dropped
     ("Use `a  b` as the key.\n", "Use `a b` as the key.\n"),
