@@ -1,0 +1,193 @@
+"""EmbeddingService: provider + per-project embedding cache + vector backend, with graceful degradation."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from ..config import Settings
+from ..errors import EmbeddingUnavailable
+from ..log import get_logger
+from ..storage.db import Database
+from ..storage.scope import ProjectScope
+from ..util import now
+from .base import EmbeddingProvider, pack
+from .providers import build_provider
+from .vectors import BruteForceBackend, VectorBackend
+
+log = get_logger("embeddings")
+_COOLDOWN_S = 30.0  # after a provider failure, do not retry (and wait on timeouts) for this long
+
+
+@dataclass
+class EmbedBatch:
+    vectors: dict[str, bytes] = field(default_factory=dict)  # content_hash -> packed float32
+    dim: int = 0
+    cache_hits: int = 0
+    computed: int = 0
+    warning: str | None = None
+
+
+class EmbeddingService:
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        provider: EmbeddingProvider | None = None,
+        backend: VectorBackend | None = None,
+    ):
+        self.settings = settings
+        self.db = db
+        self.provider = provider or build_provider(settings.embedding)
+        self.backend = backend or BruteForceBackend()
+        self._failed_until = 0.0
+        self._last_error: str | None = None
+
+    # ------------------------------------------------------------------ availability
+    @property
+    def model_key(self) -> str:
+        return self.provider.model_key
+
+    def availability(self) -> tuple[bool, str | None]:
+        if time.monotonic() < self._failed_until:
+            return False, self._last_error
+        st = self.provider.check()
+        if not st.available:
+            self._last_error = st.reason
+        return st.available, st.reason
+
+    def _record_failure(self, reason: str) -> None:
+        self._failed_until = time.monotonic() + _COOLDOWN_S
+        self._last_error = reason
+        log.warning("embedding provider unavailable: %s", reason)
+
+    def status(self) -> dict[str, Any]:
+        ok, reason = self.availability()
+        return {
+            "provider": self.provider.name,
+            "model_key": self.provider.model_key,
+            "available": ok,
+            "reason": reason,
+            "vector_backend": self.backend.name,
+            "quality": "approximate (feature hashing, no synonyms)" if self.provider.name == "hashing"
+            else ("neural embeddings" if ok else "unavailable"),
+        }
+
+    # ------------------------------------------------------------------ indexing side
+    def _cache_get(self, scope: ProjectScope, hashes: list[str]) -> dict[str, bytes]:
+        found: dict[str, bytes] = {}
+        mk = self.provider.model_key
+        for i in range(0, len(hashes), 400):
+            part = hashes[i : i + 400]
+            marks = ",".join(f":h{j}" for j in range(len(part)))
+            params: dict[str, Any] = {f"h{j}": h for j, h in enumerate(part)}
+            params["mk"] = mk
+            for r in scope.query(
+                "SELECT content_hash, vec FROM embedding_cache WHERE project_id = :project_id AND model_key = :mk "
+                f"AND content_hash IN ({marks})",
+                params,
+            ):
+                found[r["content_hash"]] = bytes(r["vec"])
+        return found
+
+    def embed(self, scope: ProjectScope, items: list[tuple[str, str]]) -> EmbedBatch:
+        """items: (content_hash, text). Never raises for provider problems; returns a batch with a warning."""
+        batch = EmbedBatch()
+        if not items:
+            return batch
+        unique: dict[str, str] = {}
+        for h, t in items:
+            unique.setdefault(h, t)
+        use_cache = self.settings.embedding.cache_enabled
+        cached = self._cache_get(scope, list(unique)) if use_cache else {}
+        batch.vectors.update(cached)
+        batch.cache_hits = len(cached)
+        missing = [(h, t) for h, t in unique.items() if h not in cached]
+        if missing:
+            ok, reason = self.availability()
+            if not ok:
+                batch.warning = f"embedding provider unavailable ({reason}); semantic search degraded to lexical"
+            else:
+                try:
+                    bs = self.settings.embedding.batch_size
+                    fresh: list[tuple[str, bytes]] = []
+                    for i in range(0, len(missing), bs):
+                        part = missing[i : i + bs]
+                        for (h, _), vec in zip(part, self.provider.embed([t for _, t in part], "document"), strict=True):
+                            fresh.append((h, pack(vec)))
+                            batch.dim = len(vec)
+                    for h, blob in fresh:
+                        batch.vectors[h] = blob
+                    batch.computed = len(fresh)
+                    if use_cache and fresh:
+                        scope.executemany(
+                            "INSERT OR REPLACE INTO embedding_cache (project_id, model_key, content_hash, dim, vec, last_used) "
+                            "VALUES (:project_id, :mk, :h, :dim, :vec, :t)",
+                            [{"mk": self.provider.model_key, "h": h, "dim": batch.dim, "vec": b, "t": now()} for h, b in fresh],
+                        )
+                except EmbeddingUnavailable as exc:
+                    self._record_failure(str(exc))
+                    batch.warning = f"embedding provider unavailable ({exc}); semantic search degraded to lexical"
+        if batch.vectors and not batch.dim:
+            batch.dim = len(next(iter(batch.vectors.values()))) // 4
+        return batch
+
+    def store(self, scope: ProjectScope, owner_type: str, rows: list[tuple[int, str]], batch: EmbedBatch) -> None:
+        out = [(oid, h, batch.vectors[h], batch.dim) for oid, h in rows if h in batch.vectors]
+        if out:
+            self.backend.upsert(scope, owner_type, self.provider.model_key, out)
+
+    def delete_owners(self, scope: ProjectScope, owner_type: str, owner_ids: list[int]) -> None:
+        self.backend.delete(scope, owner_type, owner_ids)
+
+    def backfill(self, scope: ProjectScope, limit: int = 5000) -> int:
+        """Embed chunks that have no vector for the active model (provider came back / model changed)."""
+        ok, _ = self.availability()
+        if not ok:
+            return 0
+        mk = self.provider.model_key
+        rows = scope.query(
+            "SELECT c.id, c.content_hash, c.content FROM chunks c WHERE c.project_id = :project_id AND NOT EXISTS "
+            "(SELECT 1 FROM vectors v WHERE v.project_id = :project_id AND v.owner_type = 'chunk' "
+            "AND v.owner_id = c.id AND v.model_key = :mk) LIMIT :lim",
+            {"mk": mk, "lim": limit},
+        )
+        stale = scope.scalar(
+            "SELECT COUNT(*) FROM vectors WHERE project_id = :project_id AND model_key != :mk", {"mk": mk}, default=0
+        )
+        if not rows and not stale:
+            return 0
+        batch = self.embed(scope, [(r["content_hash"], r["content"]) for r in rows]) if rows else EmbedBatch()
+        if rows and batch.vectors:
+            with scope.transaction():
+                self.store(scope, "chunk", [(int(r["id"]), r["content_hash"]) for r in rows], batch)
+        if stale and (not rows or batch.vectors):
+            scope.execute("DELETE FROM vectors WHERE project_id = :project_id AND model_key != :mk", {"mk": mk})
+        if batch.vectors:
+            scope.bump_data_version()
+        return len(batch.vectors)
+
+    # ------------------------------------------------------------------ query side
+    def embed_query(self, text: str) -> tuple[list[float] | None, str | None]:
+        ok, reason = self.availability()
+        if not ok:
+            return None, f"semantic search unavailable ({reason}); using lexical retrieval only"
+        try:
+            return self.provider.embed([text], "query")[0], None
+        except EmbeddingUnavailable as exc:
+            self._record_failure(str(exc))
+            return None, f"semantic search unavailable ({exc}); using lexical retrieval only"
+
+    def search(
+        self,
+        scope: ProjectScope,
+        query_vec: list[float],
+        owner_type: str = "chunk",
+        top_k: int = 40,
+        allowed: set[int] | None = None,
+    ) -> list[tuple[int, float]]:
+        return self.backend.search(scope, owner_type, self.provider.model_key, query_vec, top_k, allowed)
+
+    def vector_count(self, scope: ProjectScope, owner_type: str = "chunk") -> int:
+        return self.backend.count(scope, owner_type, self.provider.model_key)

@@ -1,0 +1,370 @@
+"""Code intelligence over the index: symbol lookup, references, related files, repository map.
+
+Honest scope: everything here is derived from the gateway's own index (stdlib `ast` for Python, regex extraction
+for other languages) plus text matching. Reference finding is TEXT-BASED, not semantic: it cannot distinguish two
+unrelated symbols that share a name. An LSP adapter (see code/lsp.py) is the intended upgrade path."""
+
+from __future__ import annotations
+
+import posixpath
+import re
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from ..config import Settings
+from ..errors import InvalidInput, NotFound
+from ..security.untrusted import detect_injection, wrap_untrusted
+from ..storage.scope import ProjectScope
+from ..tokens.counter import TokenCounter
+from ..util import split_identifier
+from .source import SourceReader
+
+_IDENT = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_IMPORT_LINE = re.compile(r"^\s*(?:from\s+\S+\s+import\b|import\b|(?:const|let|var)\s+.*=\s*require\(|use\s|using\s|#include\b|require\b)")
+_COMMENT_LINE = re.compile(r"^\s*(?:#|//|\*|/\*|--|\"\"\"|''')")
+_KIND_RANK = {"class": 0, "interface": 0, "struct": 0, "enum": 0, "trait": 0, "function": 1, "method": 1, "type": 2}
+_TEST_RE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]+$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$", re.I)
+
+
+def _like_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _prefix_clause(prefix: str | None, params: dict[str, Any], col: str = "s.path") -> str:
+    if not prefix:
+        return ""
+    p = prefix.replace("\\", "/").lstrip("./").rstrip("/")
+    params["pp_exact"] = p
+    params["pp_like"] = _like_escape(p) + "/%"
+    return f" AND ({col} = :pp_exact OR {col} LIKE :pp_like ESCAPE '\\')"
+
+
+def is_test_path(path: str) -> bool:
+    return bool(_TEST_RE.search(path))
+
+
+class CodeIntel:
+    def __init__(self, settings: Settings, tokens: TokenCounter, reader: SourceReader):
+        self.settings = settings
+        self.tokens = tokens
+        self.reader = reader
+
+    # ------------------------------------------------------------------ symbols
+    def symbol_lookup(
+        self,
+        scope: ProjectScope,
+        root: Path,
+        name: str,
+        *,
+        kind: str | None = None,
+        path_prefix: str | None = None,
+        language: str | None = None,
+        include_body: bool = False,
+        limit: int = 10,
+        max_body_tokens: int = 800,
+    ) -> dict[str, Any]:
+        name = (name or "").strip()
+        if not name or len(name) > 200:
+            raise InvalidInput("name must be a non-empty symbol name (<= 200 chars)")
+        limit = max(1, min(limit, 50))
+        params: dict[str, Any] = {}
+        filt = _prefix_clause(path_prefix, params)
+        if kind:
+            filt += " AND y.kind = :kind"
+            params["kind"] = kind.lower()
+        if language:
+            filt += " AND y.language = :lang"
+            params["lang"] = language.lower()
+        cols = (
+            "y.id AS yid, y.name, y.qualified_name, y.kind, y.start_line, y.end_line, y.signature, y.parent, y.doc, "
+            "y.language, y.source_id, s.path"
+        )
+        base = f"SELECT {cols} FROM symbols y JOIN sources s ON s.id = y.source_id AND s.project_id = y.project_id WHERE y.project_id = :project_id"
+        found: dict[int, tuple[float, str, Any]] = {}  # yid -> (rank, match, row)
+
+        def add(rows, rank: float, match: str) -> None:
+            for r in rows:
+                found.setdefault(int(r["yid"]), (rank, match, r))
+
+        last = name.split(".")[-1]
+        add(scope.query(f"{base}{filt} AND (y.name = :n COLLATE NOCASE OR y.qualified_name = :q COLLATE NOCASE) LIMIT 200",
+                        {**params, "n": last, "q": name}), 0, "exact")
+        if len(found) < limit:
+            add(scope.query(f"{base}{filt} AND y.name LIKE :pre ESCAPE '\\' LIMIT 100", {**params, "pre": _like_escape(last) + "%"}), 1, "prefix")
+        if len(found) < limit:
+            add(scope.query(f"{base}{filt} AND y.name LIKE :con ESCAPE '\\' LIMIT 100", {**params, "con": "%" + _like_escape(last) + "%"}), 2, "contains")
+        qparts = set(split_identifier(last))
+        if len(found) < limit and qparts:
+            like_parts = " OR ".join(f"y.name LIKE :p{i} ESCAPE '\\'" for i in range(len(qparts)))
+            pparams = {f"p{i}": "%" + _like_escape(p) + "%" for i, p in enumerate(sorted(qparts))}
+            for r in scope.query(f"{base}{filt} AND ({like_parts}) LIMIT 300", {**params, **pparams}):
+                parts = set(split_identifier(r["name"]))
+                overlap = len(qparts & parts)
+                if overlap / len(qparts) >= 0.5 and int(r["yid"]) not in found:
+                    found[int(r["yid"])] = (3 - overlap / len(qparts | parts), "fuzzy", r)  # better overlap sorts first
+
+        ordered = sorted(found.values(), key=lambda t: (t[0], _KIND_RANK.get(t[2]["kind"], 3), t[2]["path"], t[2]["start_line"]))
+        total = len(ordered)
+        results = []
+        for rank, match, r in ordered[:limit]:
+            entry: dict[str, Any] = {
+                "name": r["name"], "qualified_name": r["qualified_name"], "kind": r["kind"], "match": match,
+                "path": r["path"], "start_line": r["start_line"], "end_line": r["end_line"],
+                "location": f"{r['path']}:{r['start_line']}-{r['end_line']}", "language": r["language"],
+                "signature": r["signature"], "parent": r["parent"],
+                "doc": (r["doc"] or "").strip().splitlines()[0][:200] if r["doc"] else None,
+            }
+            ref = scope.scalar(
+                "SELECT ref FROM chunks WHERE project_id = :project_id AND source_id = :sid AND start_line <= :a AND end_line >= :a ORDER BY ordinal LIMIT 1",
+                {"sid": r["source_id"], "a": r["start_line"]},
+            )
+            if ref:
+                entry["item_id"] = ref
+            if include_body:
+                sl = self.reader.read_lines(scope, root, r["path"], r["start_line"], r["end_line"], max_tokens=max_body_tokens)
+                body = sl.content
+                if self.settings.security.wrap_untrusted:
+                    body = wrap_untrusted(body, item_id=entry.get("item_id", r["qualified_name"]), source=entry["location"],
+                                          kind="code", suspicious=bool(detect_injection(sl.content)))
+                entry.update({"body": body, "body_tokens": sl.token_count, "freshness": sl.freshness})
+                if sl.truncated:
+                    entry["body_truncated"] = True
+            results.append(entry)
+        return {
+            "query": name, "results": results, "total_matches": total, "returned": len(results),
+            "truncated": total > len(results),
+            "note": "" if results else "no symbol matched; symbols are extracted per language (python via ast, others via regex)",
+        }
+
+    # ------------------------------------------------------------------ references
+    def find_references(
+        self,
+        scope: ProjectScope,
+        symbol: str,
+        *,
+        path_prefix: str | None = None,
+        limit: int = 50,
+        include_tests: bool = True,
+    ) -> dict[str, Any]:
+        symbol = (symbol or "").strip().split(".")[-1]
+        if not _IDENT.match(symbol):
+            raise InvalidInput("symbol must be an identifier (letters, digits, _ or $)")
+        limit = max(1, min(limit, 500))
+        params: dict[str, Any] = {}
+        filt = _prefix_clause(path_prefix, params)
+        pattern = re.compile(rf"(?<![\w$]){re.escape(symbol)}(?![\w$])")
+        call_re = re.compile(rf"(?<![\w$]){re.escape(symbol)}\s*\(")
+        chunk_rows = scope.query(
+            "SELECT c.start_line, c.content, s.path, s.id AS sid FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid "
+            "JOIN sources s ON s.id = c.source_id AND s.project_id = c.project_id "
+            f"WHERE chunks_fts MATCH :q AND c.project_id = :project_id{filt} ORDER BY s.path, c.start_line LIMIT 400",
+            {"q": f'"{symbol}"', **params},
+        )
+        defs = {
+            (r["path"], int(r["start_line"]))
+            for r in scope.query(
+                "SELECT s.path, y.start_line FROM symbols y JOIN sources s ON s.id = y.source_id AND s.project_id = y.project_id "
+                "WHERE y.project_id = :project_id AND y.name = :n",
+                {"n": symbol},
+            )
+        }
+        refs: list[dict[str, Any]] = []
+        seen: set[tuple[str, int]] = set()
+        for r in chunk_rows:
+            if not include_tests and is_test_path(r["path"]):
+                continue
+            for i, line in enumerate(r["content"].split("\n")):
+                if not pattern.search(line):
+                    continue
+                ln = int(r["start_line"]) + i
+                if (r["path"], ln) in seen:
+                    continue
+                seen.add((r["path"], ln))
+                if (r["path"], ln) in defs:
+                    typ = "definition"
+                elif _IMPORT_LINE.match(line):
+                    typ = "import"
+                elif _COMMENT_LINE.match(line):
+                    typ = "comment"
+                elif call_re.search(line):
+                    typ = "call"
+                else:
+                    typ = "reference"
+                refs.append({"path": r["path"], "line": ln, "type": typ, "text": line.strip()[:200],
+                             "is_test": is_test_path(r["path"])})
+        order = {"definition": 0, "import": 1, "call": 2, "reference": 3, "comment": 4}
+        refs.sort(key=lambda x: (order[x["type"]], x["is_test"], x["path"], x["line"]))
+        by_type: dict[str, int] = defaultdict(int)
+        for x in refs:
+            by_type[x["type"]] += 1
+        files = sorted({x["path"] for x in refs})
+        return {
+            "symbol": symbol, "references": refs[:limit], "total": len(refs), "returned": min(len(refs), limit),
+            "truncated": len(refs) > limit, "by_type": dict(by_type), "files": files[:100],
+            "method": "text-based (word-boundary match over indexed chunks); not a semantic/type-aware analysis",
+            "note": "" if refs else "no references found in the indexed sources",
+        }
+
+    # ------------------------------------------------------------------ related files
+    def related_files(
+        self, scope: ProjectScope, path: str, *, limit: int = 15, changed_paths: set[str] | None = None
+    ) -> dict[str, Any]:
+        rel = path.replace("\\", "/").lstrip("./")
+        me = scope.query_one(
+            "SELECT id, path, language FROM sources WHERE project_id = :project_id AND path = :p AND status = 'indexed'", {"p": rel}
+        )
+        if me is None:
+            raise NotFound(f"{rel!r} is not an indexed source", hint="check the path or re-index the project")
+        sid = int(me["id"])
+
+        def imports_of(s: int) -> list[int]:
+            return [int(r["t"]) for r in scope.query(
+                "SELECT DISTINCT target_source_id AS t FROM deps WHERE project_id = :project_id AND source_id = :s AND target_source_id IS NOT NULL", {"s": s})]
+
+        def importers_of(s: int) -> list[int]:
+            return [int(r["t"]) for r in scope.query(
+                "SELECT DISTINCT source_id AS t FROM deps WHERE project_id = :project_id AND target_source_id = :s", {"s": s})]
+
+        paths: dict[int, str] = {}
+        score: dict[int, float] = {}
+        reasons: dict[int, list[str]] = defaultdict(list)
+
+        def bump(i: int, sc: float, why: str) -> None:
+            if i == sid:
+                return
+            if sc > score.get(i, 0.0):
+                score[i] = sc
+            if why not in reasons[i]:
+                reasons[i].append(why)
+
+        first_out, first_in = imports_of(sid), importers_of(sid)
+        for i in first_out:
+            bump(i, 1.0, "imported by this file")
+        for i in first_in:
+            bump(i, 0.9, "imports this file")
+        for hop in first_out:
+            for i in imports_of(hop):
+                bump(i, 0.5, "2 hops: imported via a direct dependency")
+            for i in importers_of(hop):
+                bump(i, 0.35, "shares a dependency with this file")
+        for hop in first_in:
+            for i in importers_of(hop):
+                bump(i, 0.5, "2 hops: imports a file that imports this one")
+
+        stem_name = posixpath.splitext(posixpath.basename(rel))[0]
+        core = re.sub(r"^test_|_test$|\.(test|spec)$", "", stem_name, flags=re.I)
+        for r in scope.query(
+            "SELECT id, path FROM sources WHERE project_id = :project_id AND status = 'indexed' AND "
+            "(path LIKE :a ESCAPE '\\' OR path LIKE :b ESCAPE '\\')",
+            {"a": "%/" + _like_escape(core) + "%", "b": _like_escape(core) + "%"},
+        ):
+            other = r["path"]
+            o_stem = posixpath.splitext(posixpath.basename(other))[0]
+            o_core = re.sub(r"^test_|_test$|\.(test|spec)$", "", o_stem, flags=re.I)
+            if o_core.lower() == core.lower() and is_test_path(other) != is_test_path(rel):
+                bump(int(r["id"]), 0.8, "test file for this module" if is_test_path(other) else "module under test")
+
+        folder = posixpath.dirname(rel)
+        for r in scope.query(
+            "SELECT id FROM sources WHERE project_id = :project_id AND status = 'indexed' AND path LIKE :d ESCAPE '\\' LIMIT 40",
+            {"d": (_like_escape(folder) + "/" if folder else "") + "%"},
+        ):
+            i = int(r["id"])
+            p = scope.scalar("SELECT path FROM sources WHERE project_id = :project_id AND id = :i", {"i": i})
+            if posixpath.dirname(p) == folder:
+                bump(i, 0.2, "same directory")
+
+        out = []
+        for i, sc in sorted(score.items(), key=lambda kv: -kv[1])[: max(1, min(limit, 100))]:
+            row = scope.query_one(
+                "SELECT path, language, token_count FROM sources WHERE project_id = :project_id AND id = :i", {"i": i}
+            )
+            if row is None:
+                continue
+            paths[i] = row["path"]
+            out.append({
+                "path": row["path"], "language": row["language"], "relation_score": round(sc, 2),
+                "reasons": reasons[i], "token_estimate": int(row["token_count"]),
+                **({"changed": row["path"] in changed_paths} if changed_paths is not None else {}),
+            })
+        return {"path": rel, "related": out, "total_candidates": len(score),
+                "method": "import graph (resolved imports), test-name pairing, directory proximity"}
+
+    # ------------------------------------------------------------------ repository map
+    def repository_map(
+        self,
+        scope: ProjectScope,
+        *,
+        max_tokens: int = 2000,
+        path_prefix: str | None = None,
+        changed_paths: set[str] | None = None,
+    ) -> dict[str, Any]:
+        max_tokens = max(200, min(max_tokens, 50_000))
+        params: dict[str, Any] = {}
+        filt = _prefix_clause(path_prefix, params)
+        rows = scope.query(
+            "SELECT s.id, s.path, s.language, s.line_count, s.token_count, "
+            "(SELECT COUNT(*) FROM deps d WHERE d.project_id = s.project_id AND d.target_source_id = s.id) AS indeg "
+            f"FROM sources s WHERE s.project_id = :project_id AND s.status = 'indexed'{filt}",
+            params,
+        )
+        sym_rows = scope.query(
+            "SELECT y.source_id AS sid, y.name, y.kind FROM symbols y WHERE y.project_id = :project_id AND y.parent IS NULL "
+            "AND y.kind IN ('class','function','interface','struct','enum','trait','type') ORDER BY y.start_line"
+        )
+        syms: dict[int, list[str]] = defaultdict(list)
+        for r in sorted(sym_rows, key=lambda r: _KIND_RANK.get(r["kind"], 3)):
+            if len(syms[int(r["sid"])]) < 4:
+                syms[int(r["sid"])].append(r["name"])
+
+        def rank(r) -> float:
+            changed = 5.0 if changed_paths and r["path"] in changed_paths else 0.0
+            depth_pen = 0.1 * r["path"].count("/")
+            test_pen = 0.5 if is_test_path(r["path"]) else 0.0
+            return changed + r["indeg"] + 0.05 * len(syms.get(int(r["id"]), [])) - depth_pen - test_pen
+
+        def line_for(r) -> str:
+            bits = [f"{r['language'] or 'text'}", f"{r['line_count']}L"]
+            if r["indeg"]:
+                bits.append(f"used by {r['indeg']}")
+            if changed_paths and r["path"] in changed_paths:
+                bits.append("CHANGED")
+            names = ", ".join(syms.get(int(r["id"]), []))
+            return f"{posixpath.basename(r['path'])} [{' '.join(bits)}]" + (f" {names}" if names else "")
+
+        ranked = sorted(rows, key=lambda r: (-rank(r), r["path"]))
+        header_cost = 40
+        budget = max_tokens - header_cost
+        chosen: list[Any] = []
+        used = 0
+        for r in ranked:
+            cost = self.tokens.count(line_for(r)) + 2 + r["path"].count("/")
+            if used + cost > budget:
+                break
+            chosen.append(r)
+            used += cost
+        chosen.sort(key=lambda r: r["path"])
+        lines: list[str] = []
+        last_dirs: list[str] = []
+        for r in chosen:
+            parts = r["path"].split("/")
+            dirs = parts[:-1]
+            common = 0
+            while common < min(len(dirs), len(last_dirs)) and dirs[common] == last_dirs[common]:
+                common += 1
+            for depth in range(common, len(dirs)):
+                lines.append("  " * depth + dirs[depth] + "/")
+            last_dirs = dirs
+            lines.append("  " * len(dirs) + line_for(r))
+        omitted = len(rows) - len(chosen)
+        if omitted > 0:
+            lines.append(f"... {omitted} more indexed files not shown (raise max_tokens or narrow path_prefix)")
+        text = "\n".join(lines)
+        if self.settings.security.wrap_untrusted:
+            text = wrap_untrusted(text, item_id="repository-map", source=path_prefix or ".", kind="repository-map")
+        return {
+            "map": text, "files_total": len(rows), "files_shown": len(chosen), "files_omitted": max(0, omitted),
+            "token_estimate": self.tokens.count(text), "max_tokens": max_tokens, "token_method": self.tokens.label,
+            "ranking": "git-changed first, then import in-degree (most depended-on files), shallower paths, non-tests",
+        }

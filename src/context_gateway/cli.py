@@ -170,6 +170,38 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_search(args: argparse.Namespace) -> int:
+    from .server.common import build_filters
+    from .server.tools_context import search_response
+
+    svc, _ = _services(args)
+    try:
+        pid = resolve_project(svc, args.project)
+        filters, warns = build_filters(
+            svc, pid, path_prefix=args.path, languages=args.lang, kinds=args.kind,
+            changed_only=args.changed, modified_after=args.since,
+        )
+        resp = svc.search(pid, args.query, limit=args.limit, filters=filters, mode=args.mode)
+        out = search_response(svc, pid, args.query, resp, args.stage, None, warns).model_dump()
+    finally:
+        svc.close()
+    lines = [f"{out['count']} result(s) for {args.query!r} [mode={out['mode']}, confidence={out['confidence']}, "
+             f"{out['latency_ms']}ms, {out['tokens_returned']} tokens ({out['token_method'].split()[0].lower()})]"]
+    for it in out["results"]:
+        lines.append(f"  {it['relevance_score']:.2f}  {it['location']}  ({it['kind']}, ~{it.get('full_chunk_tokens', it['token_estimate'])} tok)")
+        lines.append(f"        why: {it['retrieval_reason']}")
+        if it.get("summary"):
+            lines.append(f"        {it['summary']}")
+        if it.get("content"):
+            lines.extend("        | " + ln for ln in it["content"].splitlines()[:30])
+    for w in out["warnings"]:
+        lines.append(f"  warning: {w}")
+    for n in out["notes"]:
+        lines.append(f"  note: {n}")
+    _out(args, out, "\n".join(lines))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="context-gateway", description="Token-aware context gateway (MCP server + CLI).")
     p.add_argument("--version", action="version", version=f"context-gateway {__version__}")
@@ -197,6 +229,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--project-id")
     s.add_argument("--index", action="store_true", help="with --register-cwd: index on start")
     s.set_defaults(fn=cmd_serve)
+
+    s = sub.add_parser("search", help="search the project (hybrid keyword + semantic)")
+    s.add_argument("query")
+    s.add_argument("--project")
+    s.add_argument("--stage", choices=["index", "summary", "chunk"], default="summary")
+    s.add_argument("--limit", type=int, default=10)
+    s.add_argument("--mode", choices=["hybrid", "lexical", "semantic"], default="hybrid")
+    s.add_argument("--path", help="only files under this path prefix")
+    s.add_argument("--lang", action="append", help="language filter (repeatable)")
+    s.add_argument("--kind", action="append", choices=["code", "doc", "config"], help="source kind filter (repeatable)")
+    s.add_argument("--changed", action="store_true", help="only git-changed files")
+    s.add_argument("--since", help="only sources modified after this ISO date")
+    s.set_defaults(fn=cmd_search)
 
     s = sub.add_parser("doctor", help="diagnose installation, database, tokenizer and embedding provider")
     s.set_defaults(fn=cmd_doctor)

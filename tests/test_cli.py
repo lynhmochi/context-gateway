@@ -38,7 +38,14 @@ def test_init_index_stats_doctor(cli_ws: Path, capsys):
     st = json.loads(out)
     assert code == 0 and st["index"]["chunks"] > 0
     code, out = run(capsys, "doctor")
-    assert code == 0 and "[OK" in out and "0 failed" in out
+    assert code == 0 and "[OK" in out and "0 failed" in out and "embeddings" in out
+    code, out = run(capsys, "--json", "search", "calculate invoice total", "--stage", "chunk", "--limit", "3")
+    res = json.loads(out)
+    assert code == 0 and res["results"][0]["location"].startswith("app/billing.py") and "content" in res["results"][0]
+    code, out = run(capsys, "search", "xqzvbn flurp")
+    assert code == 0 and out.startswith("0 result(s)")
+    code, out = run(capsys, "search", "login", "--kind", "code", "--path", "tests")
+    assert code == 0 and "tests/test_auth.py" in out and "app/auth.py" not in out
 
 
 def test_index_without_project_is_a_clear_error(tmp_path: Path, monkeypatch, capsys):

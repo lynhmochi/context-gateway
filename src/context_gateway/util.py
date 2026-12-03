@@ -96,6 +96,19 @@ def content_words(text: str) -> list[str]:
     return [w for w in words(text) if w not in STOPWORDS and len(w) > 1]
 
 
+_SUFFIXES = ("ations", "ation", "ingly", "ings", "ing", "edly", "ied", "ies", "ed", "es", "ly", "s")
+
+
+def stem(tok: str) -> str:
+    """Very light suffix stripper (not Porter); used for approximate matching only."""
+    if len(tok) <= 4:
+        return tok
+    for suf in _SUFFIXES:
+        if tok.endswith(suf) and len(tok) - len(suf) >= 3:
+            return tok[: -len(suf)]
+    return tok
+
+
 def normalize_text(text: str) -> str:
     """Whitespace/case/punctuation-insensitive form used for normalized-hash dedup."""
     return " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())

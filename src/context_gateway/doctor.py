@@ -45,6 +45,13 @@ def run_doctor(svc: Services) -> list[dict[str, str]]:
     out.append(_check("vector-consistency", "ok" if not orphan_vec else "fail", f"{orphan_vec} orphaned vectors"))
     running = svc.db.scalar("SELECT count(*) FROM index_runs WHERE status IN ('running','interrupted')", default=0)
     out.append(_check("index-runs", "ok" if not running else "warn", f"{running} running/interrupted run(s); the next index run resumes and repairs"))
+    emb = svc.embeddings.status()
+    if emb["available"]:
+        sev = "ok" if emb["provider"] != "hashing" else "warn"
+        out.append(_check("embeddings", sev, f"{emb['provider']} ({emb['model_key']}): {emb['quality']}; vector backend {emb['vector_backend']}"))
+    else:
+        out.append(_check("embeddings", "warn", f"{emb['provider']} unavailable: {emb['reason']}. Search falls back to lexical (keyword) only"))
+    out.append(_check("lsp", "ok", f"adapter '{svc.lsp.name}' (interface only; reference finding is text-based)"))
     for hook in getattr(svc, "doctor_hooks", []):
         out.extend(hook(svc))
     return out

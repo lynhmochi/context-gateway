@@ -28,7 +28,7 @@ class StorageSettings(_Section):
 class EmbeddingSettings(_Section):
     provider: Literal["hashing", "sentence-transformers", "openai-compatible", "none"] = "hashing"
     model: str | None = None  # provider-specific model name
-    dim: int = Field(256, ge=16, le=4096)  # hashing embedder dimensionality
+    dim: int = Field(512, ge=16, le=4096)  # hashing embedder dimensionality
     base_url: str | None = None  # openai-compatible endpoint, e.g. http://localhost:11434/v1
     api_key_env: str = "OPENAI_API_KEY"
     batch_size: int = Field(32, ge=1, le=512)
@@ -168,7 +168,7 @@ def _coerce_env(raw: str) -> Any:
     low = s.lower()
     if low in ("true", "false"):
         return low == "true"
-    if low in ("null", "none", "~"):
+    if low in ("null", "~"):
         return None
     if s[:1] in "[{":
         try:

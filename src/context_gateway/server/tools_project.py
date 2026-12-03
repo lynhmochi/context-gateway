@@ -8,9 +8,8 @@ from pydantic import Field
 
 from ..indexing.indexer import IndexReport
 from ..services import Services
+from .common import PID
 from .runtime import gateway_tool
-
-PID = Annotated[str, Field(description="Project id returned by project_register.", min_length=1, max_length=64)]
 
 
 def report_summary(r: IndexReport) -> dict[str, Any]:
