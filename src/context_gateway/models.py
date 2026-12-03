@@ -82,3 +82,84 @@ class RepoMapOut(Out):
     token_method: str
     ranking: str
     warnings: list[str] = Field(default_factory=list)
+
+
+class AssembleOut(Out):
+    package_id: str = Field(description="Receipt id; pass it in previous_context_ids of a later call to skip what was already delivered.")
+    project_id: str
+    profile: str
+    status: str = Field(description="ok | over_budget (required content alone exceeds the budget) | empty (nothing relevant found)")
+    text: str | None = Field(default=None, description="The ready-to-use context package (omitted when output='structured').")
+    sections: list[dict[str, Any]] | None = Field(default=None, description="Structured items per section (when output is 'structured' or 'both').")
+    budget: dict[str, Any]
+    receipt: dict[str, Any]
+    omitted: list[dict[str, Any]] = Field(default_factory=list)
+    omitted_count: int = 0
+    deduplicated: dict[str, Any] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+    timing: dict[str, Any] = Field(default_factory=dict)
+
+
+class DiffOut(Out):
+    project_id: str
+    package_id: str
+    compared_with: str
+    mode: str
+    package_created_at: str | None = None
+    changed: bool
+    added: list[dict[str, Any]]
+    removed: list[dict[str, Any]]
+    updated: list[dict[str, Any]]
+    unchanged_count: int
+    unchanged: list[str] = Field(default_factory=list)
+    update_tokens: int
+    token_method: str
+    hint: str = ""
+
+
+class ExplainOut(Out):
+    project_id: str
+    package_id: str | None = None
+    explanation: dict[str, Any] = Field(default_factory=dict)
+    item: dict[str, Any] | None = None
+    recent_packages: list[dict[str, Any]] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class TokenEstimateOut(Out):
+    project_id: str | None = None
+    items: list[dict[str, Any]]
+    total_tokens: int
+    token_method: str
+    is_estimate: bool = True
+    note: str
+
+
+class BudgetCheckOut(Out):
+    project_id: str
+    token_budget: int
+    usable_budget: int
+    headroom: int
+    total_tokens: int
+    fits: bool
+    remaining: int
+    utilization: float
+    categories: dict[str, Any] = Field(default_factory=dict)
+    items: list[dict[str, Any]] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
+    token_method: str
+    note: str
+
+
+class DedupOut(Out):
+    project_id: str
+    unique: list[dict[str, Any]]
+    duplicates: list[dict[str, Any]]
+    similar_but_different: list[dict[str, Any]]
+    already_supplied: list[dict[str, Any]]
+    tokens_before: int
+    tokens_after: int
+    tokens_saved: int
+    token_method: str
+    warnings: list[str] = Field(default_factory=list)

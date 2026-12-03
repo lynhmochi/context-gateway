@@ -202,6 +202,32 @@ def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_assemble(args: argparse.Namespace) -> int:
+    from .assembly.engine import AssembleRequest
+    from .server.tools_assembly import assemble_response
+
+    svc, _ = _services(args)
+    try:
+        pid = resolve_project(svc, args.project)
+        req = AssembleRequest(
+            task=args.task, role=args.role, profile=args.profile, budget=args.budget,
+            previous_context_ids=args.previous or [], required_constraints=args.constraint or [],
+            path_prefix=args.path,
+        )
+        res = svc.assemble(pid, req)
+        out = assemble_response(svc, res, "both" if args.json else "text").model_dump()
+    finally:
+        svc.close()
+    b = out["budget"]
+    footer = [
+        f"[{out['status']} · {b['used']}/{b['usable']} usable tokens of {b['requested']} (ESTIMATE) · "
+        f"{out['omitted_count']} omitted · receipt {out['package_id']}]"
+    ]
+    footer += [f"warning: {w}" for w in out["warnings"]] + [f"note: {n}" for n in out["notes"]]
+    _out(args, out, out["text"] + "\n" + "\n".join(footer))
+    return 0 if out["status"] != "over_budget" else 3
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="context-gateway", description="Token-aware context gateway (MCP server + CLI).")
     p.add_argument("--version", action="version", version=f"context-gateway {__version__}")
@@ -243,6 +269,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--since", help="only sources modified after this ISO date")
     s.set_defaults(fn=cmd_search)
 
+    s = sub.add_parser("assemble", help="build a token-budgeted context package for a task (what context_assemble returns)")
+    s.add_argument("task")
+    s.add_argument("--project")
+    s.add_argument("--profile", default="general")
+    s.add_argument("--budget", type=int, help="total token budget (default from config)")
+    s.add_argument("--role")
+    s.add_argument("--path", help="restrict retrieval to this path prefix")
+    s.add_argument("--previous", action="append", help="package id / item id already delivered (repeatable)")
+    s.add_argument("--constraint", action="append", help="required constraint, kept verbatim (repeatable)")
+    s.set_defaults(fn=cmd_assemble)
+
     s = sub.add_parser("doctor", help="diagnose installation, database, tokenizer and embedding provider")
     s.set_defaults(fn=cmd_doctor)
 
@@ -252,9 +289,19 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _utf8_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, ValueError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "fn", None) is not cmd_serve:
+        _utf8_streams()
     try:
         return int(args.fn(args))
     except GatewayError as exc:

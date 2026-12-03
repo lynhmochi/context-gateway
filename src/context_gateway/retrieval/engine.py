@@ -83,7 +83,9 @@ class RetrievalEngine:
         limit: int | None = None,
         filters: Filters | None = None,
         mode: str = "hybrid",
+        weights: dict[str, float] | None = None,
     ) -> SearchResponse:
+        """`weights` optionally overrides weight_lexical/semantic/recency/metadata for this call (profile tuning)."""
         t0 = time.perf_counter()
         cfg = self.settings.retrieval
         if not isinstance(query, str) or not query.strip():
@@ -94,18 +96,21 @@ class RetrievalEngine:
         limit = max(1, min(limit or cfg.default_limit, cfg.max_limit))
         filters = filters or Filters()
         avail, _ = self.embeddings.availability()
-        key = (scope.project_id, scope.data_version(), query, limit, mode, filters.key(), self.embeddings.model_key, avail)
+        wkey = tuple(sorted((weights or {}).items()))
+        key = (scope.project_id, scope.data_version(), query, limit, mode, filters.key(), self.embeddings.model_key, avail, wkey)
         cached = self._cache_get(key)
         if cached is not None:
             self.cache_hits += 1
             return self._copy(cached, cache_hit=True, latency_ms=(time.perf_counter() - t0) * 1000)
         self.cache_misses += 1
-        resp = self._search_uncached(scope, query, limit, filters, mode)
+        resp = self._search_uncached(scope, query, limit, filters, mode, weights)
         resp.latency_ms = (time.perf_counter() - t0) * 1000
         self._cache_put(key, self._copy(resp))
         return resp
 
-    def _search_uncached(self, scope: ProjectScope, query: str, limit: int, filters: Filters, mode: str) -> SearchResponse:
+    def _search_uncached(
+        self, scope: ProjectScope, query: str, limit: int, filters: Filters, mode: str, weights: dict[str, float] | None = None
+    ) -> SearchResponse:
         cfg = self.settings.retrieval
         fts_query, terms = build_fts_query(query)
         pool = max(limit * cfg.candidate_multiplier, 20)
@@ -156,7 +161,7 @@ class RetrievalEngine:
             effective = "hybrid" if (sem_used and lex_present) else "semantic" if sem_used else "lexical"
             if sem_used and not lex_present:
                 effective = "semantic"
-            self._score(cands, terms, query, sem_used)
+            self._score(cands, terms, query, sem_used, weights)
             cands = [c for c in cands if c.score >= _MIN_FINAL_SCORE]
             cands.sort(key=lambda c: (-c.score, c.path or "", c.start_line or 0))
         items = cands[:limit]
@@ -178,10 +183,16 @@ class RetrievalEngine:
         )
 
     # ------------------------------------------------------------------ scoring
-    def _score(self, cands: list[Candidate], terms: list[str], query: str, sem_used: bool) -> None:
+    def _score(
+        self, cands: list[Candidate], terms: list[str], query: str, sem_used: bool, weights: dict[str, float] | None = None
+    ) -> None:
         cfg = self.settings.retrieval
         prov = self.embeddings.provider
-        w_lex, w_sem, w_rec, w_meta = cfg.weight_lexical, cfg.weight_semantic, cfg.weight_recency, cfg.weight_metadata
+        w = weights or {}
+        w_lex = w.get("weight_lexical", cfg.weight_lexical)
+        w_sem = w.get("weight_semantic", cfg.weight_semantic)
+        w_rec = w.get("weight_recency", cfg.weight_recency)
+        w_meta = w.get("weight_metadata", cfg.weight_metadata)
         if not sem_used:  # provider unavailable: lexical takes over the semantic share
             w_lex, w_sem = w_lex + w_sem, 0.0
         max_lex = max((c.lexical for c in cands), default=0.0) or 1.0

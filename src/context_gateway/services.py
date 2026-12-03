@@ -6,6 +6,8 @@ import dataclasses
 from pathlib import Path
 from typing import Any
 
+from .assembly.engine import AssembleRequest, AssembleResult, AssemblyEngine
+from .assembly.receipts import ReceiptStore
 from .code.intel import CodeIntel
 from .code.lsp import LspAdapter, NullLspAdapter
 from .code.source import SourceReader
@@ -54,6 +56,8 @@ class Services:
         self.reader = SourceReader(settings, self.tokens, self.secrets, self.guard)
         self.intel = CodeIntel(settings, self.tokens, self.reader)
         self.lsp: LspAdapter = lsp or NullLspAdapter()
+        self.receipts = ReceiptStore()
+        self.assembly = AssemblyEngine(settings, self.retrieval, self.tokens, self.receipts, self.intel)
 
     def scope(self, project_id: str) -> ProjectScope:
         return self.projects.scope(project_id)
@@ -117,6 +121,9 @@ class Services:
         merged.sort(key=lambda c: -c.score)
         cap = max(1, min(limit or self.settings.retrieval.default_limit, self.settings.retrieval.max_limit))
         return dataclasses.replace(resp, items=merged[:cap])
+
+    def assemble(self, project_id: str, request: AssembleRequest) -> AssembleResult:
+        return self.assembly.assemble(self.scope(project_id), request)
 
     def close(self) -> None:
         self.db.close()

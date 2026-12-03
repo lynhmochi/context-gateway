@@ -108,9 +108,14 @@ class AnalyticsSettings(_Section):
 
 
 class AssemblySettings(_Section):
-    max_chunks_per_source: int = 3
-    near_duplicate_threshold: float = 0.88
-    profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)  # partial overrides of built-in profiles
+    max_chunks_per_source: int = Field(3, ge=1, le=50)
+    near_duplicate_threshold: float = Field(0.88, ge=0.5, le=1.0)
+    min_relevance: float = Field(0.15, ge=0.0, le=1.0)  # profile-adjusted score floor for inclusion
+    max_references: int = Field(8, ge=0, le=100)  # pointer-only entries per package
+    pool_size: int = Field(12, ge=1, le=100)  # candidates fetched per category before budgeting
+    # partial overrides of the built-in profiles, or new profiles:
+    # {name: {allocation: {...}, kind_boost: {...}, weights: {...}, test_boost: 1.0, include_repo_map: false}}
+    profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
     verify_sources: bool = True
 
 

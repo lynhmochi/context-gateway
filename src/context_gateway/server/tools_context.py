@@ -79,6 +79,10 @@ def register(server: Any, svc: Services) -> None:
             changed_only=changed_only, git_base=git_base, modified_after=modified_after,
         )
         resp = svc.search(project_id, query, limit=limit, filters=filters, mode=mode, include_projects=include_projects)
+        svc.receipts.log_retrievals(
+            svc.scope(project_id), "context_search", query,
+            [(c.item_id, c.source_id, c.content_hash, round(c.score, 4)) for c in resp.items if "project_id" not in c.extra],
+        )
         return search_response(svc, project_id, query, resp, stage, max_response_tokens, warns)
 
     @gateway_tool(
@@ -112,6 +116,9 @@ def register(server: Any, svc: Services) -> None:
         items: list[dict[str, Any]] = []
         if item_ids:
             cands = ChunkSource.load(scope, list(dict.fromkeys(item_ids)))
+            svc.receipts.log_retrievals(
+                scope, "context_retrieve", None, [(c.item_id, c.source_id, c.content_hash, None) for c in cands]
+            )
             found = {c.item_id for c in cands}
             not_found = [i for i in item_ids if i not in found]
             rendered, meta = render(

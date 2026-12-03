@@ -146,9 +146,60 @@ CREATE TABLE embedding_cache (
 ) WITHOUT ROWID;
 """
 
+M3_RECEIPTS = """
+CREATE TABLE context_receipts (
+  package_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  task TEXT NOT NULL,
+  role TEXT,
+  profile TEXT NOT NULL,
+  budget INTEGER NOT NULL,
+  package_tokens INTEGER NOT NULL,
+  token_method TEXT NOT NULL,
+  previous_ids_json TEXT NOT NULL DEFAULT '[]',
+  explain_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL
+);
+CREATE INDEX idx_receipts_project ON context_receipts(project_id, created_at);
+CREATE TABLE receipt_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  package_id TEXT NOT NULL REFERENCES context_receipts(package_id) ON DELETE CASCADE,
+  item_id TEXT NOT NULL,
+  item_type TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  kind TEXT,
+  category TEXT NOT NULL,
+  representation TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'new',
+  content_hash TEXT NOT NULL,
+  location TEXT,
+  tokens INTEGER NOT NULL,
+  score REAL,
+  reason TEXT,
+  last_modified REAL
+);
+CREATE INDEX idx_receipt_items_pkg ON receipt_items(package_id);
+CREATE INDEX idx_receipt_items_item ON receipt_items(project_id, item_id);
+CREATE TABLE retrieval_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  ts REAL NOT NULL,
+  tool TEXT NOT NULL,
+  query TEXT,
+  item_id TEXT NOT NULL,
+  source_id TEXT,
+  content_hash TEXT,
+  score REAL,
+  package_id TEXT
+);
+CREATE INDEX idx_retrieval_log_item ON retrieval_log(project_id, item_id, ts);
+"""
+
 MIGRATIONS: list[Migration] = [
     Migration(1, "core: projects, sources, chunks, fts, symbols, deps, index_runs", M1_CORE),
     Migration(2, "vectors and embedding cache", M2_VECTORS),
+    Migration(3, "context receipts, receipt items, retrieval log", M3_RECEIPTS),
 ]
 
 

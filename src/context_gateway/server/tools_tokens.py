@@ -1,0 +1,210 @@
+"""Token tools: token_estimate, token_budget_check, context_deduplicate. All counts are labelled ESTIMATES."""
+
+from __future__ import annotations
+
+from typing import Annotated, Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..assembly.dedup import DupIndex
+from ..assembly.profiles import CONTENT_CATEGORIES, resolve_profile
+from ..assembly.receipts import RANK
+from ..errors import InvalidInput
+from ..models import BudgetCheckOut, DedupOut, TokenEstimateOut
+from ..retrieval.chunk_source import ChunkSource
+from ..services import Services
+from ..util import sha256_text
+from .runtime import gateway_tool
+
+_MAX_ITEMS = 200
+_KIND_CATEGORY = {"code": "code", "config": "code", "doc": "project_knowledge", "memory": "project_knowledge"}
+
+
+class TextItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(max_length=2_000_000)
+    id: str | None = Field(default=None, max_length=200, description="Label for this text in the results.")
+    category: str | None = Field(default=None, description="Budget category: " + ", ".join(CONTENT_CATEGORIES))
+
+
+def _estimate_note(svc: Services) -> str:
+    return (
+        f"{svc.tokens.label} Counts are ESTIMATES for planning, not provider billing; "
+        "the gateway's headroom reserve absorbs tokenizer differences."
+    )
+
+
+def _item_tokens(svc: Services, project_id: str | None, item_ids: list[str], paths: list[str]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if not (item_ids or paths):
+        return rows
+    if not project_id:
+        raise InvalidInput("project_id is required when item_ids or paths are given")
+    scope = svc.scope(project_id)
+    info = svc.receipts.lookup(scope, item_ids)
+    for i in item_ids:
+        c = info.get(i)
+        rows.append(
+            {"id": i, "tokens": c.tokens, "location": c.location, "kind": c.kind, "source": "index"}
+            if c else {"id": i, "tokens": None, "error": "unknown item id"}
+        )
+    for p in paths:
+        norm = p.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        r = scope.query_one(
+            "SELECT token_count AS t, chunk_count AS n FROM sources WHERE project_id = :project_id AND path = :p "
+            "AND status = 'indexed'",
+            {"p": norm},
+        )
+        if r is None:
+            rows.append({"id": p, "tokens": None, "error": "file is not indexed"})
+        else:
+            rows.append({"id": p, "tokens": int(r["t"]), "chunks": int(r["n"]), "kind": "file", "source": "index"})
+    return rows
+
+
+def register(server: Any, svc: Services) -> None:
+    @gateway_tool(
+        server,
+        svc,
+        "token_estimate",
+        "Estimate token counts for raw texts, indexed item ids (chunks/memories) and/or indexed file paths (whole-file "
+        "cost, to decide whether to read it). Uses tiktoken when its encoding is available offline, otherwise a "
+        "chars-per-token heuristic; the method is always reported. Estimates, not billing.",
+    )
+    def token_estimate(
+        texts: Annotated[list[str] | None, Field(max_length=_MAX_ITEMS, description="Raw strings to count.")] = None,
+        item_ids: Annotated[list[str] | None, Field(max_length=_MAX_ITEMS, description="Chunk/memory ids (needs project_id).")] = None,
+        paths: Annotated[list[str] | None, Field(max_length=_MAX_ITEMS, description="Indexed file paths: tokens of the whole file.")] = None,
+        project_id: Annotated[str | None, Field(description="Required with item_ids/paths.")] = None,
+    ) -> TokenEstimateOut:
+        if not (texts or item_ids or paths):
+            raise InvalidInput("provide texts, item_ids and/or paths")
+        items = [{"id": f"text_{i}", "tokens": svc.tokens.count(t), "chars": len(t), "source": "text"} for i, t in enumerate(texts or [])]
+        items += _item_tokens(svc, project_id, list(item_ids or []), list(paths or []))
+        total = sum(int(i["tokens"] or 0) for i in items)
+        return TokenEstimateOut(project_id=project_id, items=items, total_tokens=total, token_method=svc.tokens.label,
+                                note=_estimate_note(svc))
+
+    @gateway_tool(
+        server,
+        svc,
+        "token_budget_check",
+        "Check whether candidate content fits a token budget BEFORE assembling: pass item_ids and/or texts (optionally "
+        "with a budget category) and a budget; returns fits/remaining, utilization per category under a task profile "
+        "(including headroom), and suggestions to trim when it does not fit.",
+    )
+    def token_budget_check(
+        project_id: Annotated[str, Field(min_length=1, max_length=64)],
+        token_budget: Annotated[int | None, Field(ge=1, le=2_000_000, description="Total budget; default from config.")] = None,
+        item_ids: Annotated[list[str] | None, Field(max_length=_MAX_ITEMS)] = None,
+        texts: Annotated[list[TextItem] | None, Field(max_length=_MAX_ITEMS, description="Texts with optional id/category.")] = None,
+        profile: Annotated[str, Field(description="Profile whose category allocation and headroom to apply.")] = "general",
+    ) -> BudgetCheckOut:
+        if not (item_ids or texts):
+            raise InvalidInput("provide item_ids and/or texts")
+        prof = resolve_profile(profile, svc.settings)
+        budget = token_budget or svc.settings.tokens.default_budget
+        headroom = int(budget * prof.fraction("headroom"))
+        usable = budget - headroom
+        scope = svc.scope(project_id)
+        rows: list[dict[str, Any]] = []
+        info = svc.receipts.lookup(scope, list(item_ids or []))
+        for i in item_ids or []:
+            c = info.get(i)
+            if c is None:
+                rows.append({"id": i, "tokens": 0, "category": None, "error": "unknown item id"})
+            else:
+                rows.append({"id": i, "tokens": c.tokens, "category": _KIND_CATEGORY.get(c.kind, "project_knowledge"), "location": c.location})
+        for n, t in enumerate(texts or []):
+            cat = t.category if t.category in CONTENT_CATEGORIES else "project_knowledge"
+            rows.append({"id": t.id or f"text_{n}", "tokens": svc.tokens.count(t.text), "category": cat})
+        total = sum(r["tokens"] for r in rows)
+        cats: dict[str, Any] = {}
+        for cat in CONTENT_CATEGORIES:
+            alloc = int(prof.fraction(cat) * budget)
+            used = sum(r["tokens"] for r in rows if r["category"] == cat)
+            cats[cat] = {"allocated": alloc, "used": used, "over_by": max(0, used - alloc)}
+        suggestions: list[str] = []
+        if total > usable:
+            suggestions.append(f"over the usable budget by ~{total - usable} tokens: drop or condense the largest items, or raise the budget")
+            for r in sorted(rows, key=lambda r: -r["tokens"])[:3]:
+                suggestions.append(f"largest: {r['id']} (~{r['tokens']} tokens)")
+        over_cats = [c for c, v in cats.items() if v["over_by"] and c != "headroom"]
+        if over_cats and total <= usable:
+            suggestions.append(
+                "fits overall, but exceeds the profile's per-category allocation for: " + ", ".join(over_cats)
+                + "; context_assemble may rebalance or degrade those items"
+            )
+        if any(r.get("error") for r in rows):
+            suggestions.append("some item ids are unknown in this project and were counted as 0 tokens")
+        return BudgetCheckOut(
+            project_id=project_id, token_budget=budget, usable_budget=usable, headroom=headroom, total_tokens=total,
+            fits=total <= usable, remaining=usable - total, utilization=round(total / usable, 3) if usable else 0.0,
+            categories=cats, items=rows, suggestions=suggestions, token_method=svc.tokens.label, note=_estimate_note(svc),
+        )
+
+    @gateway_tool(
+        server,
+        svc,
+        "context_deduplicate",
+        "Remove redundancy from a candidate set before sending it: exact, whitespace/case-normalized and near duplicates "
+        "are dropped (first occurrence wins); texts that are near-identical but differ in numbers/negations/limits are "
+        "KEPT and flagged similar_but_different; items already delivered (previous_context_ids) are listed as "
+        "already_supplied. Pass raw items and/or indexed item_ids. Returns tokens saved (estimate).",
+    )
+    def context_deduplicate(
+        project_id: Annotated[str, Field(min_length=1, max_length=64)],
+        items: Annotated[list[TextItem] | None, Field(max_length=_MAX_ITEMS, description="Raw texts (id optional).")] = None,
+        item_ids: Annotated[list[str] | None, Field(max_length=_MAX_ITEMS, description="Indexed chunk ids to include in the check.")] = None,
+        previous_context_ids: Annotated[list[str] | None, Field(max_length=500, description="package_ids / item ids already delivered.")] = None,
+        near_duplicate_threshold: Annotated[float, Field(ge=0.5, le=1.0, description="Shingle similarity for near-duplicates.")] = 0.88,
+    ) -> DedupOut:
+        if not (items or item_ids):
+            raise InvalidInput("provide items and/or item_ids")
+        scope = svc.scope(project_id)
+        warnings: list[str] = []
+        entries: list[tuple[str, str, str, bool]] = []  # id, text, hash, from_index
+        for n, it in enumerate(items or []):
+            entries.append((it.id or f"text_{n}", it.text, sha256_text(it.text), False))
+        if item_ids:
+            wanted = list(dict.fromkeys(item_ids))
+            loaded = {c.item_id: c for c in ChunkSource.load(scope, wanted)}
+            for i in wanted:
+                c = loaded.get(i)
+                if c is None:
+                    warnings.append(f"item id {i!r} not found in this project; skipped")
+                else:
+                    entries.append((i, c.content, c.content_hash, True))
+        previous = svc.receipts.resolve_previous(scope, list(previous_context_ids or []))
+        warnings.extend(previous.warnings)
+        idx = DupIndex(near_duplicate_threshold)
+        unique: list[dict[str, Any]] = []
+        dups: list[dict[str, Any]] = []
+        similar: list[dict[str, Any]] = []
+        supplied: list[dict[str, Any]] = []
+        before = after = 0
+        for ident, text, h, _ in entries:
+            tok = svc.tokens.count(text)
+            before += tok
+            prev = previous.items.get(ident)
+            if prev is not None and prev.same_content(h) and prev.rank >= RANK["full"]:
+                supplied.append({"id": ident, "tokens": tok, "delivered_in": prev.package_id})
+                continue
+            verdict = idx.check(ident, text, h)
+            if verdict is not None and verdict.drop:
+                dups.append({"id": ident, "kind": verdict.kind, "duplicate_of": verdict.of, "similarity": verdict.similarity, "tokens": tok})
+                continue
+            row: dict[str, Any] = {"id": ident, "tokens": tok}
+            if verdict is not None:
+                row |= {"similar_to": verdict.of, "similarity": verdict.similarity, "differs_in": verdict.differs_in}
+                similar.append({**row, "kept": True,
+                                "note": "near-identical wording but numbers/negations/limits differ; both kept on purpose"})
+            idx.add(ident, text, h)
+            unique.append(row)
+            after += tok
+        return DedupOut(
+            project_id=project_id, unique=unique, duplicates=dups, similar_but_different=similar, already_supplied=supplied,
+            tokens_before=before, tokens_after=after, tokens_saved=before - after, token_method=svc.tokens.label, warnings=warnings,
+        )
