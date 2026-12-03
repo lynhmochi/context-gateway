@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import random
 import socket
 import subprocess
@@ -202,6 +203,21 @@ def test_provider_none_disables_semantic_cleanly(tmp_path: Path, repo: Path):
     resp = svc.search("p", "invoice total")
     assert resp.items and any("disabled" in w for w in resp.warnings)
     svc.close()
+
+
+@pytest.mark.skipif(not os.environ.get("CG_TEST_SENTENCE_MODEL"), reason="no local pretrained test model configured")
+def test_local_sentence_transformer_document_and_query(monkeypatch):
+    from context_gateway.embeddings.providers import SentenceTransformersProvider
+
+    path = Path(os.environ["CG_TEST_SENTENCE_MODEL"]).resolve(strict=True)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    model = SentenceTransformersProvider(str(path))
+    assert model.check().available
+    docs = model.embed(["A dog runs outdoors.", "The company filed a tax return."])
+    query, = model.embed(["A dog runs outdoors."], kind="query")
+    assert len(docs) == 2 and len(query) == model.dim > 0
+    scores = [sum(x * y for x, y in zip(query, v, strict=True)) for v in docs]
+    assert scores[0] == pytest.approx(1.0, abs=1e-5) and scores[1] < scores[0]
 
 
 # ------------------------------------------------------------------------------------------ filters, cache, stages

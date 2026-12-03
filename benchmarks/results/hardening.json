@@ -1,0 +1,415 @@
+{
+  "machine": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 140 Stepping 2, GenuineIntel",
+    "logical_cpus": 8,
+    "ram_gb": 15.8,
+    "python": "3.12.16",
+    "sqlite": "3.54.1",
+    "gateway": "0.1.0",
+    "mcp_sdk": "2.3.0",
+    "tiktoken": "0.14.0"
+  },
+  "independent_counter": "tiktoken:cl100k_base",
+  "gateway_counter": "chars/4 heuristic (tiktoken_mode=off) unless a section says otherwise",
+  "started": "2026-12-03 19:47:08",
+  "latency": {
+    "corpus": {
+      "files_indexed": 532,
+      "chunks": 8714,
+      "source_mb": 9.77,
+      "tokens_estimate": 2442533
+    },
+    "lexical_first_run": {
+      "n": 30,
+      "mean_ms": 27.21,
+      "p50_ms": 26.8,
+      "p95_ms": 41.46,
+      "max_ms": 47.64,
+      "empty_results": 0,
+      "hit_at_5": "25/27"
+    },
+    "semantic_first_run": {
+      "n": 30,
+      "mean_ms": 174.38,
+      "p50_ms": 172.98,
+      "p95_ms": 180.21,
+      "max_ms": 229.91,
+      "empty_results": 0,
+      "hit_at_5": "23/27"
+    },
+    "hybrid_first_run": {
+      "n": 30,
+      "mean_ms": 188.39,
+      "p50_ms": 188.59,
+      "p95_ms": 206.1,
+      "max_ms": 227.84,
+      "empty_results": 0,
+      "hit_at_5": "23/27"
+    },
+    "hybrid_repeat_run_cache_warm": {
+      "n": 30,
+      "mean_ms": 0.15,
+      "p50_ms": 0.14,
+      "p95_ms": 0.2,
+      "max_ms": 0.3
+    },
+    "assemble_4000_tokens": {
+      "n": 10,
+      "mean_ms": 289.9,
+      "p50_ms": 290.05,
+      "p95_ms": 301.19,
+      "max_ms": 302.13
+    },
+    "vector_backend": "bruteforce",
+    "note": "first_run = first time each query is seen by this process (the semantic/hybrid numbers include embedding the query and an exact cosine scan over stored vectors); hit_at_5 is a coarse sanity probe"
+  },
+  "latency_bench_seconds": 43.2,
+  "latency-vec": {
+    "corpus": {
+      "files_indexed": 532,
+      "chunks": 8714,
+      "source_mb": 9.77,
+      "tokens_estimate": 2442533
+    },
+    "lexical_first_run": {
+      "n": 30,
+      "mean_ms": 27.35,
+      "p50_ms": 27.64,
+      "p95_ms": 42.96,
+      "max_ms": 48.64,
+      "empty_results": 0,
+      "hit_at_5": "25/27"
+    },
+    "semantic_first_run": {
+      "n": 30,
+      "mean_ms": 77.38,
+      "p50_ms": 77.0,
+      "p95_ms": 86.67,
+      "max_ms": 89.83,
+      "empty_results": 0,
+      "hit_at_5": "23/27"
+    },
+    "hybrid_first_run": {
+      "n": 30,
+      "mean_ms": 94.43,
+      "p50_ms": 93.99,
+      "p95_ms": 107.62,
+      "max_ms": 143.12,
+      "empty_results": 0,
+      "hit_at_5": "23/27"
+    },
+    "hybrid_repeat_run_cache_warm": {
+      "n": 30,
+      "mean_ms": 0.15,
+      "p50_ms": 0.15,
+      "p95_ms": 0.21,
+      "max_ms": 0.27
+    },
+    "assemble_4000_tokens": {
+      "n": 10,
+      "mean_ms": 409.05,
+      "p50_ms": 406.45,
+      "p95_ms": 433.06,
+      "max_ms": 437.85
+    },
+    "vector_backend": "sqlite-vec",
+    "note": "first_run = first time each query is seen by this process (the semantic/hybrid numbers include embedding the query and an exact cosine scan over stored vectors); hit_at_5 is a coarse sanity probe"
+  },
+  "latency-vec_bench_seconds": 32.5,
+  "memory-local": {
+    "memories": 81,
+    "target_memories": 30,
+    "distractor_memories": 51,
+    "lexical/keyword-overlap": {
+      "recall@1": 1.0,
+      "recall@3": 1.0,
+      "recall@10": 1.0,
+      "mrr@10": 1.0,
+      "tool_latency": {
+        "n": 30,
+        "mean_ms": 6.05,
+        "p50_ms": 5.12,
+        "p95_ms": 13.36,
+        "max_ms": 19.32
+      }
+    },
+    "lexical/paraphrase": {
+      "recall@1": 0.067,
+      "recall@3": 0.133,
+      "recall@10": 0.233,
+      "mrr@10": 0.108,
+      "tool_latency": {
+        "n": 30,
+        "mean_ms": 6.81,
+        "p50_ms": 6.6,
+        "p95_ms": 14.13,
+        "max_ms": 15.04
+      }
+    },
+    "semantic/keyword-overlap": {
+      "recall@1": 1.0,
+      "recall@3": 1.0,
+      "recall@10": 1.0,
+      "mrr@10": 1.0,
+      "tool_latency": {
+        "n": 30,
+        "mean_ms": 10.09,
+        "p50_ms": 10.1,
+        "p95_ms": 12.26,
+        "max_ms": 12.81
+      }
+    },
+    "semantic/paraphrase": {
+      "recall@1": 0.633,
+      "recall@3": 0.7,
+      "recall@10": 0.7,
+      "mrr@10": 0.661,
+      "tool_latency": {
+        "n": 30,
+        "mean_ms": 9.99,
+        "p50_ms": 9.87,
+        "p95_ms": 12.59,
+        "max_ms": 12.73
+      }
+    },
+    "hybrid/keyword-overlap": {
+      "recall@1": 1.0,
+      "recall@3": 1.0,
+      "recall@10": 1.0,
+      "mrr@10": 1.0,
+      "tool_latency": {
+        "n": 30,
+        "mean_ms": 14.88,
+        "p50_ms": 14.03,
+        "p95_ms": 21.49,
+        "max_ms": 22.48
+      }
+    },
+    "hybrid/paraphrase": {
+      "recall@1": 0.2,
+      "recall@3": 0.3,
+      "recall@10": 0.633,
+      "mrr@10": 0.305,
+      "tool_latency": {
+        "n": 30,
+        "mean_ms": 18.19,
+        "p50_ms": 16.61,
+        "p95_ms": 31.35,
+        "max_ms": 33.46
+      }
+    }
+  },
+  "memory-local_bench_seconds": 12.9,
+  "dedup": {
+    "follow_up_package_with_previous_context": {
+      "pairs": 6,
+      "mean_b_tokens_without_previous": 3564,
+      "mean_b_tokens_with_previous": 3557,
+      "mean_tokens_avoided_estimate": 1232,
+      "mean_items_of_b_already_delivered": 5.2,
+      "mean_items_in_plain_b": 11.7,
+      "items_resent_at_same_or_lower_detail": 0,
+      "items_resent_at_richer_detail": 11,
+      "note": "the assembler refills the freed budget with next-best items, so package size stays near the budget; the benefit is that the follow-up carries NEW material instead of repeating what the subagent already has",
+      "rows": [
+        {
+          "a_tokens": 3579,
+          "b_plain_tokens": 3594,
+          "b_with_previous_tokens": 3543,
+          "tokens_avoided": 796,
+          "b_items_already_delivered": 3,
+          "b_items_plain": 10,
+          "b_items_with_previous": 11,
+          "resent_at_same_or_lower_detail": 0,
+          "resent_at_richer_detail": 1
+        },
+        {
+          "a_tokens": 3529,
+          "b_plain_tokens": 3564,
+          "b_with_previous_tokens": 3553,
+          "tokens_avoided": 1894,
+          "b_items_already_delivered": 8,
+          "b_items_plain": 11,
+          "b_items_with_previous": 9,
+          "resent_at_same_or_lower_detail": 0,
+          "resent_at_richer_detail": 3
+        },
+        {
+          "a_tokens": 3585,
+          "b_plain_tokens": 3579,
+          "b_with_previous_tokens": 3584,
+          "tokens_avoided": 1172,
+          "b_items_already_delivered": 3,
+          "b_items_plain": 13,
+          "b_items_with_previous": 12,
+          "resent_at_same_or_lower_detail": 0,
+          "resent_at_richer_detail": 0
+        },
+        {
+          "a_tokens": 3548,
+          "b_plain_tokens": 3475,
+          "b_with_previous_tokens": 3573,
+          "tokens_avoided": 227,
+          "b_items_already_delivered": 5,
+          "b_items_plain": 11,
+          "b_items_with_previous": 9,
+          "resent_at_same_or_lower_detail": 0,
+          "resent_at_richer_detail": 3
+        },
+        {
+          "a_tokens": 3558,
+          "b_plain_tokens": 3599,
+          "b_with_previous_tokens": 3498,
+          "tokens_avoided": 2525,
+          "b_items_already_delivered": 9,
+          "b_items_plain": 12,
+          "b_items_with_previous": 11,
+          "resent_at_same_or_lower_detail": 0,
+          "resent_at_richer_detail": 3
+        },
+        {
+          "a_tokens": 3551,
+          "b_plain_tokens": 3573,
+          "b_with_previous_tokens": 3589,
+          "tokens_avoided": 777,
+          "b_items_already_delivered": 3,
+          "b_items_plain": 13,
+          "b_items_with_previous": 13,
+          "resent_at_same_or_lower_detail": 0,
+          "resent_at_richer_detail": 1
+        }
+      ]
+    },
+    "context_deduplicate_detection": {
+      "items_sent": 150,
+      "tokens_before": 47945,
+      "tokens_after": 35204,
+      "tokens_saved": 12741,
+      "exact_copies_dropped": "20/20",
+      "whitespace_or_comment_variants_dropped": "20/20",
+      "one_number_changed_variants_kept": "20/20",
+      "distinct_originals_kept": "90/90",
+      "similar_but_different_flagged": 21,
+      "drop_kinds_seen": [
+        "exact_duplicate",
+        "near_duplicate",
+        "normalized_duplicate"
+      ],
+      "note": "originals are real stdlib chunks (shuffled, seed 7); a genuine repeat among them counts against distinct_originals_kept"
+    }
+  },
+  "dedup_bench_seconds": 27.2,
+  "packages": {
+    "corpus": {
+      "files": 77,
+      "full_repo_tokens_estimate": 138993
+    },
+    "budgets": {
+      "2000": {
+        "tasks": 18,
+        "mean_package_tokens": 1781,
+        "mean_independent_tokens": 1845,
+        "package_pct_of_full_repo": 1.28,
+        "mean_selected_files_tokens": 19113,
+        "package_vs_selected_files_whole_pct": 10.7,
+        "mean_gold_files_whole_tokens": 3442,
+        "package_vs_gold_files_whole_pct": 106.7,
+        "gold_file_recall_as_content": 0.944,
+        "gold_file_recall_any_form_incl_pointers": 0.944,
+        "tasks_with_a_gold_file_as_content": "17/18",
+        "tasks_with_a_gold_file_in_search_top5": "16/18",
+        "within_budget": "18/18"
+      },
+      "4000": {
+        "tasks": 18,
+        "mean_package_tokens": 3561,
+        "mean_independent_tokens": 3593,
+        "package_pct_of_full_repo": 2.56,
+        "mean_selected_files_tokens": 25399,
+        "package_vs_selected_files_whole_pct": 15.1,
+        "mean_gold_files_whole_tokens": 3442,
+        "package_vs_gold_files_whole_pct": 213.9,
+        "gold_file_recall_as_content": 0.944,
+        "gold_file_recall_any_form_incl_pointers": 0.944,
+        "tasks_with_a_gold_file_as_content": "17/18",
+        "tasks_with_a_gold_file_in_search_top5": "16/18",
+        "within_budget": "18/18"
+      },
+      "8000": {
+        "tasks": 18,
+        "mean_package_tokens": 6278,
+        "mean_independent_tokens": 6244,
+        "package_pct_of_full_repo": 4.52,
+        "mean_selected_files_tokens": 29571,
+        "package_vs_selected_files_whole_pct": 22.4,
+        "mean_gold_files_whole_tokens": 3442,
+        "package_vs_gold_files_whole_pct": 374.5,
+        "gold_file_recall_as_content": 0.944,
+        "gold_file_recall_any_form_incl_pointers": 0.944,
+        "tasks_with_a_gold_file_as_content": "17/18",
+        "tasks_with_a_gold_file_in_search_top5": "16/18",
+        "within_budget": "18/18"
+      }
+    },
+    "min_relevance": 0.15,
+    "note": "package_tokens is the gateway's own estimate of the assembled text; 'selected files whole' is what an agent would spend reading in full every file the package drew from; 'gold files' were hand-labelled per task"
+  },
+  "packages_bench_seconds": 4.1,
+  "packages-strict": {
+    "corpus": {
+      "files": 77,
+      "full_repo_tokens_estimate": 138993
+    },
+    "budgets": {
+      "2000": {
+        "tasks": 18,
+        "mean_package_tokens": 1213,
+        "mean_independent_tokens": 1195,
+        "package_pct_of_full_repo": 0.87,
+        "mean_selected_files_tokens": 9062,
+        "package_vs_selected_files_whole_pct": 21.6,
+        "mean_gold_files_whole_tokens": 3442,
+        "package_vs_gold_files_whole_pct": 63.2,
+        "gold_file_recall_as_content": 0.722,
+        "gold_file_recall_any_form_incl_pointers": 0.722,
+        "tasks_with_a_gold_file_as_content": "13/18",
+        "tasks_with_a_gold_file_in_search_top5": "16/18",
+        "within_budget": "18/18"
+      },
+      "4000": {
+        "tasks": 18,
+        "mean_package_tokens": 1578,
+        "mean_independent_tokens": 1535,
+        "package_pct_of_full_repo": 1.14,
+        "mean_selected_files_tokens": 9218,
+        "package_vs_selected_files_whole_pct": 23.8,
+        "mean_gold_files_whole_tokens": 3442,
+        "package_vs_gold_files_whole_pct": 72.5,
+        "gold_file_recall_as_content": 0.722,
+        "gold_file_recall_any_form_incl_pointers": 0.722,
+        "tasks_with_a_gold_file_as_content": "13/18",
+        "tasks_with_a_gold_file_in_search_top5": "16/18",
+        "within_budget": "18/18"
+      },
+      "8000": {
+        "tasks": 18,
+        "mean_package_tokens": 1695,
+        "mean_independent_tokens": 1644,
+        "package_pct_of_full_repo": 1.22,
+        "mean_selected_files_tokens": 9218,
+        "package_vs_selected_files_whole_pct": 24.4,
+        "mean_gold_files_whole_tokens": 3442,
+        "package_vs_gold_files_whole_pct": 74.5,
+        "gold_file_recall_as_content": 0.722,
+        "gold_file_recall_any_form_incl_pointers": 0.722,
+        "tasks_with_a_gold_file_as_content": "13/18",
+        "tasks_with_a_gold_file_in_search_top5": "16/18",
+        "within_budget": "18/18"
+      }
+    },
+    "min_relevance": 0.65,
+    "note": "package_tokens is the gateway's own estimate of the assembled text; 'selected files whole' is what an agent would spend reading in full every file the package drew from; 'gold files' were hand-labelled per task"
+  },
+  "packages-strict_bench_seconds": 3.3
+}

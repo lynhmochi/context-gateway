@@ -41,8 +41,10 @@ class SentenceTransformersProvider(EmbeddingProvider):
             self._error = "sentence-transformers is not installed (pip install 'context-gateway[embeddings-local]')"
             return
         try:
-            self._model = SentenceTransformer(self.model_name)
-            self.dim = int(self._model.get_sentence_embedding_dimension() or 0)
+            model = SentenceTransformer(self.model_name)
+            dimension = getattr(model, "get_embedding_dimension", None) or model.get_sentence_embedding_dimension
+            self.dim = int(dimension() or 0)
+            self._model = model
         except Exception as exc:  # model download/offline failures surface here
             self._error = f"cannot load model {self.model_name!r}: {exc}"
 

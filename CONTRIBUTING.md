@@ -6,6 +6,7 @@
 python -m venv .venv                       # Python 3.12+
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 # optional real embeddings: -e ".[dev,embeddings-local]"
+# native parser and vector integration tests: -e ".[dev,tree-sitter,sqlite-vec]"
 ```
 
 ## Tests
@@ -25,6 +26,8 @@ python -m venv .venv                       # Python 3.12+
 * `tests/test_stdio_integration.py` starts the real server as a subprocess and talks to it with the `mcp` client.
 * Tests must be offline and deterministic. Use `tests/conftest.py` fixtures (`make_repo`, `svc`) rather than touching
   the real workspace; use a fake embedder when a test needs synonym behaviour (the default hashing embedder has none).
+  To exercise the real local encoder, install `embeddings-local` and point `CG_TEST_SENTENCE_MODEL` to an existing
+  pretrained sentence-transformers model directory; the integration test does not download weights.
 
 ## Benchmarks
 

@@ -173,11 +173,11 @@ def prepare_corpus(name: str, work: Path) -> Path:
     return dest
 
 
-def make_services(work: Path, name: str, *, tiktoken_mode: str = "off") -> Services:
+def make_services(work: Path, name: str, *, tiktoken_mode: str = "off", **sections: dict[str, Any]) -> Services:
     data = work / f"data-{name}"
     if data.exists():
         shutil.rmtree(data)
-    settings = Settings.model_validate({"storage": {"data_dir": str(data)}, "tokens": {"tiktoken_mode": tiktoken_mode}})
+    settings = Settings.model_validate({"storage": {"data_dir": str(data)}, "tokens": {"tiktoken_mode": tiktoken_mode}, **sections})
     return Services(settings, work)
 
 
@@ -253,10 +253,12 @@ def bench_indexing(work: Path) -> dict[str, Any]:
     return out
 
 
-def bench_latency(work: Path) -> dict[str, Any]:
+def bench_latency(work: Path, backend: str = "bruteforce") -> dict[str, Any]:
     corpus = prepare_corpus("stdlib", work)
-    svc = make_services(work, "latency-stdlib")
+    svc = make_services(work, "latency-stdlib", embedding={"vector_backend": backend})
     try:
+        if svc.embeddings.backend.name != backend:
+            raise RuntimeError(svc.embeddings.backend_note)
         info = index_corpus(svc, corpus, "stdlib")
         out: dict[str, Any] = {"corpus": {k: info[k] for k in ("files_indexed", "chunks", "source_mb", "tokens_estimate")}}
         probe = [(q, f) for q, f in STDLIB_QUERIES if f]
@@ -283,16 +285,17 @@ def bench_latency(work: Path) -> dict[str, Any]:
             svc.assemble("stdlib", AssembleRequest(task=q, profile="coding", budget=4000))
             asm.append((time.perf_counter() - t0) * 1000.0)
         out["assemble_4000_tokens"] = lat(asm)
+        out["vector_backend"] = backend
         out["note"] = ("first_run = first time each query is seen by this process (the semantic/hybrid numbers include embedding "
-                       "the query and a brute-force cosine scan over every stored vector); hit_at_5 is a coarse sanity probe")
+                       "the query and an exact cosine scan over stored vectors); hit_at_5 is a coarse sanity probe")
         return out
     finally:
         svc.close()
 
 
-def bench_packages(work: Path, ind: TokenCounter | None) -> dict[str, Any]:
+def bench_packages(work: Path, ind: TokenCounter | None, *, min_relevance: float | None = None) -> dict[str, Any]:
     corpus = prepare_corpus("self", work)
-    svc = make_services(work, "package-self")
+    svc = make_services(work, "package-self", assembly={} if min_relevance is None else {"min_relevance": min_relevance})
     pid = "self"
     try:
         info = index_corpus(svc, corpus, pid)
@@ -332,6 +335,7 @@ def bench_packages(work: Path, ind: TokenCounter | None) -> dict[str, Any]:
                 "tasks_with_a_gold_file_in_search_top5": f"{sum(r['any_gold_in_search_top5'] for r in rows)}/{n}",
                 "within_budget": f"{sum(bool(r['within_budget']) for r in rows)}/{n}",
             }
+        out["min_relevance"] = svc.settings.assembly.min_relevance
         out["note"] = ("package_tokens is the gateway's own estimate of the assembled text; 'selected files whole' is what an agent would "
                        "spend reading in full every file the package drew from; 'gold files' were hand-labelled per task")
         return out
@@ -430,9 +434,10 @@ async def _dedup_detection(svc: Services, pid: str) -> dict[str, Any]:
         r = await c.call_tool("context_deduplicate", {"project_id": pid, "items": items})
     out = r.structured_content
     dropped = {d["id"]: d for d in out["duplicates"]}
+    kept = {d["id"] for d in out["unique"]}
 
     def rate(prefix: str, n: int, want_dropped: bool) -> str:
-        good = sum((f"{prefix}{i}" in dropped) == want_dropped for i in range(n))
+        good = sum(f"{prefix}{i}" in (dropped if want_dropped else kept) for i in range(n))
         return f"{good}/{n}"
 
     return {
@@ -530,9 +535,17 @@ async def _memory_eval(svc: Services, pid: str) -> dict[str, Any]:
     return out
 
 
-def bench_memory(work: Path) -> dict[str, Any]:
-    svc = make_services(work, "memory")
+def bench_memory(work: Path, local: bool = False) -> dict[str, Any]:
+    embedding = {}
+    if local:
+        path = os.environ.get("CG_TEST_SENTENCE_MODEL")
+        if not path or not Path(path).is_dir():
+            raise ValueError("memory-local requires CG_TEST_SENTENCE_MODEL pointing to a local sentence-transformers model")
+        embedding = {"provider": "sentence-transformers", "model": str(Path(path).resolve())}
+    svc = make_services(work, "memory", embedding=embedding)
     try:
+        if local and not (status := svc.embeddings.provider.check()).available:
+            raise RuntimeError(status.reason)
         svc.projects.register(str(work), project_id="mem")
         return asyncio.run(_memory_eval(svc, "mem"))
     finally:
@@ -599,7 +612,10 @@ BENCHES = {
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--only", help="comma separated subset of: " + ",".join(BENCHES))
+    available = {**BENCHES, "latency-vec": lambda w, ind: bench_latency(w, "sqlite-vec"),
+                 "packages-strict": lambda w, ind: bench_packages(w, ind, min_relevance=0.65),
+                 "memory-local": lambda w, ind: bench_memory(w, local=True)}
+    ap.add_argument("--only", help="comma separated subset of: " + ",".join(available))
     ap.add_argument("--work-dir", default=str(ROOT / "logs" / "bench"))
     ap.add_argument("--out", default=str(ROOT / "benchmarks" / "results" / "latest.json"))
     args = ap.parse_args()
@@ -619,7 +635,7 @@ def main() -> int:
     for name in wanted:
         t0 = time.perf_counter()
         print(f"== {name} ...", flush=True)
-        result[name] = BENCHES[name](work, ind)
+        result[name] = available[name](work, ind)
         result[name + "_bench_seconds"] = round(time.perf_counter() - t0, 1)
         print(json.dumps(result[name], indent=1)[:1800], flush=True)
     out.parent.mkdir(parents=True, exist_ok=True)

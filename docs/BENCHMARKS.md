@@ -1,7 +1,8 @@
 # Benchmarks
 
 Everything below was **measured by `benchmarks/run_benchmarks.py`** on one machine, in one run, and is stored with the
-machine description in [`benchmarks/results/latest.json`](../benchmarks/results/latest.json). Nothing here is
+machine description in [`benchmarks/results/latest.json`](../benchmarks/results/latest.json) (original run) and
+[`benchmarks/results/hardening.json`](../benchmarks/results/hardening.json) (follow-up). Nothing here is
 hard-coded or projected. Re-run it yourself; numbers will differ on your hardware and the "self" corpus changes as this
 repository changes.
 
@@ -17,6 +18,10 @@ independent tiktoken `cl100k_base` count.
 $env:TIKTOKEN_CACHE_DIR = "$PWD\logs\tiktoken-cache"
 python benchmarks\run_benchmarks.py                        # everything, ~5 min
 python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing latency packages compliance dedup memory wire
+# Follow-up: install tree-sitter, sqlite-vec and embeddings-local extras. Download the pretrained model separately.
+$env:HF_HUB_OFFLINE = "1"
+$env:CG_TEST_SENTENCE_MODEL = "C:\models\all-MiniLM-L6-v2"   # existing local model directory
+python benchmarks\run_benchmarks.py --only latency,latency-vec,memory-local,dedup,packages,packages-strict --out logs\hardening.json
 ```
 
 Corpora are copied into `logs/bench/` (gitignored); nothing outside that directory is modified. `--only` merges the
@@ -69,8 +74,13 @@ The table above is the post-fix measurement.
 | `assemble`, 4000-token budget (n=10) | 294.41 ms | 331.69 ms | n/a | n/a |
 
 Semantic cost is dominated by the brute-force scan over 8,714 stored vectors (about 150 ms). This is the known cost of
-the default backend; `sqlite-vec` / ANN is **not** implemented. The cache is per process and keyed on project data
+the default backend. The cache is per process and keyed on project data
 version, so it is invalidated by any index/memory write.
+
+**Native backend follow-up:** same 8,714 chunks, 30 first-sight queries per backend, same hashing provider.
+Python semantic p50/p95: 172.98/180.21 ms; `sqlite-vec` 0.1.9: 77.00/86.67 ms. Hybrid p50: 188.59 vs 93.99 ms.
+Both returned a labelled file in the top five for 23/27 semantic and hybrid queries. This measures exact scans,
+not an ANN index, and does not imply identical floating-point scores or scaling at larger sizes.
 
 Over real stdio (MCP round trip, self corpus): `token_estimate` p50 1.4 ms (p95 1.73 ms); `context_search` first sight
 p50 43.93 ms (p95 59.94 ms); the same search repeated (cache hit) p50 2.11 ms (p95 2.95 ms).
@@ -98,6 +108,11 @@ Reading this honestly:
   pass a smaller `token_budget`.
 * The saving claim that this supports is "much smaller than shipping the repository or whole files"; it does not support
   "smaller than a human who already knows which file to open".
+
+**Stopping-rule follow-up:** on the same 18 tasks and 4,000-token budget, raising `assembly.min_relevance` from
+0.15 to 0.65 cut mean package size from 3,561 to 1,578 estimated tokens. Tasks with a labelled file delivered as
+content fell from 17/18 to 13/18. A stricter score threshold trades recall for size; it does not detect when
+sufficient evidence has been gathered. The default has not changed.
 
 ## 4. Budget compliance (the `token_budget` guarantee)
 
@@ -128,28 +143,30 @@ about.
 |---|---|
 | exact copies dropped | 20/20 |
 | whitespace-only / trailing-comment variants dropped | 20/20 |
-| one-number-changed variants kept (should not be dropped) | **17/20 (3 wrongly dropped)** |
+| one-number-changed variants kept | **20/20** (baseline reproduced: 17/20) |
 | distinct originals kept | 90/90 |
-| items flagged `similar_but_different` | 18 |
-| tokens before -> after | 47,945 -> 33,415 (14,530 saved, estimated) |
+| items flagged `similar_but_different` | 21 |
+| tokens before -> after | 47,945 -> 35,204 (12,741 saved, estimated) |
 
-The 3 false positives are real: near-duplicate detection is similarity-threshold based and can treat a chunk whose only
-difference is a single changed literal as a copy. Treat near-duplicate drops as *probable*; the response lists what was
-dropped and why so the coordinator can restore anything.
+Previously the critical signature was a **set**: changing a repeated number to another number already present could
+leave it unchanged. The normalized-hash shortcut also erased signs/comparison operators. The follow-up retains
+punctuation and ordered wording; near matches collapse only for delimiter padding or a standalone editorial footer
+(`reviewed`, `EOF`, `end of file` following `#` or `//`). In this corpus, retaining the three variants costs 1,789
+additional estimated tokens. This is not a general test of semantic equivalence.
 
 ### Follow-up packages with `previous_context_ids` (self corpus, 6 task pairs, budget 4,000)
 
 | Metric | Value |
 |---|---|
-| Package B tokens, without `previous_context_ids` | mean 3,550 |
-| Package B tokens, with `previous_context_ids` | mean 3,562 |
-| Tokens avoided (items already delivered, estimated) | mean 1,310 |
-| Items in plain B that were already delivered in A | 5.5 of 12.0 |
+| Package B tokens, without `previous_context_ids` | mean 3,564 |
+| Package B tokens, with `previous_context_ids` | mean 3,557 |
+| Tokens avoided (items already delivered, estimated) | mean 1,232 |
+| Items in plain B that were already delivered in A | 5.2 of 11.7 |
 | Items re-sent at the same or lower detail as before | **0** |
-| Items re-sent at a *richer* detail than before | 9 (across the 6 pairs) |
+| Items re-sent at a *richer* detail than before | 11 (across the 6 pairs) |
 
 The total size does not drop: the assembler refills the freed budget with new material. What the receipt provides is that
-nothing already delivered is repeated at the same or lower fidelity. The 9 "richer" resends are intended behaviour: an
+nothing already delivered is repeated at the same or lower fidelity. The 11 "richer" resends are intended behaviour: an
 item delivered earlier only as a reference/condensed entry is re-sent as full content when the new task needs it.
 
 ## 6. Memory retrieval accuracy (81 memories: 30 targets + 51 distractor stdlib docstrings)
@@ -166,9 +183,11 @@ item delivered earlier only as a reference/condensed entry is re-sent as full co
 **The default embedder does not understand meaning.** Feature hashing over n-grams matches surface overlap; for
 paraphrases that share no vocabulary with the stored text it found none of the targets (semantic recall 0.0). When
 the query shares words with the memory, retrieval is perfect on this small set. For real paraphrase recall configure an
-embedding provider (`sentence-transformers` extra or an OpenAI-compatible endpoint). Those providers are implemented
-but were **not** benchmarked here (the sentence-transformers path was not exercised against the real library, and the
-OpenAI-compatible provider was only tested against a fake HTTP server).
+embedding provider. In the follow-up, `sentence-transformers` 6.3.0 ran pretrained `all-MiniLM-L6-v2`
+(revision `1110a243`, 384 dimensions) locally with Hub access disabled. Using the same facts, distractors and
+queries, semantic paraphrase recall@1/@3/@10 was 0.633/0.700/0.700 (MRR@10 0.661); hybrid paraphrase
+recall@10 was 0.633. Semantic keyword recall@1 was 1.000. These results concern one model and this small set;
+the OpenAI-compatible provider is still tested only with a local fake HTTP server.
 
 ## 7. Wire size over real stdio (self corpus)
 

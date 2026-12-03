@@ -26,8 +26,10 @@ python -m venv .venv
 .\.venv\Scripts\context-gateway.exe --version
 ```
 
-Optional extra: `pip install -e ".[embeddings-local]"` adds `sentence-transformers` (see
-[Embeddings](#embeddings--semantic-search)). On macOS/Linux use `.venv/bin/...`.
+Optional extras (independent): `embeddings-local` for local neural embeddings, `sqlite-vec` for native vector
+search, and `tree-sitter` for structural JavaScript/JSX and TypeScript/TSX declarations and imports. For
+example, `pip install -e ".[tree-sitter,sqlite-vec]"`. After installing grammars, run `context-gateway index . --force`
+to reparse previously indexed files. On macOS/Linux use `.venv/bin/...`.
 
 ## Quick start (CLI)
 
@@ -149,12 +151,16 @@ typos fail loudly.
   character trigrams. **It is approximate lexical-semantic matching, not a language model: it has no synonym
   knowledge.** On the memory benchmark, keyword-overlap queries are found perfectly while paraphrased queries are not
   (numbers in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). Use a neural provider for real paraphrase recall.
-* `sentence-transformers` (extra) and `openai-compatible` (HTTP, e.g. Ollama/vLLM/OpenAI) providers are available.
-  Neither was verified against a real model here (the HTTP provider is tested against a local fake server).
+* `sentence-transformers` (extra) ran locally with pretrained `all-MiniLM-L6-v2`: semantic recall@10 was 0.70
+  on 30 paraphrases, versus 0.00 with hashing. Set `embedding.provider: sentence-transformers` and, for offline
+  inference, `embedding.model` to a local model directory. The OpenAI-compatible provider was tested against a
+  local fake HTTP server, not a live vendor endpoint.
 * If a provider is unavailable the gateway falls back to lexical-only retrieval with an explicit warning and retries
   later; indexing never fails because of embeddings.
-* Vectors are searched by brute-force cosine behind a `VectorBackend` interface (fine for the repository sizes
-  measured, see benchmarks); `sqlite-vec` is not implemented.
+* Default vector search uses brute-force Python cosine. With the `sqlite-vec` extra, set
+  `embedding.vector_backend: sqlite-vec` for a native **exact scan**, not ANN. Both read the same vectors: no
+  re-embedding or DB migration is needed. If SQLite cannot load the packaged extension, `doctor` reports the
+  fallback to brute force.
 
 ## Tokens
 
@@ -175,14 +181,16 @@ versioned migrations; `context-gateway backup` / `restore` (restore with the ser
 
 ## What is not implemented / known weaknesses
 
-* No `sqlite-vec` backend (the config value warns and falls back to brute force), no tree-sitter, no real LSP adapter
-  (interface only). Python symbols use `ast`; other languages use regexes. Reference finding is text-based.
-* Default embedder has no synonym knowledge (above); `sentence-transformers` untested against the real library.
+* No bundled LSP adapter: references remain text matches, not resolved symbols. Python uses `ast`; JS/TS can use the
+  optional tree-sitter grammars. Without them, and for other supported code languages, extraction uses regex.
+* Both vector backends still scan candidate vectors. Default hashing has no synonym knowledge; the local MiniLM
+  result above is one model and one small corpus, not evidence about other models or HTTP providers.
 * Conflict detection between memories is a lexical heuristic: it can miss paraphrased contradictions and flag benign
-  differences. Near-duplicate detection can also drop a variant that differs by a single number (3 of 20 in the
-  benchmark): it is conservative but not exact.
-* Condensed item text is extractive, not LLM-written. Packages fill the budget (~88 % utilisation) rather than
-  stopping at the minimum relevant content.
+  differences. Opposite numeric bounds in otherwise identical rules can now be flagged. Dedup kept all 20 changed
+  number variants in the benchmark. It still folds whitespace, case and limited formatting (including editorial
+  footers); it is not a semantic comparison of source code.
+* Condensation is extractive, not LLM-written. Assembly can fill much of the budget after finding a relevant file.
+  `assembly.min_relevance` filters low-scored optional items; a score floor is not proof the task has enough evidence.
 * stdio transport only; no authentication (the server trusts its local client). Tested only with `mcp` 2.3.x.
 * The query cache is per process; the file watcher's run count is timing-dependent; restoring a backup on another
   machine keeps the old `root_path` values; junction protection was exercised on Windows only.

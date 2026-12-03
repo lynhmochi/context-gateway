@@ -40,12 +40,12 @@ MCP client (coordinator)
 |---|---|---|
 | Context Retrieval | `retrieval/` | FTS5 bm25 + cosine + recency + metadata, optional rerank; progressive stages `index` → `summary` → `chunk` → full source (`context_retrieve`) |
 | Project Memory | `memory/` | L0 working, L1 project, L2 historical, L3 raw sources (the indexed files themselves); versions, links, conflicts, tasks |
-| Semantic Search | `embeddings/` | `EmbeddingProvider` interface; default `HashingEmbedder`; `VectorBackend` interface; default brute-force cosine |
+| Semantic Search | `embeddings/` | `EmbeddingProvider` interface; default `HashingEmbedder`; exact cosine via Python or optional `sqlite-vec` |
 | Lexical Search | `retrieval/lexical.py`, `storage/migrations.py` | FTS5 `porter unicode61` with an extra identifier-split `terms` column |
-| Code Intelligence | `code/` | stdlib `ast` for Python, regex extractors for other languages, text-based references, import graph, git diff awareness, `NullLspAdapter` |
+| Code Intelligence | `code/` | Python `ast`, optional tree-sitter JS/JSX/TS/TSX, regex fallback, text-based references, import graph, git diff awareness, `NullLspAdapter` |
 | Context Assembly | `assembly/engine.py`, `assembly/profiles.py`, `assembly/render.py` | The core: gather → filter → allocate → place → verify on the rendered text |
 | Token Budget Manager | `tokens/counter.py` + budget logic in `assembly/engine.py` | per-category allocation with rollover, 10 % headroom, `over_budget` status instead of silent truncation |
-| Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact → normalised → near-duplicate (guarded by a critical-signature check) → previously delivered |
+| Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact, case/whitespace-normalised, formatting-only near copies, and previously delivered hashes; high shingle similarity alone never discards changed wording |
 | Provenance | chunk/memory rows + `context_receipts`, `receipt_items`, `retrieval_log` | source type, path/URI, content hash, timestamps, epistemic status, retrieval history |
 | Usage Analytics | `analytics/usage.py` | `usage_events` recorder; ESTIMATED savings; CLI `stats` / `usage`, tool `token_usage_report` |
 
@@ -61,7 +61,7 @@ src/context_gateway/
   embeddings/  base.py hashing.py providers.py service.py vectors.py
   assembly/    engine.py profiles.py dedup.py receipts.py render.py
   memory/      engine.py conflicts.py source.py types.py
-  code/        symbols.py deps.py git.py intel.py lsp.py source.py
+  code/        symbols.py tree_symbols.py deps.py git.py intel.py lsp.py source.py
   security/    paths.py secrets.py untrusted.py
   storage/     db.py migrations.py scope.py backup.py
   tokens/      counter.py
@@ -155,13 +155,15 @@ context assembly uses (`context_search` itself returns indexed sources only).
 * **Embeddings**: implement `EmbeddingProvider` (`embeddings/base.py`) and register it in `embeddings/providers.py`.
   Built in: `hashing` (default), `sentence-transformers` (optional extra), `openai-compatible` (HTTP), `none`.
   An unavailable provider degrades to lexical-only with a warning (scenario 17).
-* **Vector backend**: `VectorBackend` interface in `embeddings/vectors.py`. Only brute force is implemented.
-* **Language intelligence**: add a regex extractor in `code/symbols.py`; `code/lsp.py` defines the adapter
-  interface (no real adapter is bundled).
+* **Vector backend**: both implementations share the scoped float32 `vectors` table and write path. The default
+  caches decoded vectors in Python. `sqlite-vec` calls `vec_distance_cosine` in SQL after restricting project,
+  owner type, model, dimension and optional owner IDs, before top-k. No `vec0` tables or ANN index are created.
+* **Language intelligence**: `code/tree_symbols.py` walks packaged tree-sitter syntax trees for JS/JSX and TS/TSX.
+  File scanning, exclusions, generated-file checks and size limits apply before parsing. Errors from syntax
+  recovery are recorded on the source. `code/lsp.py` defines an adapter interface; none is bundled.
 * **Profiles**: override or add task profiles in `assembly.profiles` (config).
 
 ## Not implemented (deliberately honest)
 
-`sqlite-vec` backend (the config value warns and falls back to brute force), tree-sitter parsing, any real LSP
-adapter, type-aware reference resolution, neural conflict detection, LLM-written summaries (condensed text is
+ANN indexing, any real LSP adapter, type-aware reference resolution, neural conflict detection, LLM-written summaries (condensed text is
 extractive), HTTP/SSE transports (stdio only), authentication (the server trusts its local client).

@@ -24,14 +24,14 @@ It manages **context only**, never agent lifecycle.
 | Embeddings: pluggable `EmbeddingProvider`; default `HashingEmbedder` (512-d signed feature hashing of stemmed words, bigrams, char trigrams). Neural providers (sentence-transformers, OpenAI-compatible HTTP) are optional | Works offline; honest: approximate lexical-semantic, NO synonyms |
 | Hashing hits are verified by `shares_features` (shared stem or >=3 trigrams) before use | Calibration (`scratch/calibrate.py`, 60 random-garbage queries x 322 chunks) showed pure hash-collision cosines up to 0.33; the guard removed all of them (0/60 garbage queries returned a hit) while true matches kept sim 0.09-0.53 |
 | Provider failure => 30 s cooldown, lexical-only retrieval with a warning; index runs never fail because of embeddings, `backfill` repairs missing vectors later | Scenario 17 |
-| Retrieval = FTS5 bm25 (OR of quoted terms + prefix variants) + cosine (brute force, cached per data_version) + recency + metadata; weights in config; every item carries `retrieval_reason`; per-query LRU cache keyed by `data_version` | Explainable, invalidated by any write |
+| Retrieval = FTS5 bm25 (OR of quoted terms + prefix variants) + cosine (Python vectors cached per data_version, or a native sqlite-vec scan) + recency + metadata; weights in config; every item carries `retrieval_reason`; per-query LRU cache keyed by `data_version` | Explainable, invalidated by any write |
 | `chunks_fts` is one global table filtered by `project_id` at query time; bm25 IDF statistics therefore span projects (score magnitude only; content never crosses projects) | Known trade-off, documented |
 | `context_retrieve` serves only *indexed* sources (so .gitignore/sensitive/binary exclusions apply), through the path guard, freshness-checked (mtime+size, then hash), redacted, wrapped `<untrusted-data>` | Security |
 | Cross-project reads require an explicit grant (`projects.grant`, CLI-only), directional | Scenario 14 |
 | Assembly (`assembly/engine.py`): gather candidates (hybrid retrieval, memory plug-in later, optional repo map) -> filter (already-supplied, dedup, per-source cap, min relevance) -> allocate by profile fractions per category with rollover -> place each item as full > condensed > reference -> verify on the RENDERED text and downgrade until `used <= usable` | Budget is enforced on the delivered text, not on summed estimates |
 | Budget: `usable = budget - headroom(10%)`; required task/constraints/memory are never truncated; if they alone exceed `usable` the status is `over_budget`, optional items are omitted with `required_over_budget`, and a warning says so | No silent truncation |
 | 7 profiles (general, coding, debugging, architecture, testing, documentation, research) tune category fractions, retrieval weights, kind/test boosts; `coding` and `testing` share allocations but differ in ranking boosts | Profiles must change behaviour, verified in tests |
-| Dedup (`assembly/dedup.py`): exact hash, normalized hash, near-duplicate (3-shingle Jaccard >= 0.88) collapsed ONLY if the critical signature (numbers + negations/modals) is identical; Jaccard >= 0.5 with a different signature is reported `similar_but_different` and both are kept | Never merge text that disagrees on a number/prohibition |
+| Dedup (`assembly/dedup.py`): exact hash, case/whitespace-normalized hash retaining punctuation, near-duplicate (3-shingle Jaccard >= 0.88) with equivalent delimiter padding or a standalone editorial footer. Other similar wording is flagged rather than removed. Memory dedup confirms equality after the legacy, punctuation-blind DB hash lookup. | Repeated/swapped numbers, moved prohibitions and changed choices survive without migrating stored memories |
 | Receipts (`context_receipts`, `receipt_items`, `retrieval_log`, migration 3): each package records item ids, hashes, sources, token estimates; `previous_context_ids` accept package ids or item ids and suppress re-delivery; `context_diff` compares a package with the current index or another package | Scenarios 10, 12 |
 | Package text carries a SECURITY NOTE and every retrieved item sits in `<untrusted-data>` blocks; closing tags inside content are neutralised | Retrieved content is data, never instructions |
 | Memory (`memory/`, migration 4): tables `memories` (+`memory_versions`, `memory_links`, `memory_conflicts`, `tasks`, FTS `memories_fts`). L0 session / L1 project / L2 historical / L3 reference; ids `mem_*`; never physically deleted (archive / supersede only); every substantive edit writes a version row; optimistic concurrency via `expected_version` | Lifecycle + versioning (SPEC 3.1) |
@@ -56,19 +56,23 @@ It manages **context only**, never agent lifecycle.
 
 Phase 6 added: SQLite-API backup/restore (`storage/backup.py`, CLI `backup`/`restore`, restore verifies the file and keeps a `pre-restore-*.db` copy), polling file watcher (`indexing/watcher.py`, `serve --watch`), CLI `project list|grants|grant|revoke`, 4 MCP **resources** (`context-gateway://projects`, `.../project/{id}/state`, `.../decisions` (no memory bodies), `.../repository-map`), Windows junction/reparse-point escape fix in the scanner, removal of dead config keys/extras, compact `omitted` list (max 10 entries) in text-mode `context_assemble`, `mcp>=2.3` pin, `config.example.yaml` (loaded by a test), `.env.example`, `ARCHITECTURE.md`, `CONTRIBUTING.md`, README, `benchmarks/`, and an embedding-backfill query fix found by benchmarking (correlated `NOT EXISTS` -> `NOT IN`; no-op backfill 0.36 s -> ~0.04 s on a 8.7k-chunk index).
 
+Post-phase-6 hardening: 121 tests passed on Windows with both native extras and a local pretrained encoder;
+the base dev install passed 116 with five optional integrations skipped. Measured results and reproduction
+commands are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 Tools implemented: **26 / 26** (all names enumerated in SPEC §4; asserted by `tests/test_server.py::test_all_spec_tools_are_registered` and, over a real stdio subprocess, by `tests/test_stdio_integration.py`) plus 4 resources: project: `project_register`, `project_get_state`, `project_update_state`, `project_record_decision`, `project_task_history`; memory: `memory_search`, `memory_get`, `memory_create`, `memory_update`, `memory_archive`, `memory_link`, `memory_conflicts`; context: `context_search`, `context_retrieve`, `context_assemble`, `context_diff`, `context_explain`, `context_deduplicate`; code: `code_search`, `code_symbol_lookup`, `code_find_references`, `code_related_files`, `code_repository_map`; tokens: `token_estimate`, `token_budget_check`, `token_usage_report`. Scenarios 1-18 all have tests and pass. CLI: `init`, `index`, `serve [--watch] [--register-cwd]`, `search`, `assemble`, `memory list|inspect|add`, `project list|grants|grant|revoke`, `backup`, `restore`, `doctor`, `stats`, `usage`.
 
 ## Known issues / tech debt
-- Default embedder cannot match synonyms (by design). Measured: memory paraphrase recall@10 is 0.23 (lexical/hybrid) and 0.0 (semantic) vs 1.0 for keyword-overlap queries (`docs/BENCHMARKS.md` §6). `sentence-transformers` provider is written but NOT verified against the real library; the OpenAI-compatible provider is tested only against a fake HTTP server. `sqlite-vec` and tree-sitter are NOT implemented (`vector_backend=sqlite-vec` warns and falls back to brute force); LSP is an interface (`NullLspAdapter`) only.
-- Brute-force vector scan costs ~150 ms per semantic query at 8.7k chunks (hybrid p50 ~192 ms on the stdlib corpus).
+- Default hashing cannot match synonyms (by design). Local pretrained MiniLM was exercised offline; paraphrase recall@10 on the memory benchmark was 0.70 semantic / 0.633 hybrid. The OpenAI-compatible provider is tested against a fake HTTP server only.
+- Optional `sqlite-vec` uses native exact cosine on existing rows (no ANN). On 8,714 chunks semantic p50 was 77.0 ms vs 172.98 ms in Python in a paired run. Optional tree-sitter grammars cover JS/JSX and TS/TSX only. LSP is still an interface (`NullLspAdapter`).
 - Reference finding is text-based (word boundary), not type-aware.
 - Tested against `mcp` 2.3.0 only (the 1.x fallback import in `server/runtime.py` is untested). VS Code / GitHub Copilot host UIs were not run; only the stdio launch they use is verified by tests.
 - Token counts are ESTIMATES. The default chars/4 heuristic per-chunk error is about -33% to +36% vs tiktoken (400 stdlib chunks); package-level it overshot the *requested* budget by up to 1.074x on dense code (stdlib) and 1.035x on the self corpus, while always within budget by the gateway's own counter. For a hard guarantee use `tokens.tiktoken_mode=auto` (every package was within budget with it). tiktoken is only used if its encoding is cached (downloads only in `auto`).
 - Packages fill the budget (~88% utilisation): at 4000/8000 tokens a package is larger than the gold files alone (213% / 379% of the labelled files' size). Savings are "vs whole repo / whole files drawn from", not vs an agent that already knows the right file.
-- Near-duplicate detection wrongly dropped 3/20 one-number-changed variants in the benchmark (the critical-signature guard is not perfect); drops are listed so a coordinator can restore.
+- Deduplication is conservative about extras such as trailing comments: they may carry decisions. Case/whitespace normalization is not language-aware.
 - Condensed item text is extractive (signatures/first lines), not LLM-written.
 - `context_deduplicate` accepts item ids for indexed chunks and `mem_*` memories. `context_retrieve` is chunk-only (memories: `memory_get`).
-- Conflict detection is heuristic (lexical); it can miss paraphrased contradictions and flag benign number differences. Memory in `context_search` is opt-in (`kinds=["memory"]`).
+- Conflict detection now recognizes opposing explicit numeric bounds on otherwise identical rules but is still lexical; it can miss paraphrases and flag benign differences. Memory in `context_search` is opt-in (`kinds=["memory"]`).
 - `chunks_fts` / `memories_fts` are global and filtered by `project_id`; FTS IDF is shared across projects (scores only).
 - Analytics: cache hits cover the query-result cache of context/memory/code search, not retrieval inside `context_assemble`; the query cache is per process (separate CLI runs never hit it). Savings baselines assume an agent would otherwise read the whole selected files / whole index - an assumption, not a measurement. Model output tokens are unobservable (client-reported only).
 - Wire cost: the MCP SDK sends structured content AND an identical JSON text block (measured: text 1.0-1.3x structured chars), so a host forwarding both pays ~2x; the `context_assemble` envelope is ~1.46x the package text and is not counted in the package budget.
@@ -77,7 +81,7 @@ Tools implemented: **26 / 26** (all names enumerated in SPEC §4; asserted by `t
 
 ## How to run
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests -p no:cacheprovider        # full suite, 113 tests (pyproject already adds -q; a second -q hides the summary)
+.\.venv\Scripts\python.exe -m pytest tests -p no:cacheprovider        # full suite; optional integration tests skip without their extras/model
 .\.venv\Scripts\python.exe -m pytest tests\test_stdio_integration.py   # real stdio MCP end-to-end (slow marker)
 .\.venv\Scripts\python.exe -m context_gateway.cli --help
 $env:TIKTOKEN_CACHE_DIR="$PWD\logs\tiktoken-cache"; .\.venv\Scripts\python.exe benchmarks\run_benchmarks.py [--only indexing,latency,packages,compliance,dedup,memory,wire]
@@ -85,7 +89,7 @@ $env:TIKTOKEN_CACHE_DIR="$PWD\logs\tiktoken-cache"; .\.venv\Scripts\python.exe b
 Install deps: `python -m uv pip install --python .venv\Scripts\python.exe -e ".[dev]"`.
 
 ## Next steps
-1. Benchmark a real neural embedder (sentence-transformers / OpenAI-compatible) and verify those providers for real.
-2. Implement the `sqlite-vec` / ANN backend to cut the ~150 ms brute-force scan; tree-sitter extra; an LSP adapter.
-3. Consider a "stop when relevant content is covered" packaging mode (utilisation < budget) and a `structured-only` output to avoid the 2x wire duplication where the host allows it.
+1. Verify the OpenAI-compatible provider against a real local endpoint; broaden neural retrieval evaluation beyond MiniLM.
+2. Measure where exact vector scans cease to be practical before adding ANN; add an LSP adapter for type-aware references.
+3. Evaluate evidence coverage rather than just raising the score floor (0.65 reduced labelled-file hits from 17/18 to 13/18); design explicit per-project restore relocation with root validation and reindexing before serving from a moved checkout.
 4. Verify against the 1.x MCP SDK and real VS Code / Copilot hosts; add an auth story if a network transport is ever added.
