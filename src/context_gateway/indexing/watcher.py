@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,12 +21,17 @@ if TYPE_CHECKING:
 log = get_logger("watcher")
 _ALWAYS_IGNORED = frozenset({".git", ".context-gateway"})
 _MAX_PENDING_PATHS = 500  # beyond this a full incremental scan is cheaper than a long path list
+# watchdog's default (1 s) is how long its Windows emitter holds events before delivering them: measured end-to-end
+# 1.32 s per single write at debounce 0.3 s vs 0.43 s with 0.1 s, with no measurable idle CPU difference
+_OBSERVER_TIMEOUT_S = 0.1
 
 
 class ProjectWatcher:
-    def __init__(self, svc: Services, project_id: str, debounce_s: float | None = None):
+    def __init__(self, svc: Services, project_id: str, debounce_s: float | None = None,
+                 clock: Callable[[], float] = time.monotonic):
         self.svc = svc
         self.project_id = project_id
+        self._clock = clock
         self.root = Path(svc.projects.root_of(project_id)).resolve()
         self.debounce_s = max(0.05, debounce_s if debounce_s is not None else svc.settings.indexing.watch_debounce_s)
         self._lock = threading.Lock()
@@ -70,7 +76,7 @@ class ProjectWatcher:
                 self._pending.update(paths)
             if len(self._pending) > _MAX_PENDING_PATHS:
                 self._full = True
-            self._last_event = time.monotonic()
+            self._last_event = self._clock()
         self._wake.set()
 
     # ------------------------------------------------------------------ lifecycle
@@ -85,7 +91,7 @@ class ProjectWatcher:
                 outer.handle(event.event_type, str(event.src_path), str(getattr(event, "dest_path", "") or "") or None,
                              bool(event.is_directory))
 
-        self._observer = Observer()
+        self._observer = Observer(timeout=_OBSERVER_TIMEOUT_S)
         self._observer.schedule(_Handler(), str(self.root), recursive=True)
         self._observer.start()
         self._thread = threading.Thread(target=self._loop, name=f"cg-watch-{self.project_id}", daemon=True)
@@ -112,15 +118,24 @@ class ProjectWatcher:
             self._wake.clear()
             if self._stop.is_set():
                 return
-            with self._lock:
-                idle = time.monotonic() - self._last_event
-                ready = (self._pending or self._full) and idle >= self.debounce_s
-            if not ready:
-                if self._pending or self._full:
-                    self._stop.wait(max(0.02, self.debounce_s - idle))
-                    self._wake.set()
-                continue
-            self.flush()
+            wait = self.step()
+            if wait is not None:
+                self._stop.wait(wait)
+                self._wake.set()
+
+    def step(self) -> float | None:
+        """One scheduling decision, kept free of sleeping so it can be driven by an injected clock.
+
+        Flushes when the debounce window since the last event has elapsed. Returns the seconds still to wait when work
+        is pending but too fresh, or None when nothing is pending (or the flush ran and set its own wake-up)."""
+        with self._lock:
+            if not (self._pending or self._full):
+                return None
+            wait = self.debounce_s - (self._clock() - self._last_event)
+        if wait > 0:
+            return max(0.02, wait)
+        self.flush()
+        return None
 
     def flush(self) -> bool:
         """Index what changed. Returns False when the work was put back (busy or failed) for a later retry."""
@@ -148,7 +163,7 @@ class ProjectWatcher:
             with self._lock:
                 self._pending.update(paths)
                 self._full = self._full or full
-                self._last_event = time.monotonic()
+                self._last_event = self._clock()
             self._wake.set()
         return False
 

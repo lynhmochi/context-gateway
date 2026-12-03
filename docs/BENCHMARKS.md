@@ -18,7 +18,7 @@ independent tiktoken `cl100k_base` count.
 # optional: lets the independent tiktoken counter work offline after the first download
 $env:TIKTOKEN_CACHE_DIR = "$PWD\logs\tiktoken-cache"
 python benchmarks\run_benchmarks.py                        # everything, ~5 min
-python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing latency packages compliance dedup memory wire conflicts dedup-layout
+python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing latency packages compliance dedup memory wire conflicts dedup-layout cold-cli watcher
 # Follow-up: install tree-sitter, sqlite-vec and embeddings-local extras. Download the pretrained model separately.
 $env:HF_HUB_OFFLINE = "1"
 $env:CG_TEST_SENTENCE_MODEL = "C:\models\all-MiniLM-L6-v2"   # existing local model directory
@@ -304,6 +304,36 @@ lifetimes, preprocessor lines, regex literals, `a - -b`) plus prose and unsuppor
 double spaces, trailing double-space line breaks, tables and code fences stay significant and are kept. Only JavaScript
 has an independent-parser check; the other languages rely on those unit tests. Python figures from section 5 are
 unchanged (44,624 tokens after dedup without `language`, re-run after this change).
+
+## 10. One-shot CLI cost vs a cross-process cache, and real file-watcher latency
+
+`python benchmarks\run_benchmarks.py --only cold-cli,watcher` (`benchmarks/ops_timing.py`). Source copy of this
+repository (about 100 files), 8 distinct queries, Windows, Python 3.12.
+
+| Measure | Value |
+| --- | --- |
+| `context-gateway project list` (process start + CLI import, no retrieval) | 0.43 s |
+| `context-gateway search "<q>"`, one fresh process, median of 8 | 1.14 s |
+| same search inside a warm process, cache miss / hit | 36 ms / 0.16 ms |
+| retrieval share of a one-shot search | 3.2 % |
+| one-shot overhead that is neither start-up nor retrieval | 0.68 s |
+
+A cross-process result cache could remove at most the 36 ms retrieval (3 %) from a 1.14 s run, and would need its own
+invalidation and file-permission story, so none was built. The overhead is importing the MCP SDK through
+`server.tools_context` from the CLI's `search_response` import; that is not a listed weakness and was left unchanged.
+Long-lived `serve` processes already have the in-process cache.
+
+Watcher (debounce 0.3 s, real `watchdog` observer, 8 single writes, then 200 writes at 5 ms spacing):
+
+| Observer timeout | Single write to searchable (median / max) | 200-file burst |
+| --- | --- | --- |
+| watchdog default 1.0 s (before) | 1.33 s / 1.36 s | 1-2 index runs, 200/200 indexed |
+| 0.1 s (now) | 0.45 s / 0.47 s | 1 index run, 200/200 indexed, 0 errors |
+
+On Windows watchdog's emitter holds events for its timeout before delivering them (trace: event delivered 1.00 s
+after the write at the default, 0.11 s at 0.1 s); our scheduling adds the debounce and a 13 ms single-file index. The
+deterministic scheduling tests (`tests/test_watcher_clock.py`) use an injected clock; one real-time test keeps the
+single-write delay under 1.2 s and fails (1.33 s) if the old timeout returns.
 
 ## Known limits of these benchmarks
 

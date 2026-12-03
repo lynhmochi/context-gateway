@@ -45,6 +45,9 @@ from context_gateway.server.app import build_server  # noqa: E402
 from context_gateway.services import Services  # noqa: E402
 from context_gateway.tokens.counter import TokenCounter  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ops_timing  # noqa: E402
+
 # --------------------------------------------------------------------------------------------- corpora
 STDLIB = Path(sysconfig.get_paths()["stdlib"])
 SELF_COPY = ["src", "docs/SPEC.md", "README.md", "PROJECT_STATE.md", "ARCHITECTURE.md", "CONTRIBUTING.md", "pyproject.toml", "config.example.yaml"]
@@ -749,6 +752,8 @@ def main() -> int:
     available = {**BENCHES, "latency-vec": lambda w, ind: bench_latency(w, "sqlite-vec"),
                  "conflicts": lambda w, ind: bench_conflicts(w),
                  "dedup-layout": lambda w, ind: bench_dedup_layout(w),
+                 "cold-cli": lambda w, ind: ops_timing.bench_cold_cli(w, ROOT),
+                 "watcher": lambda w, ind: ops_timing.bench_watcher(w),
                  "packages-strict": lambda w, ind: bench_packages(w, ind, min_relevance=0.65),
                  "packages-compact": lambda w, ind: bench_packages(w, ind, strategy="compact"),
                  "packages-compact-sweep": lambda w, ind: bench_compact_sweep(w),
