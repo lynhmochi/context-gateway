@@ -36,7 +36,11 @@ class EmbeddingSettings(_Section):
     timeout_s: float = 10.0
     cache_enabled: bool = True
     min_score: float | None = None  # override the provider's default semantic score floor
-    vector_backend: Literal["bruteforce", "sqlite-vec"] = "bruteforce"
+    vector_backend: Literal["bruteforce", "sqlite-vec", "ivf"] = "bruteforce"
+    ivf_min_vectors: int = Field(20000, ge=1)  # ivf: spaces smaller than this are scanned exactly
+    ivf_nlist: int = Field(0, ge=0, le=4096)  # ivf: number of clusters; 0 = about sqrt(n)
+    ivf_nprobe: int = Field(0, ge=0, le=4096)  # ivf: clusters scanned per query; 0 = about 12% of them
+    ivf_cache_mb: int = Field(64, ge=0, le=4096)  # ivf: memory for recently used candidate vectors (0 = read them from SQLite each query)
 
 
 class TokenSettings(_Section):

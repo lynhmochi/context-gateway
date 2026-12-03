@@ -22,6 +22,8 @@ C = '#define F(x) x\nint f(int a) {\n    return a / 2; /* half */\n}\n'
 JAVA = 'class A {\n  String s = """\n      a  b\n      """;\n  int f() { return 1; }\n}\n'
 CS = 'class A {\n  string s = @"a  b";\n  int F() { return 1; }\n}\n'
 KT = 'fun f(a: Int): Int {\n    return a + 1\n}\n'
+STR = "#define STR(x) #x\nconst char *s = STR(a + b);\n"
+ASSERTS = "#include <assert.h>\nvoid f(void) {\n  assert(x);\n\n  assert(y);\n}\n"
 
 SAME_LAYOUT = [
     ("javascript", JS, 'function f(a,b){\n\tif (a>b) { return a+b; }\n\treturn "x  y";\n}'),
@@ -35,6 +37,13 @@ SAME_LAYOUT = [
     ("java", JAVA, 'class A {\n    String s = """\n      a  b\n      """;\n    int f() {return 1;}\n}\n'),
     ("csharp", CS, 'class A {\n    string s = @"a  b";\n    int F() { return 1; }\n}'),
     ("kotlin", KT, "fun f(a:Int):Int {\n  return a+1\n}"),
+    # spacing that a macro cannot observe: runs of blanks (`#x` collapses them), the gap before `(`, outside parentheses
+    ("c", STR, STR.replace("STR(a + b)", "STR(a  +  b)")),
+    ("c", STR, STR.replace("STR(a + b)", "STR (a + b)")),
+    ("c", "int f(int a) {\n  return a*2;\n}\n", "int f(int a){\n\treturn a  *  2;\n}\n"),
+    ("csharp", "var n = a+b;\nF(a + b);\n", "var   n = a + b;\nF(a  +  b);\n"),
+    ("rust", "let n=a+b;\nlet m = f!(a + b);\n", "let n = a + b;\nlet m = f!(a  +  b);\n"),
+    ("javascript", "const a = 1;\n\nconst b = 2;\n", "const a = 1;\n\n\n\nconst b = 2;\n"),
 ]
 
 CONTENT_CHANGES = [
@@ -81,6 +90,25 @@ CONTENT_CHANGES = [
     ("kotlin", 'val s = "a ${f(" x")}"\n', 'val s = "a ${f("x")}"\n'),
     ("kotlin", KT, KT.replace("a + 1", "a + 2")),
     ("kotlin", KT, KT.replace("fun f", "Fun f")),
+    # C/C++: `#x` stringifies the argument text, and a macro from an include cannot be ruled out
+    ("c", STR, STR.replace("STR(a + b)", "STR(a+b)")),
+    ("cpp", STR, STR.replace("STR(a + b)", "STR(a+ b)")),
+    ("c", STR, STR.replace("STR(a + b)", "STR((a + b))")),
+    ("c", STR, STR.replace("STR(a + b)", "STR((a)+ (b))")),
+    # C/C++: `__LINE__` (directly or via assert/logging macros) counts blank lines
+    ("c", ASSERTS, ASSERTS.replace("\n\n", "\n\n\n")),
+    ("cpp", ASSERTS, ASSERTS.replace("\n\n", "\n")),
+    ("c", "int l = __LINE__;\n\nint m = 1;\n", "int l = __LINE__;\nint m = 1;\n"),
+    # explicit source-location constructs make blank lines significant in other languages too
+    ("csharp", "void F([CallerLineNumber] int n = 0) {}\n\nint x;\n", "void F([CallerLineNumber] int n = 0) {}\nint x;\n"),
+    ("csharp", "#line 10\nint x;\n\nint y;\n", "#line 10\nint x;\nint y;\n"),
+    ("rust", "let n = line!();\n\nlet m = 1;\n", "let n = line!();\nlet m = 1;\n"),
+    ("javascript", "const l = __LINE__;\n\nconst m = 1;\n", "const l = __LINE__;\nconst m = 1;\n"),
+    # source-text capture: `[CallerArgumentExpression]` in C#, `stringify!` in Rust
+    ("csharp", "Debug.Assert(a+b > 0);\n", "Debug.Assert(a + b > 0);\n"),
+    ("rust", "let s = stringify!(a+b);\n", "let s = stringify!(a + b);\n"),
+    ("rust", "let s = m![a+b];\n", "let s = m![a + b];\n"),
+    ("rust", "let s = m!{a+b};\n", "let s = m!{a + b};\n"),
 ]
 
 

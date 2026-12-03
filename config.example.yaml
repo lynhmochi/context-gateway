@@ -21,7 +21,11 @@ embedding:
   timeout_s: 10.0
   cache_enabled: true
   min_score: null                   # override the provider's default semantic score floor
-  vector_backend: bruteforce        # sqlite-vec: native exact cosine scan; requires the sqlite-vec extra
+  vector_backend: bruteforce        # sqlite-vec: native exact scan (extra) | ivf: opt-in approximate index for large projects
+  ivf_min_vectors: 20000            # ivf only: below this many vectors a project is scanned exactly (no index is built)
+  ivf_nlist: 0                      # ivf only: 0 = auto (about sqrt(N) lists, 16..1024)
+  ivf_nprobe: 0                     # ivf only: lists probed per query; 0 = auto (25% of lists, at least 4); higher = better recall, slower
+  ivf_cache_mb: 64                  # ivf only: in-process cache of candidate vectors; 0 disables it
 
 tokens:
   encoding: cl100k_base

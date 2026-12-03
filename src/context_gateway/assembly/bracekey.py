@@ -6,6 +6,17 @@ comments, and the position of every line break (ASI and preprocessor lines depen
 where removing it could glue two tokens together (`a - -b` vs `a--b`, `x in y`). Anything the lexer is unsure about
 (unterminated literals, JSX, interpolated strings, nested templates, C++ raw strings) returns None, so the caller
 keeps the text instead of guessing.
+
+Some constructs let code outside the chunk observe layout, so they are compared more strictly:
+* C/C++ (macros may come from an include, so a call cannot be told from a macro): whether whitespace exists between
+  two tokens inside parentheses is kept, because `#x` stringifies `STR(a+b)` and `STR(a + b)` differently, and the
+  number of blank lines is kept because `__LINE__` (reached through `assert`, logging macros, ...) counts them.
+* C#: the same parenthesis rule (`[CallerArgumentExpression]` captures argument text) and, when the text mentions
+  `CallerLineNumber` or `#line`, blank lines are kept.
+* Rust: spacing inside `name!(...)`/`[...]`/`{...}` macro invocations (`stringify!`), and blank lines when `line!()` appears.
+* Any language that mentions `__LINE__`: blank lines are kept.
+Reflection that reads source text (JavaScript `Function.prototype.toString`) and stack-trace line numbers are not
+modelled: they are the declared boundary of layout equivalence.
 """
 
 from __future__ import annotations
@@ -28,6 +39,9 @@ _RUST_CHAR = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^\\'\n
 _TRIPLE_QUOTE_LANGUAGES = frozenset({"java", "kotlin", "csharp"})
 _NESTED_COMMENT_LANGUAGES = frozenset({"rust", "kotlin"})
 _PREPROCESSOR_LANGUAGES = frozenset({"c", "cpp", "csharp"})
+_PAREN_SPACING_LANGUAGES = frozenset({"c", "cpp", "csharp"})
+_ALWAYS_KEEP_LINES = frozenset({"c", "cpp"})
+_LINE_REFERENCE = re.compile(r"__LINE__|\bline\s*!|CallerLineNumber|^[ \t]*#[ \t]*line\b", re.MULTILINE)
 
 
 class _Unknown(Exception):
@@ -162,8 +176,12 @@ def _read_regex(src: str, i: int) -> int:
     raise _Unknown("unterminated regex")
 
 
-def _lex(src: str, language: str) -> list[tuple[str, str]]:
+def _lex(src: str, language: str, *, keep_blank_lines: bool = False) -> list[tuple[str, str]]:
     js = language in ("javascript", "typescript")
+    paren_spacing = language in _PAREN_SPACING_LANGUAGES
+    rust_macros = language == "rust"
+    sig_stack: list[bool] = []  # parallel to depth_stack: groups whose inner spacing is observable by a macro
+    sig_depth = 0
     toks: list[tuple[str, str]] = []
     depth_stack: list[str] = []
     ctrl_stack: list[bool] = []  # parallel to depth_stack: True for the parens of if/while/for/with
@@ -175,7 +193,7 @@ def _lex(src: str, language: str) -> list[tuple[str, str]]:
 
     def emit(kind: str, text: str) -> None:
         nonlocal space
-        if space and toks and toks[-1][0] != "n" and _glues(toks, kind, text):
+        if space and toks and toks[-1][0] != "n" and (sig_depth > 0 or _glues(toks, kind, text)):
             toks.append(("m", " "))
         toks.append((kind, text))
         space = False
@@ -187,7 +205,7 @@ def _lex(src: str, language: str) -> list[tuple[str, str]]:
             i += 1
             continue
         if c == "\n":
-            if toks and toks[-1][0] != "n":
+            if toks and (keep_blank_lines or toks[-1][0] != "n"):
                 toks.append(("n", ""))
             space, line_start = False, True
             i += 1
@@ -287,15 +305,22 @@ def _lex(src: str, language: str) -> list[tuple[str, str]]:
             emit("w", src[i:j])
             i = j
             continue
+        opens_sig = False
         if c in "([{":
-            word = next((t for t in reversed(toks) if t[0] != "m"), None)
+            real = [t for t in toks[-4:] if t[0] != "m"]
+            word = real[-1] if real else None
             ctrl_stack.append(c == "(" and word is not None and word[0] == "w" and word[1] in _CONTROL_KEYWORDS)
             depth_stack.append(c)
+            opens_sig = (c == "(" and paren_spacing) or (
+                rust_macros and len(real) >= 2 and real[-1] == ("o", "!") and real[-2][0] == "w")
+            sig_stack.append(opens_sig)
         elif c in ")]}":
             if not depth_stack or depth_stack.pop() != pairs[c]:
                 raise _Unknown("unbalanced brackets")
             ctrl_close = ctrl_stack.pop() and c == ")"
+            sig_depth -= sig_stack.pop()
         emit(kind, c)
+        sig_depth += opens_sig
         i += 1
     if depth_stack:
         raise _Unknown("unbalanced brackets")
@@ -312,7 +337,7 @@ def brace_token_key(text: str, language: str | None) -> str | None:
     if language in ("javascript", "typescript") and _JSX.search(src):
         return None
     try:
-        tokens = _lex(src, language)
+        tokens = _lex(src, language, keep_blank_lines=language in _ALWAYS_KEEP_LINES or bool(_LINE_REFERENCE.search(src)))
     except _Unknown:
         return None
     h = hashlib.sha256(language.encode())

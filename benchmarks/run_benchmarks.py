@@ -50,6 +50,8 @@ import jsrefs_eval  # noqa: E402
 import lsp_warm  # noqa: E402
 import ops_timing  # noqa: E402
 import refs_eval  # noqa: E402
+import secondary_eval  # noqa: E402
+import vector_index_eval  # noqa: E402
 
 # --------------------------------------------------------------------------------------------- corpora
 STDLIB = Path(sysconfig.get_paths()["stdlib"])
@@ -360,6 +362,33 @@ def bench_packages(work: Path, ind: TokenCounter | None, *, min_relevance: float
         svc.close()
 
 
+def bench_secondary(work: Path) -> dict[str, Any]:
+    """fill vs compact on secondary evidence (callers, tests, docs) next to the 18 primary-file labels. The corpus adds
+    tests/ to the usual 'self' corpus so the test labels are reachable; the default strategy is changed only on this evidence."""
+    corpus = work / "corpus-selfsec"
+    if corpus.exists():
+        shutil.rmtree(corpus)
+    prepare_corpus("self", work)
+    shutil.copytree(work / "corpus-self", corpus)
+    shutil.copytree(ROOT / "tests", corpus / "tests", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    out: dict[str, Any] = {"strategies": {}}
+    for strategy, floor, novelty in (("fill", None, None), ("compact", None, None), ("compact", 0.3, 0.15), ("compact", 0.4, 0.2),
+                                     ("compact", 0.0, 0.0)):
+        tag = strategy if floor is None else f"compact(floor={floor},novelty={novelty})"
+        svc = make_services(work, f"secondary-{tag}", assembly={} if floor is None else
+                            {"compact_relative_floor": floor, "compact_min_novelty": novelty})
+        try:
+            info = index_corpus(svc, corpus, "self")
+            out["files_indexed"] = info["files_indexed"]
+            out["strategies"][tag] = secondary_eval.evaluate(svc, "self", SELF_TASKS, SELF_PREFIX, strategy=strategy)
+        finally:
+            svc.close()
+    out["labels"] = {c: sum(len(s[c]) for s in secondary_eval.SECONDARY) for c in secondary_eval.CLASSES}
+    out["note"] = ("labels were written by hand before the run; recall is file-level (a labelled file counts when any of it is "
+                   "delivered); 'any' also counts reference pointers")
+    return out
+
+
 def bench_compact_sweep(work: Path) -> dict[str, Any]:
     """Size vs gold-file retention of the compact strategy across gate settings (0/0 disables both gates)."""
     corpus = prepare_corpus("self", work)
@@ -600,8 +629,11 @@ async def _memory_eval(svc: Services, pid: str) -> dict[str, Any]:
     return out
 
 
-def bench_memory(work: Path, local: bool = False) -> dict[str, Any]:
-    embedding = {}
+def bench_memory(work: Path, local: bool = False, http_model: str | None = None) -> dict[str, Any]:
+    embedding: dict[str, Any] = {}
+    if http_model:
+        embedding = {"provider": "openai-compatible", "model": http_model, "base_url": "http://127.0.0.1:11434/v1",
+                     "timeout_s": 120.0, "batch_size": 64, **json.loads(os.environ.get("CG_BENCH_EMBED_EXTRA", "{}"))}
     if local:
         path = os.environ.get("CG_TEST_SENTENCE_MODEL")
         if not path or not Path(path).is_dir():
@@ -760,10 +792,27 @@ def main() -> int:
                  "refs": lambda w, ind: refs_eval.bench_refs(w, ROOT),
                  "lsp-warm": lambda w, ind: lsp_warm.bench_lsp_warm(w, ROOT),
                  "js-refs": lambda w, ind: jsrefs_eval.bench_js_refs(w),
+                 "vector-index": lambda w, ind: vector_index_eval.bench_vector_index(
+                     w, STDLIB_QUERIES, name="vecidx", embedding={"provider": "hashing"}),
+                 "vector-index-big": lambda w, ind: vector_index_eval.bench_vector_index(
+                     w, STDLIB_QUERIES, name="vecbig", embedding={"provider": "hashing"},
+                     corpus=vector_index_eval.prepare_big_corpus(w), sizes=(10000, 20000, 40000)),
+                 "vector-index-ollama-big": lambda w, ind: vector_index_eval.bench_vector_index(
+                     w, STDLIB_QUERIES, name="vecollamabig", corpus=vector_index_eval.prepare_big_corpus(w), sizes=(10000,),
+                     reuse=bool(os.environ.get("CG_BENCH_REUSE")),
+                     embedding={"provider": "openai-compatible", "model": "all-minilm",
+                                "base_url": "http://127.0.0.1:11434/v1", "timeout_s": 120.0, "batch_size": 64}),
+                 "vector-index-ollama": lambda w, ind: vector_index_eval.bench_vector_index(
+                     w, STDLIB_QUERIES, name=os.environ.get("CG_BENCH_VEC_NAME", "vecollama"), sizes=(2000, 5000),
+                     reuse=bool(os.environ.get("CG_BENCH_REUSE")),
+                     embedding={"provider": "openai-compatible", "model": os.environ.get("CG_BENCH_OLLAMA_MODEL", "all-minilm"),
+                                "base_url": "http://127.0.0.1:11434/v1", "timeout_s": 120.0, "batch_size": 64}),
                  "packages-strict": lambda w, ind: bench_packages(w, ind, min_relevance=0.65),
                  "packages-compact": lambda w, ind: bench_packages(w, ind, strategy="compact"),
                  "packages-compact-sweep": lambda w, ind: bench_compact_sweep(w),
-                 "memory-local": lambda w, ind: bench_memory(w, local=True)}
+                 "packages-secondary": lambda w, ind: bench_secondary(w),
+                 "memory-local": lambda w, ind: bench_memory(w, local=True),
+                 "memory-http": lambda w, ind: bench_memory(w, http_model=os.environ.get("CG_BENCH_OLLAMA_MODEL", "all-minilm"))}
     ap.add_argument("--only", help="comma separated subset of: " + ",".join(available))
     ap.add_argument("--work-dir", default=str(ROOT / "logs" / "bench"))
     ap.add_argument("--out", default=str(ROOT / "benchmarks" / "results" / "latest.json"))

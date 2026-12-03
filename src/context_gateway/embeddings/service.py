@@ -14,6 +14,7 @@ from ..storage.db import Database
 from ..storage.scope import ProjectScope
 from ..util import now
 from .base import EmbeddingProvider, pack
+from .ivf import IvfBackend
 from .providers import build_provider
 from .vectors import BruteForceBackend, SqliteVecBackend, VectorBackend
 
@@ -51,11 +52,18 @@ class EmbeddingService:
                 log.warning(self.backend_note)
             else:
                 backend = SqliteVecBackend()
+        if backend is None and settings.embedding.vector_backend == "ivf":
+            e = settings.embedding
+            backend = IvfBackend(min_vectors=e.ivf_min_vectors, nlist=e.ivf_nlist, nprobe=e.ivf_nprobe, cache_mb=e.ivf_cache_mb)
         self.backend = backend or BruteForceBackend()
         self._failed_until = 0.0
         self._last_error: str | None = None
 
     # ------------------------------------------------------------------ availability
+    def close(self) -> None:
+        if isinstance(self.backend, IvfBackend):
+            self.backend.close()
+
     @property
     def model_key(self) -> str:
         return self.provider.model_key
@@ -82,6 +90,7 @@ class EmbeddingService:
             "reason": reason,
             "vector_backend": self.backend.name,
             "backend_note": self.backend_note,
+            "index": self.backend.describe() if isinstance(self.backend, IvfBackend) else None,
             "quality": "approximate (feature hashing, no synonyms)" if self.provider.name == "hashing"
             else ("neural embeddings" if ok else "unavailable"),
         }

@@ -187,4 +187,7 @@ class Services:
         try:
             self.lsp.close()
         finally:
-            self.db.close()
+            try:
+                self.embeddings.close()
+            finally:
+                self.db.close()
