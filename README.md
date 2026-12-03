@@ -27,7 +27,8 @@ python -m venv .venv
 ```
 
 Optional extras (independent): `embeddings-local` for local neural embeddings, `sqlite-vec` for native vector
-search, and `tree-sitter` for structural JavaScript/JSX and TypeScript/TSX declarations and imports. For
+search, `tree-sitter` for structural JavaScript/JSX and TypeScript/TSX declarations and imports, and `lsp` for
+position-based Python references through a local language server. For
 example, `pip install -e ".[tree-sitter,sqlite-vec]"`. After installing grammars, run `context-gateway index . --force`
 to reparse previously indexed files. On macOS/Linux use `.venv/bin/...`.
 
@@ -172,6 +173,24 @@ percent (measured, see benchmarks): for hard budget guarantees use `tokens.tikto
 is reserved. Savings figures are **estimated**, not provider billing, and make no claim about provider-side prompt
 caching.
 
+## Code references
+
+`code_find_references` is **lexical** by default: a word-boundary match over indexed chunks that cannot tell two
+same-named symbols apart. With the `lsp` extra and `code.lsp: pylsp`, passing the position of a use or definition
+(`path`, `line`, optional 1-based `column`) in a Python file resolves references with a local python-lsp-server/Jedi
+process instead (`method` starts `lsp:pylsp`). Verified with python-lsp-server 1.15.0 / Jedi 0.20.1: for two classes
+that both define `save`, each position returns only its own call sites. Each request starts a fresh server
+(0.96-1.09 s per request over 6 requests on a 4-file test project). If the server is missing, fails, times out or the
+file is not Python, the result is lexical and `lsp_fallback_reason` says why.
+
+Trust boundary: the gateway starts the server itself (`<its python> -I -m context_gateway.code.pylsp_runner`, from
+its own data directory); no command, plugin, virtualenv, or linter/formatter config from the repository is used. Only
+pylsp's built-in Jedi reference/definition providers are registered, and the server refuses to start if anything
+else is. Jedi reads and statically analyses the project's Python files on the local machine, communicating over
+stdio only; parse trees are kept in memory. Returned locations are kept only if they resolve inside the project root
+and are indexed sources (excluded, ignored and sensitive files are dropped and counted in `filtered`); line text is
+redacted like other output.
+
 ## Security and data handling
 
 Local-first storage; project-level isolation enforced at a single SQL choke point; workspace boundaries and
@@ -182,8 +201,10 @@ versioned migrations; `context-gateway backup` / `restore` (restore with the ser
 
 ## What is not implemented / known weaknesses
 
-* No bundled LSP adapter: references remain text matches, not resolved symbols. Python uses `ast`; JS/TS can use the
-  optional tree-sitter grammars. Without them, and for other supported code languages, extraction uses regex.
+* References are lexical unless the optional local language server is enabled, and that covers Python only, needs a
+  position, and spawns one server per request (no persistent server or cross-request cache). Python symbols use
+  `ast`; JS/TS can use the optional tree-sitter grammars. Without them, and for other supported code languages,
+  extraction uses regex.
 * Both vector backends still scan candidate vectors. Default hashing has no synonym knowledge; the local MiniLM
   result above is one model and one small corpus, not evidence about other models or HTTP providers.
 * Conflict detection between memories is a lexical heuristic: it can miss paraphrased contradictions and flag benign

@@ -64,8 +64,8 @@ Tools implemented: **26 / 26** (all names enumerated in SPEC §4; asserted by `t
 
 ## Known issues / tech debt
 - Default hashing cannot match synonyms (by design). Local pretrained MiniLM was exercised offline; paraphrase recall@10 on the memory benchmark was 0.70 semantic / 0.633 hybrid. The OpenAI-compatible provider is tested against a fake HTTP server only.
-- Optional `sqlite-vec` uses native exact cosine on existing rows (no ANN). On 8,714 chunks semantic p50 was 77.0 ms vs 172.98 ms in Python in a paired run. Optional tree-sitter grammars cover JS/JSX and TS/TSX only. LSP is still an interface (`NullLspAdapter`).
-- Reference finding is text-based (word boundary), not type-aware.
+- Optional `sqlite-vec` uses native exact cosine on existing rows (no ANN). On 8,714 chunks semantic p50 was 77.0 ms vs 172.98 ms in Python in a paired run. Optional tree-sitter grammars cover JS/JSX and TS/TSX only.
+- References are lexical (word boundary) by default. Optional `code.lsp: pylsp` (extra `lsp`, verified with python-lsp-server 1.15.0 / Jedi 0.20.1) resolves Python references from a position; it starts one server per request (no warm server) and covers Python only. Results are restricted to indexed files under the root; fallbacks are labelled `lexical` with `lsp_fallback_reason`.
 - Tested against `mcp` 2.3.0 only (the 1.x fallback import in `server/runtime.py` is untested). VS Code / GitHub Copilot host UIs were not run; only the stdio launch they use is verified by tests.
 - Token counts are ESTIMATES. The default chars/4 heuristic per-chunk error is about -33% to +36% vs tiktoken (400 stdlib chunks); package-level it overshot the *requested* budget by up to 1.074x on dense code (stdlib) and 1.035x on the self corpus, while always within budget by the gateway's own counter. For a hard guarantee use `tokens.tiktoken_mode=auto` (every package was within budget with it). tiktoken is only used if its encoding is cached (downloads only in `auto`).
 - Packages fill the budget (~88% utilisation): at 4000/8000 tokens a package is larger than the gold files alone (213% / 379% of the labelled files' size). Savings are "vs whole repo / whole files drawn from", not vs an agent that already knows the right file.
@@ -90,6 +90,6 @@ Install deps: `python -m uv pip install --python .venv\Scripts\python.exe -e ".[
 
 ## Next steps
 1. Verify the OpenAI-compatible provider against a real local endpoint; broaden neural retrieval evaluation beyond MiniLM.
-2. Measure where exact vector scans cease to be practical before adding ANN; add an LSP adapter for type-aware references.
+2. Measure where exact vector scans cease to be practical before adding ANN; consider a warm (per-session) language server and adapters for other languages.
 3. Evaluate evidence coverage rather than just raising the score floor (0.65 reduced labelled-file hits from 17/18 to 13/18).
 4. Verify against the 1.x MCP SDK and real VS Code / Copilot hosts; add an auth story if a network transport is ever added.

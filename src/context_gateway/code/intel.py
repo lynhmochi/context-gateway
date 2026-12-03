@@ -1,8 +1,9 @@
 """Code intelligence over the index: symbol lookup, references, related files, repository map.
 
 Honest scope: everything here is derived from the gateway's own index (AST, tree-sitter or regex extraction)
-plus text matching. Reference finding is TEXT-BASED, not semantic: it cannot distinguish two
-unrelated symbols that share a name. An LSP adapter (see code/lsp.py) is the intended upgrade path."""
+plus text matching. Reference finding is LEXICAL by default: it cannot distinguish two unrelated symbols that share
+a name. With `code.lsp = "pylsp"` and a position (path + line), Python references are resolved semantically by a
+local language server (code/lsp.py); results are still limited to indexed files under the project root."""
 
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from ..security.untrusted import detect_injection, wrap_untrusted
 from ..storage.scope import ProjectScope
 from ..tokens.counter import TokenCounter
 from ..util import split_identifier
+from .lsp import LspAdapter, NullLspAdapter, utf16_to_index
 from .source import SourceReader
 
 _IDENT = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
@@ -44,11 +46,49 @@ def is_test_path(path: str) -> bool:
     return bool(_TEST_RE.search(path))
 
 
+_LEXICAL_METHOD = ("lexical (text-based word-boundary match over indexed chunks; not semantic: same-named unrelated "
+                   "symbols are not distinguished)")
+_REF_ORDER = {"definition": 0, "import": 1, "call": 2, "reference": 3, "comment": 4}
+
+
+def _word_re(symbol: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![\w$]){re.escape(symbol)}(?![\w$])")
+
+
+def _norm_prefix(prefix: str | None) -> str:
+    return (prefix or "").replace("\\", "/").lstrip("./").rstrip("/")
+
+
+def _ref_type(text: str, is_definition: bool, call_re: re.Pattern[str]) -> str:
+    if is_definition:
+        return "definition"
+    if _IMPORT_LINE.match(text):
+        return "import"
+    if _COMMENT_LINE.match(text):
+        return "comment"
+    if call_re.search(text):
+        return "call"
+    return "reference"
+
+
+def _references_out(symbol: str, refs: list[dict[str, Any]], limit: int, method: str, note: str) -> dict[str, Any]:
+    refs.sort(key=lambda x: (_REF_ORDER[x["type"]], x["is_test"], x["path"], x["line"], x.get("column", 0)))
+    by_type: dict[str, int] = defaultdict(int)
+    for x in refs:
+        by_type[x["type"]] += 1
+    return {
+        "symbol": symbol, "references": refs[:limit], "total": len(refs), "returned": min(len(refs), limit),
+        "truncated": len(refs) > limit, "by_type": dict(by_type), "files": sorted({x["path"] for x in refs})[:100],
+        "method": method, "note": note,
+    }
+
+
 class CodeIntel:
-    def __init__(self, settings: Settings, tokens: TokenCounter, reader: SourceReader):
+    def __init__(self, settings: Settings, tokens: TokenCounter, reader: SourceReader, lsp: LspAdapter | None = None):
         self.settings = settings
         self.tokens = tokens
         self.reader = reader
+        self.lsp: LspAdapter = lsp or NullLspAdapter()
 
     # ------------------------------------------------------------------ symbols
     def symbol_lookup(
@@ -146,14 +186,28 @@ class CodeIntel:
         path_prefix: str | None = None,
         limit: int = 50,
         include_tests: bool = True,
+        root: Path | None = None,
+        path: str | None = None,
+        line: int | None = None,
+        column: int | None = None,
     ) -> dict[str, Any]:
         symbol = (symbol or "").strip().split(".")[-1]
         if not _IDENT.match(symbol):
             raise InvalidInput("symbol must be an identifier (letters, digits, _ or $)")
         limit = max(1, min(limit, 500))
+        fallback_reason = None
+        if path is not None or line is not None or column is not None:
+            if path is None or line is None or root is None:
+                raise InvalidInput("position-based lookup needs path and line (column is optional)")
+            result, fallback_reason = self._lsp_references(
+                scope, root, symbol, path, line, column, path_prefix=path_prefix, limit=limit,
+                include_tests=include_tests,
+            )
+            if result is not None:
+                return result
         params: dict[str, Any] = {}
         filt = _prefix_clause(path_prefix, params)
-        pattern = re.compile(rf"(?<![\w$]){re.escape(symbol)}(?![\w$])")
+        pattern = _word_re(symbol)
         call_re = re.compile(rf"(?<![\w$]){re.escape(symbol)}\s*\(")
         chunk_rows = scope.query(
             "SELECT c.start_line, c.content, s.path, s.id AS sid FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid "
@@ -161,7 +215,31 @@ class CodeIntel:
             f"WHERE chunks_fts MATCH :q AND c.project_id = :project_id{filt} ORDER BY s.path, c.start_line LIMIT 400",
             {"q": f'"{symbol}"', **params},
         )
-        defs = {
+        defs = self._definition_lines(scope, symbol)
+        refs: list[dict[str, Any]] = []
+        seen: set[tuple[str, int]] = set()
+        for r in chunk_rows:
+            if not include_tests and is_test_path(r["path"]):
+                continue
+            for i, text in enumerate(r["content"].split("\n")):
+                if not pattern.search(text):
+                    continue
+                ln = int(r["start_line"]) + i
+                if (r["path"], ln) in seen:
+                    continue
+                seen.add((r["path"], ln))
+                refs.append({"path": r["path"], "line": ln, "type": _ref_type(text, (r["path"], ln) in defs, call_re),
+                             "text": text.strip()[:200], "is_test": is_test_path(r["path"])})
+        out = _references_out(symbol, refs, limit, _LEXICAL_METHOD,
+                              "" if refs else "no references found in the indexed sources")
+        if fallback_reason:
+            out["lsp_fallback_reason"] = fallback_reason
+            out["note"] = (f"language server not used ({fallback_reason}); lexical results may include unrelated "
+                           f"same-named symbols. {out['note']}").strip()
+        return out
+
+    def _definition_lines(self, scope: ProjectScope, symbol: str) -> set[tuple[str, int]]:
+        return {
             (r["path"], int(r["start_line"]))
             for r in scope.query(
                 "SELECT s.path, y.start_line FROM symbols y JOIN sources s ON s.id = y.source_id AND s.project_id = y.project_id "
@@ -169,42 +247,93 @@ class CodeIntel:
                 {"n": symbol},
             )
         }
+
+    def _lsp_references(
+        self, scope: ProjectScope, root: Path, symbol: str, path: str, line: int, column: int | None, *,
+        path_prefix: str | None, limit: int, include_tests: bool,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Semantic references through the configured language server, or (None, reason) to fall back to lexical."""
+        row = self.reader.source_row(scope, root, path)  # NotFound unless an indexed (non-excluded) file
+        rel = row["path"]
+        abs_path = self.reader.guard.resolve_in_project(root, rel)
+        try:
+            lines = abs_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            raise NotFound(f"cannot read {rel!r}: {exc}") from exc
+        if not 1 <= line <= len(lines):
+            raise InvalidInput(f"line {line} is outside {rel!r} (1-{len(lines)})")
+        word = _word_re(symbol)
+        if column is None:
+            m = word.search(lines[line - 1])
+            if m is None:
+                raise InvalidInput(f"{symbol!r} does not occur on line {line} of {rel!r}",
+                                   hint="pass the line of a definition or use of the symbol, or omit path/line")
+            column = m.start() + 1
+        elif not any(m.start() < column <= m.end() for m in word.finditer(lines[line - 1])):
+            raise InvalidInput(f"column {column} on line {line} of {rel!r} is not on {symbol!r}")
+        reason = self.lsp.unavailable_reason()
+        if reason:
+            return None, reason
+        if row["language"] not in self.lsp.languages:
+            return None, f"{self.lsp.name} does not handle {row['language'] or 'this file type'} files"
+        try:
+            locations = self.lsp.references(root, abs_path, line, column)
+        except Exception as exc:  # the language server is an enhancement; never fail the lookup because of it
+            return None, f"{self.lsp.name} failed: {exc}"
+        root_resolved = root.resolve()
+        prefix = _norm_prefix(path_prefix)
+        defs = self._definition_lines(scope, symbol)
+        call_re = re.compile(rf"(?<![\w$]){re.escape(symbol)}\s*\(")
+        indexed: dict[str, bool] = {rel: True}
+        texts: dict[str, list[str]] = {rel: lines}
+        dropped = {"outside_root": 0, "not_indexed": 0}
         refs: list[dict[str, Any]] = []
-        seen: set[tuple[str, int]] = set()
-        for r in chunk_rows:
-            if not include_tests and is_test_path(r["path"]):
+        seen: set[tuple[str, int, int]] = set()
+        for loc in locations:
+            try:
+                resolved = Path(loc.path).resolve()
+            except (OSError, RuntimeError):
+                dropped["outside_root"] += 1
                 continue
-            for i, line in enumerate(r["content"].split("\n")):
-                if not pattern.search(line):
-                    continue
-                ln = int(r["start_line"]) + i
-                if (r["path"], ln) in seen:
-                    continue
-                seen.add((r["path"], ln))
-                if (r["path"], ln) in defs:
-                    typ = "definition"
-                elif _IMPORT_LINE.match(line):
-                    typ = "import"
-                elif _COMMENT_LINE.match(line):
-                    typ = "comment"
-                elif call_re.search(line):
-                    typ = "call"
-                else:
-                    typ = "reference"
-                refs.append({"path": r["path"], "line": ln, "type": typ, "text": line.strip()[:200],
-                             "is_test": is_test_path(r["path"])})
-        order = {"definition": 0, "import": 1, "call": 2, "reference": 3, "comment": 4}
-        refs.sort(key=lambda x: (order[x["type"]], x["is_test"], x["path"], x["line"]))
-        by_type: dict[str, int] = defaultdict(int)
-        for x in refs:
-            by_type[x["type"]] += 1
-        files = sorted({x["path"] for x in refs})
-        return {
-            "symbol": symbol, "references": refs[:limit], "total": len(refs), "returned": min(len(refs), limit),
-            "truncated": len(refs) > limit, "by_type": dict(by_type), "files": files[:100],
-            "method": "text-based (word-boundary match over indexed chunks); not a semantic/type-aware analysis",
-            "note": "" if refs else "no references found in the indexed sources",
-        }
+            if not resolved.is_relative_to(root_resolved):
+                dropped["outside_root"] += 1
+                continue
+            loc_rel = resolved.relative_to(root_resolved).as_posix()
+            if loc_rel not in indexed:
+                indexed[loc_rel] = scope.query_one(
+                    "SELECT 1 FROM sources WHERE project_id = :project_id AND path = :p AND status = 'indexed'",
+                    {"p": loc_rel},
+                ) is not None
+            if not indexed[loc_rel]:  # excluded, ignored, sensitive, generated or not yet indexed
+                dropped["not_indexed"] += 1
+                continue
+            key = (loc_rel, loc.line, loc.column)
+            if key in seen or (prefix and loc_rel != prefix and not loc_rel.startswith(prefix + "/")):
+                continue
+            if not include_tests and is_test_path(loc_rel):
+                continue
+            seen.add(key)
+            if loc_rel not in texts:
+                try:
+                    texts[loc_rel] = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    texts[loc_rel] = []
+            file_lines = texts[loc_rel]
+            text = file_lines[loc.line - 1] if 0 < loc.line <= len(file_lines) else ""
+            col = utf16_to_index(text, loc.column - 1) + 1
+            if self.settings.security.redact_secrets:
+                text = self.reader.secrets.redact(text).text
+            refs.append({"path": loc_rel, "line": loc.line, "column": col,
+                         "type": _ref_type(text, (loc_rel, loc.line) in defs, call_re),
+                         "text": text.strip()[:200], "is_test": is_test_path(loc_rel)})
+        out = _references_out(
+            symbol, refs, limit,
+            f"lsp:{self.lsp.name} (semantic: resolved by a local language server from the given position; only "
+            "indexed files under the project root are returned)",
+            "" if refs else "the language server found no references in indexed files",
+        )
+        out.update(position={"path": rel, "line": line, "column": column}, filtered=dropped)
+        return out, None
 
     # ------------------------------------------------------------------ related files
     def related_files(

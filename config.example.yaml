@@ -92,6 +92,10 @@ analytics:
   enabled: true
   retention_days: 90
 
+code:
+  lsp: "off"                        # off | pylsp: local python-lsp-server for position-based Python references (lsp extra)
+  lsp_timeout_s: 30.0               # per request; on timeout or error references fall back to the lexical search
+
 assembly:
   max_chunks_per_source: 3
   near_duplicate_threshold: 0.88    # deprecated, ignored: similarity never drops text (only certain copies are removed)

@@ -106,6 +106,12 @@ class AnalyticsSettings(_Section):
     retention_days: int = 90
 
 
+class CodeSettings(_Section):
+    # opt-in local language server for position-based references; "off" keeps the lexical text search
+    lsp: Literal["off", "pylsp"] = "off"
+    lsp_timeout_s: float = Field(30.0, ge=1.0, le=600.0)
+
+
 class AssemblySettings(_Section):
     max_chunks_per_source: int = Field(3, ge=1, le=50)
     # Deprecated and ignored: similarity never removes an item (only certain copies are dropped).
@@ -156,6 +162,7 @@ class Settings(_Section):
     retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     security: SecuritySettings = Field(default_factory=SecuritySettings)
     analytics: AnalyticsSettings = Field(default_factory=AnalyticsSettings)
+    code: CodeSettings = Field(default_factory=CodeSettings)
     assembly: AssemblySettings = Field(default_factory=AssemblySettings)
     memory: MemorySettings = Field(default_factory=MemorySettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)

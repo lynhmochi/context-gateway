@@ -53,7 +53,14 @@ def run_doctor(svc: Services) -> list[dict[str, str]]:
         out.append(_check("embeddings", sev, f"{emb['provider']} ({emb['model_key']}): {emb['quality']}; vector backend {emb['vector_backend']}"))
     else:
         out.append(_check("embeddings", "warn", f"{emb['provider']} unavailable: {emb['reason']}. Search falls back to lexical (keyword) only"))
-    out.append(_check("lsp", "ok", f"adapter '{svc.lsp.name}' (interface only; reference finding is text-based)"))
+    lsp_reason = svc.lsp.unavailable_reason()
+    if svc.lsp.name == "none":
+        out.append(_check("lsp", "ok", f"off ({lsp_reason}); code_find_references is lexical"))
+    elif lsp_reason:
+        out.append(_check("lsp", "warn", f"{svc.lsp.name} unavailable: {lsp_reason}; code_find_references falls back to lexical"))
+    else:
+        langs = ", ".join(sorted(svc.lsp.languages))
+        out.append(_check("lsp", "ok", f"{svc.lsp.name} available for {langs} (position-based references; otherwise lexical)"))
     if emb.get("backend_note"):
         out.append(_check("vector-backend", "warn", emb["backend_note"]))
     w = svc.watchers.status()

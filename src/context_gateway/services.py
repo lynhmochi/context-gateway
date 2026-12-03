@@ -11,7 +11,7 @@ from .analytics.usage import UsageRecorder
 from .assembly.engine import AssembleRequest, AssembleResult, AssemblyEngine
 from .assembly.receipts import ReceiptStore
 from .code.intel import CodeIntel
-from .code.lsp import LspAdapter, NullLspAdapter
+from .code.lsp import LspAdapter, make_lsp_adapter
 from .code.source import SourceReader
 from .config import Settings
 from .embeddings.base import EmbeddingProvider
@@ -60,8 +60,10 @@ class Services:
         self.indexer = Indexer(settings, self.db, self.tokens, self.secrets, self.guard, embedder=self.embeddings)
         self.retrieval = RetrievalEngine(settings, self.embeddings)
         self.reader = SourceReader(settings, self.tokens, self.secrets, self.guard)
-        self.intel = CodeIntel(settings, self.tokens, self.reader)
-        self.lsp: LspAdapter = lsp or NullLspAdapter()
+        self.lsp: LspAdapter = lsp or make_lsp_adapter(
+            settings.code.lsp, work_dir=self.data_dir / "lsp", timeout_s=settings.code.lsp_timeout_s
+        )
+        self.intel = CodeIntel(settings, self.tokens, self.reader, lsp=self.lsp)
         self.receipts = ReceiptStore()
         self.assembly = AssemblyEngine(settings, self.retrieval, self.tokens, self.receipts, self.intel)
         self.memory = MemoryEngine(settings, self.tokens, self.secrets, self.embeddings)
