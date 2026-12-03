@@ -1,0 +1,48 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from context_gateway.cli import main
+
+from .conftest import make_repo
+
+
+@pytest.fixture
+def cli_ws(tmp_path: Path, monkeypatch):
+    ws = make_repo(tmp_path / "ws")
+    monkeypatch.chdir(ws)
+    monkeypatch.setenv("CG_TOKENS__TIKTOKEN_MODE", "off")
+    return ws
+
+
+def run(capsys, *argv: str) -> tuple[int, str]:
+    code = main(list(argv))
+    return code, capsys.readouterr().out
+
+
+def test_init_index_stats_doctor(cli_ws: Path, capsys):
+    code, out = run(capsys, "--json", "init")
+    data = json.loads(out)
+    assert code == 0 and data["created"] and data["index"]["new"] >= 7
+    assert (cli_ws / ".context-gateway" / "gateway.db").exists()
+    assert (cli_ws / ".context-gateway" / ".gitignore").read_text() == "*\n"
+    # init is idempotent
+    code, out = run(capsys, "--json", "init", "--no-index")
+    assert code == 0 and json.loads(out)["created"] is False
+    code, out = run(capsys, "index", ".")
+    assert code == 0 and "0 new, 0 updated" in out
+    code, out = run(capsys, "--json", "stats")
+    st = json.loads(out)
+    assert code == 0 and st["index"]["chunks"] > 0
+    code, out = run(capsys, "doctor")
+    assert code == 0 and "[OK" in out and "0 failed" in out
+
+
+def test_index_without_project_is_a_clear_error(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CG_TOKENS__TIKTOKEN_MODE", "off")
+    code = main(["index"])
+    assert code == 2 and "context-gateway init" in capsys.readouterr().err

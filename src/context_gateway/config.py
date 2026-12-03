@@ -1,0 +1,237 @@
+"""Configuration: defaults < YAML/TOML file < environment variables (CG_SECTION__KEY=value)."""
+
+from __future__ import annotations
+
+import json
+import os
+import tomllib
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .errors import ConfigError
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class StorageSettings(_Section):
+    data_dir: str = ".context-gateway"  # relative paths resolve against the workspace (cwd) unless overridden
+    db_filename: str = "gateway.db"
+    busy_timeout_ms: int = 5000
+    backup_before_migration: bool = True
+
+
+class EmbeddingSettings(_Section):
+    provider: Literal["hashing", "sentence-transformers", "openai-compatible", "none"] = "hashing"
+    model: str | None = None  # provider-specific model name
+    dim: int = Field(256, ge=16, le=4096)  # hashing embedder dimensionality
+    base_url: str | None = None  # openai-compatible endpoint, e.g. http://localhost:11434/v1
+    api_key_env: str = "OPENAI_API_KEY"
+    batch_size: int = Field(32, ge=1, le=512)
+    timeout_s: float = 10.0
+    cache_enabled: bool = True
+    min_score: float | None = None  # override the provider's default semantic score floor
+    vector_backend: Literal["bruteforce", "sqlite-vec"] = "bruteforce"
+
+
+class TokenSettings(_Section):
+    encoding: str = "cl100k_base"
+    # offline: use tiktoken only if its encoding file is already cached; auto: may download; off: estimate only
+    tiktoken_mode: Literal["offline", "auto", "off"] = "offline"
+    chars_per_token: float = Field(4.0, gt=0.5, le=16)
+    default_budget: int = Field(8000, ge=200)
+    max_budget: int = Field(200_000, ge=1000)
+    allocation: dict[str, float] = Field(
+        default_factory=lambda: {
+            "task_instructions": 0.15,
+            "project_knowledge": 0.20,
+            "code": 0.35,
+            "historical": 0.10,
+            "constraints": 0.10,
+            "headroom": 0.10,
+        }
+    )
+
+
+class IndexingSettings(_Section):
+    exclude: list[str] = Field(default_factory=list)  # extra gitignore-style patterns
+    include_extensions: list[str] | None = None  # None = all known text/code types
+    respect_gitignore: bool = True
+    skip_generated: bool = True
+    max_file_bytes: int = 1_000_000
+    max_files: int = 50_000
+    chunk_max_chars: int = 2400
+    chunk_min_chars: int = 500
+    sensitive_patterns: list[str] = Field(
+        default_factory=lambda: [
+            ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa", "id_rsa.*", "id_dsa", "id_ed25519",
+            "*.keystore", "*.jks", ".npmrc", ".pypirc", "credentials.json", "secrets.*",
+        ]
+    )
+    watch: bool = False
+    watch_debounce_s: float = 1.0
+    git_diff: bool = True
+
+
+class RetrievalSettings(_Section):
+    default_limit: int = Field(10, ge=1, le=100)
+    max_limit: int = Field(50, ge=1, le=500)
+    candidate_multiplier: int = Field(4, ge=1, le=20)
+    recency_half_life_days: float = 30.0
+    weight_lexical: float = 0.55
+    weight_semantic: float = 0.30
+    weight_recency: float = 0.10
+    weight_metadata: float = 0.05
+    rerank: bool = True
+    query_cache_size: int = 256
+    max_response_tokens: int = 6000  # cap on content returned by one search/retrieve call
+    max_full_source_tokens: int = 6000  # stage-4 full-source cap unless caller raises it explicitly
+
+
+class SecuritySettings(_Section):
+    allowed_roots: list[str] = Field(default_factory=list)  # empty = any existing directory may be registered
+    redact_secrets: bool = True
+    memory_secret_policy: Literal["redact", "reject", "allow"] = "redact"
+    extra_secret_patterns: list[str] = Field(default_factory=list)
+    wrap_untrusted: bool = True
+    detect_injection: bool = True
+    max_input_chars: int = 200_000
+
+
+class AnalyticsSettings(_Section):
+    enabled: bool = True
+    retention_days: int = 90
+
+
+class AssemblySettings(_Section):
+    max_chunks_per_source: int = 3
+    near_duplicate_threshold: float = 0.88
+    profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)  # partial overrides of built-in profiles
+    verify_sources: bool = True
+
+
+class LoggingSettings(_Section):
+    level: str = "INFO"
+    json_format: bool = True
+
+
+class Settings(_Section):
+    storage: StorageSettings = Field(default_factory=StorageSettings)
+    embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
+    tokens: TokenSettings = Field(default_factory=TokenSettings)
+    indexing: IndexingSettings = Field(default_factory=IndexingSettings)
+    retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
+    security: SecuritySettings = Field(default_factory=SecuritySettings)
+    analytics: AnalyticsSettings = Field(default_factory=AnalyticsSettings)
+    assembly: AssemblySettings = Field(default_factory=AssemblySettings)
+    logging: LoggingSettings = Field(default_factory=LoggingSettings)
+
+    def data_dir(self, base: Path | None = None) -> Path:
+        home = os.environ.get("CONTEXT_GATEWAY_HOME")
+        raw = Path(home) if home else Path(self.storage.data_dir)
+        if not raw.is_absolute():
+            raw = (base or Path.cwd()) / raw
+        return raw
+
+    def db_path(self, base: Path | None = None) -> Path:
+        return self.data_dir(base) / self.storage.db_filename
+
+
+def _deep_merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def _read_file(path: Path) -> dict[str, Any]:
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = tomllib.loads(text) if path.suffix == ".toml" else yaml.safe_load(text)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise ConfigError(f"cannot read config file {path}: {exc}") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(f"config file {path} must contain a mapping at the top level")
+    return data
+
+
+def _coerce_env(raw: str) -> Any:
+    """Env values: ints, floats, true/false, JSON lists/objects; everything else stays a string
+    (YAML would turn 'off'/'no' into booleans)."""
+    s = raw.strip()
+    low = s.lower()
+    if low in ("true", "false"):
+        return low == "true"
+    if low in ("null", "none", "~"):
+        return None
+    if s[:1] in "[{":
+        try:
+            return json.loads(s)
+        except ValueError:
+            return raw
+    for cast in (int, float):
+        try:
+            return cast(s)
+        except ValueError:
+            continue
+    return raw
+
+
+def _env_overlay(env: dict[str, str]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, raw in env.items():
+        if not key.startswith("CG_"):
+            continue
+        parts = [p for p in key[3:].lower().split("__") if p]
+        if len(parts) < 2:
+            continue
+        value = _coerce_env(raw)
+        node = out
+        for p in parts[:-1]:
+            node = node.setdefault(p, {})
+        node[parts[-1]] = value
+    return out
+
+
+def discover_config(base: Path, explicit: str | Path | None = None) -> Path | None:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit))
+    elif os.environ.get("CONTEXT_GATEWAY_CONFIG"):
+        candidates.append(Path(os.environ["CONTEXT_GATEWAY_CONFIG"]))
+    else:
+        for name in ("context-gateway.yaml", "context-gateway.yml", "context-gateway.toml"):
+            candidates.append(base / name)
+        for name in ("config.yaml", "config.yml", "config.toml"):
+            candidates.append(base / ".context-gateway" / name)
+    for c in candidates:
+        if c.is_file():
+            return c
+    if explicit or os.environ.get("CONTEXT_GATEWAY_CONFIG"):
+        raise ConfigError(f"config file not found: {candidates[0]}")
+    return None
+
+
+def load_settings(
+    config_path: str | Path | None = None, *, base: Path | None = None, env: dict[str, str] | None = None
+) -> Settings:
+    base = base or Path.cwd()
+    env = dict(os.environ if env is None else env)
+    data: dict[str, Any] = {}
+    path = discover_config(base, config_path)
+    if path:
+        data = _read_file(path)
+    data = _deep_merge(data, _env_overlay(env))
+    if env.get("CONTEXT_GATEWAY_LOG_LEVEL"):
+        data = _deep_merge(data, {"logging": {"level": env["CONTEXT_GATEWAY_LOG_LEVEL"]}})
+    try:
+        return Settings.model_validate(data)
+    except ValidationError as exc:
+        problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors())
+        raise ConfigError(f"invalid configuration: {problems}") from exc

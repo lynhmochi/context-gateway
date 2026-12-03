@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "context-gateway"
+version = "0.1.0"
+description = "Token-aware context management and retrieval MCP server for AI coordinator/subagent architectures."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+keywords = ["mcp", "context", "retrieval", "llm", "agents", "token-budget"]
+dependencies = [
+    "mcp>=1.10",
+    "pydantic>=2.6",
+    "pyyaml>=6.0",
+    "tiktoken>=0.7",
+    "watchdog>=4.0",
+    "pathspec>=0.12",
+]
+
+[project.optional-dependencies]
+# Optional real embedding providers (the default hashing embedder needs nothing).
+embeddings-local = ["sentence-transformers>=2.7"]
+# Optional structural parsing; regex/ast extractors are used when absent.
+tree-sitter = ["tree-sitter>=0.22", "tree-sitter-language-pack>=0.2"]
+# Optional ANN vector backend.
+sqlite-vec = ["sqlite-vec>=0.1"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+context-gateway = "context_gateway.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/context_gateway"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+markers = [
+    "slow: slower tests (subprocess / file-watcher / stdio integration)",
+]

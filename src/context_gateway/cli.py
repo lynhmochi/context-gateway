@@ -1,0 +1,223 @@
+"""Command-line interface: `context-gateway <command>`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .config import Settings, load_settings
+from .errors import GatewayError, InvalidInput, NotFound
+from .log import configure_logging
+from .services import Services
+from .util import slugify
+
+CONFIG_TEMPLATE = """\
+# Context Gateway configuration for this workspace. Every key is optional; see config.example.yaml in the
+# project repository for the full reference. Environment variables CG_<SECTION>__<KEY> override this file.
+indexing:
+  exclude: []            # extra gitignore-style patterns to skip
+tokens:
+  default_budget: 8000
+embedding:
+  provider: hashing      # dependency-free local embedder (approximate); see docs for sentence-transformers
+"""
+
+
+def _out(args: argparse.Namespace, data: Any, text: str | None = None) -> None:
+    if getattr(args, "json", False) or text is None:
+        print(json.dumps(data, indent=2, default=str, ensure_ascii=False))
+    else:
+        print(text)
+
+
+def _services(args: argparse.Namespace, *, quiet: bool = True) -> tuple[Services, Settings]:
+    base = Path(args.workspace).resolve() if args.workspace else Path.cwd()
+    settings = load_settings(args.config, base=base)
+    level = "DEBUG" if args.verbose else ("WARNING" if quiet else settings.logging.level)
+    configure_logging(level, settings.logging.json_format)
+    return Services(settings, base), settings
+
+
+def resolve_project(svc: Services, explicit: str | None) -> str:
+    """--project wins; otherwise the registered project whose root contains the working directory."""
+    if explicit:
+        return explicit
+    cwd = Path(svc.base_dir)
+    best: tuple[int, str] | None = None
+    for p in svc.projects.list():
+        root = Path(p["root_path"])
+        if cwd == root or root in cwd.parents:
+            depth = len(root.parts)
+            if best is None or depth > best[0]:
+                best = (depth, p["project_id"])
+    if best is None:
+        raise NotFound(
+            "no registered project contains the current directory",
+            hint="run `context-gateway init` here, or pass --project <id>",
+        )
+    return best[1]
+
+
+# ---------------------------------------------------------------------------------------------- commands
+def cmd_init(args: argparse.Namespace) -> int:
+    base = Path(args.path).resolve() if args.path else Path.cwd()
+    if not base.is_dir():
+        raise InvalidInput(f"not a directory: {base}")
+    settings = load_settings(args.config, base=base)
+    configure_logging("DEBUG" if args.verbose else "WARNING", settings.logging.json_format)
+    data_dir = settings.data_dir(base)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    gi = data_dir / ".gitignore"
+    if not gi.exists():
+        gi.write_text("*\n", encoding="utf-8")  # the DB and backups must never be committed
+    cfg = data_dir / "config.yaml"
+    created_cfg = not cfg.exists()
+    if created_cfg:
+        cfg.write_text(CONFIG_TEMPLATE, encoding="utf-8")
+    svc = Services(settings, base)
+    try:
+        info, created = svc.projects.register(str(base), project_id=args.project_id, name=args.name)
+        result: dict[str, Any] = {**info, "created": created, "data_dir": str(data_dir), "database": str(svc.db.path),
+                                  "config_created": created_cfg, "applied_migrations": svc.applied_migrations}
+        if args.index:
+            from .server.tools_project import report_summary
+
+            result["index"] = report_summary(svc.index(info["project_id"]))
+    finally:
+        svc.close()
+    text = (
+        f"{'Registered' if created else 'Already registered'} project '{info['project_id']}' at {info['root_path']}\n"
+        f"  data dir: {data_dir}\n  database: {result['database']}"
+    )
+    if "index" in result:
+        i = result["index"]
+        text += f"\n  indexed: {i['new']} new, {i['updated']} updated, {i['unchanged']} unchanged, {i['skipped']} skipped, {i['error_count']} errors in {i['duration_s']}s"
+    _out(args, result, text)
+    return 0
+
+
+def cmd_index(args: argparse.Namespace) -> int:
+    svc, _ = _services(args)
+    try:
+        pid = resolve_project(svc, args.project)
+        if args.path not in (None, ".") and not Path(args.path).resolve().samefile(svc.projects.root_of(pid)):
+            raise InvalidInput("`index` indexes a whole project; pass the project root or '.'", hint="use --project to pick another project")
+        from .server.tools_project import report_summary
+
+        rep = report_summary(svc.index(pid, force=args.force))
+    finally:
+        svc.close()
+    text = (
+        f"Index {rep['status']} for '{pid}': {rep['files_seen']} files seen, {rep['new']} new, {rep['updated']} updated, "
+        f"{rep['unchanged']} unchanged, {rep['skipped']} skipped, {rep['removed']} removed, {rep['error_count']} errors "
+        f"({rep['chunks_written']} chunks, {rep['symbols_written']} symbols, ~{rep['tokens_indexed_estimate']} tokens ESTIMATE) in {rep['duration_s']}s"
+    )
+    for w in rep["warnings"]:
+        text += f"\n  warning: {w}"
+    for e in rep["errors"]:
+        text += f"\n  error: {e['path']}: {e['error']}"
+    _out(args, {"project_id": pid, **rep}, text)
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .server.app import build_server
+
+    svc, settings = _services(args, quiet=False)
+    if args.register_cwd:
+        info, _ = svc.projects.register(str(svc.base_dir), project_id=args.project_id)
+        if args.index:
+            svc.index(info["project_id"])
+    server = build_server(svc)
+    try:
+        server.run("stdio")
+    finally:
+        svc.close()
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from .doctor import run_doctor
+
+    svc, _ = _services(args)
+    try:
+        checks = run_doctor(svc)
+    finally:
+        svc.close()
+    bad = [c for c in checks if c["status"] == "fail"]
+    lines = [f"[{c['status'].upper():4}] {c['name']}: {c['detail']}" for c in checks]
+    lines.append(f"{len(checks)} checks, {len(bad)} failed")
+    _out(args, {"checks": checks, "ok": not bad}, "\n".join(lines))
+    return 1 if bad else 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    from .doctor import collect_stats
+
+    svc, _ = _services(args)
+    try:
+        pid = resolve_project(svc, args.project)
+        stats = collect_stats(svc, pid)
+    finally:
+        svc.close()
+    from .doctor import format_stats
+
+    _out(args, stats, format_stats(stats))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="context-gateway", description="Token-aware context gateway (MCP server + CLI).")
+    p.add_argument("--version", action="version", version=f"context-gateway {__version__}")
+    p.add_argument("--config", help="path to a YAML/TOML config file")
+    p.add_argument("--workspace", help="workspace directory holding .context-gateway/ (default: current directory)")
+    p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    p.add_argument("-v", "--verbose", action="store_true", help="debug logging (stderr)")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("init", help="create .context-gateway/, the database, and register this directory as a project")
+    s.add_argument("path", nargs="?", help="directory to initialise (default: current directory)")
+    s.add_argument("--project-id")
+    s.add_argument("--name")
+    s.add_argument("--no-index", dest="index", action="store_false", help="skip the initial index")
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("index", help="index (or incrementally re-index) the project")
+    s.add_argument("path", nargs="?", default=".")
+    s.add_argument("--project")
+    s.add_argument("--force", action="store_true", help="re-index every file, ignoring cached hashes")
+    s.set_defaults(fn=cmd_index)
+
+    s = sub.add_parser("serve", help="run the MCP server over stdio")
+    s.add_argument("--register-cwd", action="store_true", help="auto-register the workspace directory as a project")
+    s.add_argument("--project-id")
+    s.add_argument("--index", action="store_true", help="with --register-cwd: index on start")
+    s.set_defaults(fn=cmd_serve)
+
+    s = sub.add_parser("doctor", help="diagnose installation, database, tokenizer and embedding provider")
+    s.set_defaults(fn=cmd_doctor)
+
+    s = sub.add_parser("stats", help="project statistics and ESTIMATED token savings")
+    s.add_argument("--project")
+    s.set_defaults(fn=cmd_stats)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.fn(args))
+    except GatewayError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

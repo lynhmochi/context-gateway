@@ -1,0 +1,213 @@
+"""Versioned schema migrations. Append new Migration entries; never edit applied ones."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..errors import StorageError
+from ..log import get_logger
+from .db import Database
+
+log = get_logger("migrations")
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    sql: str
+
+
+M1_CORE = """
+CREATE TABLE projects (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT,
+  root_path TEXT NOT NULL,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  state_json TEXT NOT NULL DEFAULT '{}',
+  state_version INTEGER NOT NULL DEFAULT 0,
+  data_version INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE project_grants (
+  grantor TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  grantee TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  scope TEXT NOT NULL DEFAULT 'read',
+  created_at REAL NOT NULL,
+  PRIMARY KEY (grantor, grantee)
+);
+CREATE TABLE sources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  path TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'file',
+  language TEXT,
+  size INTEGER,
+  mtime_ns INTEGER,
+  modified_at REAL,
+  content_hash TEXT,
+  status TEXT NOT NULL DEFAULT 'indexed',
+  error TEXT,
+  token_count INTEGER NOT NULL DEFAULT 0,
+  line_count INTEGER NOT NULL DEFAULT 0,
+  chunk_count INTEGER NOT NULL DEFAULT 0,
+  indexed_at REAL,
+  created_at REAL NOT NULL,
+  UNIQUE (project_id, path)
+);
+CREATE TABLE chunks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ref TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL,
+  start_line INTEGER NOT NULL,
+  end_line INTEGER NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'code',
+  content TEXT NOT NULL,
+  symbols TEXT NOT NULL DEFAULT '',
+  content_hash TEXT NOT NULL,
+  normalized_hash TEXT,
+  token_count INTEGER NOT NULL,
+  secret_count INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (project_id, ref)
+);
+CREATE INDEX idx_chunks_source ON chunks(source_id);
+CREATE INDEX idx_chunks_project_hash ON chunks(project_id, content_hash);
+CREATE VIRTUAL TABLE chunks_fts USING fts5(content, terms, path, tokenize = 'porter unicode61 remove_diacritics 2');
+CREATE TABLE symbols (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  qualified_name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  start_line INTEGER NOT NULL,
+  end_line INTEGER NOT NULL,
+  signature TEXT,
+  parent TEXT,
+  doc TEXT,
+  language TEXT
+);
+CREATE INDEX idx_symbols_name ON symbols(project_id, name COLLATE NOCASE);
+CREATE INDEX idx_symbols_source ON symbols(source_id);
+CREATE TABLE deps (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  target TEXT NOT NULL,
+  names TEXT NOT NULL DEFAULT '',
+  level INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT 'import',
+  line INTEGER,
+  target_source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL
+);
+CREATE INDEX idx_deps_source ON deps(source_id);
+CREATE INDEX idx_deps_target ON deps(project_id, target_source_id);
+CREATE TABLE index_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  status TEXT NOT NULL,
+  started_at REAL NOT NULL,
+  heartbeat_at REAL NOT NULL,
+  finished_at REAL,
+  pid INTEGER,
+  stats_json TEXT NOT NULL DEFAULT '{}',
+  error TEXT
+);
+CREATE INDEX idx_index_runs_project ON index_runs(project_id, status);
+"""
+
+M2_VECTORS = """
+CREATE TABLE vectors (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  owner_type TEXT NOT NULL,
+  owner_id INTEGER NOT NULL,
+  model_key TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  vec BLOB NOT NULL,
+  content_hash TEXT NOT NULL,
+  PRIMARY KEY (project_id, owner_type, owner_id, model_key)
+) WITHOUT ROWID;
+CREATE TABLE embedding_cache (
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  model_key TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  dim INTEGER NOT NULL,
+  vec BLOB NOT NULL,
+  last_used REAL NOT NULL,
+  PRIMARY KEY (project_id, model_key, content_hash)
+) WITHOUT ROWID;
+"""
+
+MIGRATIONS: list[Migration] = [
+    Migration(1, "core: projects, sources, chunks, fts, symbols, deps, index_runs", M1_CORE),
+    Migration(2, "vectors and embedding cache", M2_VECTORS),
+]
+
+
+def _statements(script: str) -> list[str]:
+    out: list[str] = []
+    buf = ""
+    for line in script.splitlines(keepends=True):
+        buf += line
+        if sqlite3.complete_statement(buf):
+            stmt = buf.strip()
+            if stmt:
+                out.append(stmt)
+            buf = ""
+    if buf.strip():
+        out.append(buf.strip())
+    return out
+
+
+def current_version(db: Database) -> int:
+    row = db.query_one("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
+    if row is None:
+        return 0
+    return int(db.scalar("SELECT MAX(version) FROM schema_migrations", default=0))
+
+
+def latest_version() -> int:
+    return MIGRATIONS[-1].version
+
+
+def migrate(db: Database, *, backup_dir: Path | None = None) -> list[int]:
+    """Apply pending migrations, each atomically. Returns the versions applied."""
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations "
+        "(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at REAL NOT NULL)"
+    )
+    have = current_version(db)
+    if have > latest_version():
+        raise StorageError(
+            f"database schema v{have} is newer than this gateway supports (v{latest_version()})",
+            hint="upgrade context-gateway or restore an older backup",
+        )
+    pending = [m for m in MIGRATIONS if m.version > have]
+    if not pending:
+        return []
+    if have > 0 and backup_dir is not None and db.path.exists():
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            db.backup_to(backup_dir / f"pre-migration-v{have}.db")
+        except (OSError, sqlite3.Error) as exc:  # a failed safety copy must not block start-up, but must be visible
+            log.warning("pre-migration backup failed: %s", exc)
+    applied: list[int] = []
+    for m in pending:
+        with db.transaction():
+            for stmt in _statements(m.sql):
+                db.execute(stmt)
+            db.execute(
+                "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+                (m.version, m.name, time.time()),
+            )
+        applied.append(m.version)
+        log.info("applied migration", extra={"version": m.version, "migration": m.name})
+    return applied
