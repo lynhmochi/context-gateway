@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import dataclasses
+import time
 from pathlib import Path
 from typing import Any
 
+from .analytics.usage import UsageRecorder
 from .assembly.engine import AssembleRequest, AssembleResult, AssemblyEngine
 from .assembly.receipts import ReceiptStore
 from .code.intel import CodeIntel
@@ -66,7 +68,13 @@ class Services:
         self.receipts.add_resolver(MemoryResolver(settings.memory))
         self.assembly.add_provider(MemoryAssemblyProvider(settings.memory))
         self.assembly.memory = self.memory
+        self.usage = UsageRecorder(settings, self.db, self.tokens, self.projects.scope)
+        self.usage.prune()
 
+    def on_tool_call(self, name: str, kwargs: dict[str, Any], ok: bool, err: str | None, seconds: float,
+                     result: Any = None) -> None:
+        """Hook invoked by the MCP tool wrapper after every call."""
+        self.usage.record_tool_call(name, kwargs, ok, err, seconds, result)
     def scope(self, project_id: str) -> ProjectScope:
         return self.projects.scope(project_id)
 
@@ -119,6 +127,21 @@ class Services:
         filters: Filters | None = None,
         mode: str = "hybrid",
         include_projects: list[str] | None = None,
+        via: str = "search",
+    ) -> SearchResponse:
+        t0 = time.perf_counter()
+        resp = self._search(project_id, query, limit, filters, mode, include_projects)
+        self.usage.record_search(project_id, via, resp, (time.perf_counter() - t0) * 1000.0)
+        return resp
+
+    def _search(
+        self,
+        project_id: str,
+        query: str,
+        limit: int | None,
+        filters: Filters | None,
+        mode: str,
+        include_projects: list[str] | None,
     ) -> SearchResponse:
         resp = self.retrieval.search(self.scope(project_id), query, limit=limit, filters=filters, mode=mode)
         extra = [p for p in dict.fromkeys(include_projects or []) if p != project_id]
@@ -139,7 +162,10 @@ class Services:
         return dataclasses.replace(resp, items=merged[:cap])
 
     def assemble(self, project_id: str, request: AssembleRequest) -> AssembleResult:
-        return self.assembly.assemble(self.scope(project_id), request)
+        scope = self.scope(project_id)
+        res = self.assembly.assemble(scope, request)
+        self.usage.record_assembly(scope, res)
+        return res
 
     def load_items(self, scope: ProjectScope, item_ids: list[str]) -> list[Candidate]:
         """Current state of gateway items by id: file chunks and project memories."""

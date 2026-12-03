@@ -15,6 +15,24 @@ def server(svc: Services):
     return build_server(svc)
 
 
+# SPEC section 4 enumerates 26 tools (the task brief said 28; the SPEC is authoritative).
+SPEC_TOOLS = frozenset("""
+project_register project_get_state project_update_state project_record_decision project_task_history
+memory_search memory_get memory_create memory_update memory_archive memory_link memory_conflicts
+context_search context_retrieve context_assemble context_diff context_explain context_deduplicate
+code_search code_symbol_lookup code_find_references code_related_files code_repository_map
+token_estimate token_budget_check token_usage_report
+""".split())
+
+
+async def test_all_spec_tools_are_registered(server):
+    async with Client(server) as c:
+        listed = (await c.list_tools()).tools
+    assert len(SPEC_TOOLS) == 26
+    assert {t.name for t in listed} == SPEC_TOOLS and len(listed) == 26
+    assert all(t.description and t.input_schema for t in listed)
+
+
 async def call(c: Client, name: str, args: dict) -> dict:
     r = await c.call_tool(name, args)
     assert not r.is_error, r.content

@@ -58,23 +58,84 @@ def run_doctor(svc: Services) -> list[dict[str, str]]:
 
 
 def collect_stats(svc: Services, project_id: str) -> dict[str, Any]:
-    info = svc.projects.get(project_id)
-    stats: dict[str, Any] = {"project": info, "index": svc.index_status(project_id)}
-    hook = getattr(svc, "stats_hook", None)
-    if hook is not None:
-        stats.update(hook(project_id))
-    return stats
+    scope = svc.scope(project_id)
+    return {
+        "project": svc.projects.get(project_id),
+        "index": svc.index_status(project_id),
+        "memory": svc.memory.counts(scope),
+        "usage": svc.usage.summary(scope),
+    }
+
+
+def _fmt_savings(s: dict[str, Any]) -> str:
+    if not s["baseline_tokens"]:
+        return "n/a (no comparable packages yet)"
+    return f"{s['saved_tokens']:+d} tokens ({s['saved_pct']}%) of a {s['baseline_tokens']}-token baseline vs {s['package_tokens']} delivered"
 
 
 def format_stats(stats: dict[str, Any]) -> str:
     p, ix = stats["project"], stats["index"]
     lines = [
         f"Project: {p['project_id']} ({p['root_path']})",
-        f"Files: {ix['files_by_status']}  chunks: {ix['chunks']}  symbols: {ix['symbols']}  indexed tokens (ESTIMATE): {ix['indexed_tokens_estimate']}",
+        f"Index: files {ix['files_by_status']}, chunks {ix['chunks']}, symbols {ix['symbols']}, "
+        f"indexed tokens (ESTIMATE) {ix['indexed_tokens_estimate']}",
     ]
-    for key in ("memory", "usage"):
-        if key in stats:
-            lines.append(f"{key}: {stats[key]}")
+    m = stats.get("memory")
+    if m:
+        lines.append(
+            f"Memory: {m['active']} active ({', '.join(f'{k}={v}' for k, v in m['by_level'].items())}), "
+            f"{m['active_decisions']} decisions, {m['archived']} archived, {m['superseded']} superseded, "
+            f"{m['open_conflicts']} open conflicts"
+        )
+    u = stats.get("usage")
+    if u:
+        lat = u["retrieval_latency_ms"]
+        lines.append(f"Usage ({'enabled' if u['enabled'] else 'DISABLED'}, {u['events']} events, tokens: {u['token_method']})")
+        hit = "n/a" if u["cache_hit_rate"] is None else f"{u['cache_hit_rate']:.0%}"
+        lines.append(
+            f"  retrieval: {u['retrieval_requests']} requests, cache hit rate {hit}, "
+            f"latency avg/p50/p95 {lat['avg']}/{lat['p50']}/{lat['p95']} ms"
+        )
+        util = "n/a" if u["avg_budget_utilization"] is None else f"{u['avg_budget_utilization']:.0%}"
+        lines.append(
+            f"  assembly: {u['packages']} packages, avg ~{u['avg_package_tokens_estimate']} tokens, avg budget utilization {util}"
+        )
+        lines.append(f"  duplicate context avoided: ~{u['duplicate_tokens_avoided_estimate']} tokens (ESTIMATE)")
+        lines.append(f"  ESTIMATED savings vs. selected files: {_fmt_savings(u['estimated_savings_vs_selected_files'])}")
+        lines.append(f"  ESTIMATED savings vs. loading the whole index: {_fmt_savings(u['estimated_savings_vs_full_index'])}")
+        lines.append("  (estimates from the gateway's own token counter; not provider billing; no prompt-caching claims)")
+    return "\n".join(lines)
+
+
+def format_usage(rep: dict[str, Any]) -> str:
+    r, a, d, t = rep["retrieval"], rep["assembly"], rep["duplicates_avoided"], rep["tool_calls"]
+    w = rep["window"]
+    lat = r["latency_ms"]
+    hit = "n/a" if r["cache_hit_rate"] is None else f"{r['cache_hit_rate']:.0%}"
+    util = "n/a" if a["avg_budget_utilization"] is None else f"{a['avg_budget_utilization']:.0%}"
+    lines = [
+        f"Usage report for '{rep['project_id']}' ({w['events']} events, {w['first_event']} .. {w['last_event']}); tokens: {rep['token_method']}",
+        f"Retrieval: {r['requests']} requests ({r['by_entry_point']}), {r['documents_retrieved']} documents, {r['zero_result_requests']} empty, "
+        f"cache hits {r['cache_hits']} ({hit}), latency avg/p50/p95/max {lat['avg']}/{lat['p50']}/{lat['p95']}/{lat['max']} ms",
+        f"Assembly: {a['packages']} packages, {a['total_package_tokens_estimate']} tokens total (avg {a['avg_package_tokens_estimate']}), "
+        f"avg budget {a['avg_budget']}, utilization {util}, {a['over_budget_packages']} over budget, {a['empty_packages']} empty",
+        f"Sources used: {rep['sources_used']['distinct']} distinct; top: "
+        + (", ".join(f"{s['source_id']} x{s['packages']}" for s in rep["sources_used"]["top"][:5]) or "none"),
+        f"Duplicates avoided: ~{d['total_tokens_avoided']} tokens (assemble {d['context_assemble']['items_removed']} items, "
+        f"context_deduplicate {d['context_deduplicate_tool']['items_removed']} items)",
+        f"Tool calls: {t['total']}, errors {t['errors_by_code'] or 'none'}",
+    ]
+    for x in t["by_tool"][:12]:
+        lines.append(f"  {x['tool']}: {x['calls']} calls, {x['errors']} errors, avg {x['avg_latency_ms']} ms, "
+                     f"~{x['response_tokens_estimate']} response tokens")
+    sv = rep["estimated_savings"]
+    lines.append("ESTIMATED savings (not provider billing; no prompt-caching claims):")
+    for key in ("vs_selected_files", "vs_full_index"):
+        s = sv[key]
+        lines.append(f"  {key}: {_fmt_savings(s)}; {s['packages_compared']} packages, {s['packages_larger_than_baseline']} larger than baseline")
+    c = rep["client_reported_usage"]
+    lines.append(f"Client-reported (unverified): {c['reports']} reports, input {c['input_tokens']}, output {c['output_tokens']}")
+    lines.extend(f"note: {n}" for n in rep["notes"])
     return "\n".join(lines)
 
 

@@ -35,9 +35,10 @@ def gateway_tool(server: Any, svc: Services, name: str, description: str) -> Cal
         @functools.wraps(fn)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
             t0 = time.perf_counter()
-            ok, err = True, None
+            ok, err, result = True, None, None
             try:
-                return await asyncio.to_thread(fn, *args, **kwargs)
+                result = await asyncio.to_thread(fn, *args, **kwargs)
+                return result
             except GatewayError as exc:
                 ok, err = False, exc.code
                 raise ToolError(str(exc)) from exc
@@ -51,7 +52,7 @@ def gateway_tool(server: Any, svc: Services, name: str, description: str) -> Cal
                 hook = getattr(svc, "on_tool_call", None)
                 if hook is not None:
                     try:
-                        hook(name, kwargs, ok, err, time.perf_counter() - t0)
+                        hook(name, kwargs, ok, err, time.perf_counter() - t0, result)
                     except Exception:  # analytics must never break a tool call
                         log.debug("analytics hook failed", exc_info=True)
 

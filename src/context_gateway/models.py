@@ -163,3 +163,18 @@ class DedupOut(Out):
     tokens_saved: int
     token_method: str
     warnings: list[str] = Field(default_factory=list)
+
+
+class UsageReportOut(Out):
+    project_id: str
+    window: dict[str, Any]
+    token_method: str
+    retrieval: dict[str, Any]
+    assembly: dict[str, Any]
+    sources_used: dict[str, Any]
+    duplicates_avoided: dict[str, Any]
+    estimated_savings: dict[str, Any]
+    tool_calls: dict[str, Any]
+    client_reported_usage: dict[str, Any]
+    notes: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)

@@ -170,6 +170,20 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_usage(args: argparse.Namespace) -> int:
+    from .doctor import format_usage
+    from .server.common import parse_when
+
+    svc, _ = _services(args)
+    try:
+        pid = resolve_project(svc, args.project)
+        rep = svc.usage.report(svc.scope(pid), parse_when(args.since), parse_when(args.until), max(1, min(args.top, 50)))
+    finally:
+        svc.close()
+    _out(args, rep, format_usage(rep))
+    return 0
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     from .server.common import build_filters
     from .server.tools_context import search_response
@@ -181,7 +195,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             svc, pid, path_prefix=args.path, languages=args.lang, kinds=args.kind,
             changed_only=args.changed, modified_after=args.since,
         )
-        resp = svc.search(pid, args.query, limit=args.limit, filters=filters, mode=args.mode)
+        resp = svc.search(pid, args.query, limit=args.limit, filters=filters, mode=args.mode, via="cli_search")
         out = search_response(svc, pid, args.query, resp, args.stage, None, warns).model_dump()
     finally:
         svc.close()
@@ -357,6 +371,13 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("stats", help="project statistics and ESTIMATED token savings")
     s.add_argument("--project")
     s.set_defaults(fn=cmd_stats)
+
+    s = sub.add_parser("usage", help="full usage-analytics report (what token_usage_report returns)")
+    s.add_argument("--project")
+    s.add_argument("--since", help="ISO 8601 start of the window, e.g. 2025-01-31")
+    s.add_argument("--until", help="ISO 8601 end of the window")
+    s.add_argument("--top", type=int, default=10, help="how many most-used sources to list")
+    s.set_defaults(fn=cmd_usage)
     return p
 
 

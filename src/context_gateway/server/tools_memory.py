@@ -79,7 +79,8 @@ def register(server: Any, svc: Services) -> None:
             memory_kinds=[k.lower() for k in kinds] if kinds else None, tags=tags or None,
             epistemic=list(epistemic_status) if epistemic_status else None, include_archived=include_archived,
         )
-        resp = svc.search(project_id, query, limit=limit, filters=filters, mode=mode, include_projects=include_projects)
+        resp = svc.search(project_id, query, limit=limit, filters=filters, mode=mode, include_projects=include_projects,
+                          via="memory_search")
         svc.receipts.log_retrievals(
             svc.scope(project_id), "memory_search", query,
             [(c.item_id, c.source_id, c.content_hash, round(c.score, 4)) for c in resp.items if "project_id" not in c.extra],

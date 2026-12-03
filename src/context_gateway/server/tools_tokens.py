@@ -1,4 +1,4 @@
-"""Token tools: token_estimate, token_budget_check, context_deduplicate. All counts are labelled ESTIMATES."""
+"""Token tools: token_estimate, token_budget_check, token_usage_report, context_deduplicate. All counts are labelled ESTIMATES."""
 
 from __future__ import annotations
 
@@ -10,9 +10,10 @@ from ..assembly.dedup import DupIndex
 from ..assembly.profiles import CONTENT_CATEGORIES, resolve_profile
 from ..assembly.receipts import RANK
 from ..errors import InvalidInput
-from ..models import BudgetCheckOut, DedupOut, TokenEstimateOut
+from ..models import BudgetCheckOut, DedupOut, TokenEstimateOut, UsageReportOut
 from ..services import Services
 from ..util import sha256_text
+from .common import parse_when
 from .runtime import gateway_tool
 
 _MAX_ITEMS = 200
@@ -143,6 +144,43 @@ def register(server: Any, svc: Services) -> None:
             fits=total <= usable, remaining=usable - total, utilization=round(total / usable, 3) if usable else 0.0,
             categories=cats, items=rows, suggestions=suggestions, token_method=svc.tokens.label, note=_estimate_note(svc),
         )
+
+    @gateway_tool(
+        server,
+        svc,
+        "token_usage_report",
+        "Usage analytics for a project: retrieval requests/latency/cache hits, assembled packages (size, budget "
+        "utilization), sources used, duplicate context avoided, per-tool calls, and ESTIMATED token savings of delivered "
+        "packages vs. the indexed content that would otherwise be loaded. Savings are the gateway's own estimates, not "
+        "provider billing, and say nothing about provider prompt caching. Model output tokens are unobservable here: "
+        "optionally pass client_input_tokens/client_output_tokens to record what your client measured; they are shown "
+        "separately as client-reported and unverified.",
+    )
+    def token_usage_report(
+        project_id: Annotated[str, Field(min_length=1, max_length=64)],
+        since: Annotated[str | None, Field(description="ISO 8601 start of the window (default: all retained events).")] = None,
+        until: Annotated[str | None, Field(description="ISO 8601 end of the window (default: now).")] = None,
+        top_sources: Annotated[int, Field(ge=1, le=50, description="How many most-used sources to list.")] = 10,
+        client_input_tokens: Annotated[int | None, Field(ge=0, le=1_000_000_000, description="Optional: record input tokens your client measured.")] = None,
+        client_output_tokens: Annotated[int | None, Field(ge=0, le=1_000_000_000, description="Optional: record output tokens your client measured.")] = None,
+        client_model: Annotated[str | None, Field(max_length=100, description="Model name for the client-reported figures.")] = None,
+        client_note: Annotated[str | None, Field(max_length=300)] = None,
+    ) -> UsageReportOut:
+        t_since, t_until = parse_when(since), parse_when(until)
+        if t_since is not None and t_until is not None and t_since > t_until:
+            raise InvalidInput("since must not be later than until")
+        scope = svc.scope(project_id)
+        warnings: list[str] = []
+        if client_input_tokens is not None or client_output_tokens is not None:
+            if not svc.usage.record_client_usage(
+                project_id, input_tokens=client_input_tokens, output_tokens=client_output_tokens,
+                model=client_model, note=client_note,
+            ):
+                warnings.append("analytics are disabled (analytics.enabled=false); the client-reported usage was not stored")
+        elif client_model or client_note:
+            warnings.append("client_model/client_note are ignored without client_input_tokens or client_output_tokens")
+        rep = svc.usage.report(scope, t_since, t_until, top_sources)
+        return UsageReportOut(**rep, warnings=warnings)
 
     @gateway_tool(
         server,

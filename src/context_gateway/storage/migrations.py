@@ -297,11 +297,40 @@ CREATE TABLE tasks (
 CREATE INDEX idx_tasks_project ON tasks(project_id, updated_at);
 """
 
+M5_USAGE = """
+CREATE TABLE usage_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  ts REAL NOT NULL,
+  tool TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  ok INTEGER NOT NULL DEFAULT 1,
+  error_code TEXT,
+  latency_ms REAL NOT NULL DEFAULT 0,
+  engine_ms REAL,
+  request_tokens INTEGER,
+  response_tokens INTEGER,
+  items INTEGER,
+  cache_hit INTEGER,
+  package_id TEXT,
+  budget INTEGER,
+  package_tokens INTEGER,
+  baseline_files_tokens INTEGER,
+  baseline_repo_tokens INTEGER,
+  dup_items INTEGER,
+  dup_tokens INTEGER,
+  detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX idx_usage_project_ts ON usage_events(project_id, ts);
+CREATE INDEX idx_usage_project_kind ON usage_events(project_id, kind, ts);
+"""
+
 MIGRATIONS: list[Migration] = [
     Migration(1, "core: projects, sources, chunks, fts, symbols, deps, index_runs", M1_CORE),
     Migration(2, "vectors and embedding cache", M2_VECTORS),
     Migration(3, "context receipts, receipt items, retrieval log", M3_RECEIPTS),
     Migration(4, "memories, versions, links, conflicts, tasks", M4_MEMORY),
+    Migration(5, "usage analytics events", M5_USAGE),
 ]
 
 

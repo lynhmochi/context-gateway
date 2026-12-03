@@ -78,7 +78,8 @@ def register(server: Any, svc: Services) -> None:
             svc, project_id, path_prefix=path_prefix, languages=languages, kinds=kinds,
             changed_only=changed_only, git_base=git_base, modified_after=modified_after,
         )
-        resp = svc.search(project_id, query, limit=limit, filters=filters, mode=mode, include_projects=include_projects)
+        resp = svc.search(project_id, query, limit=limit, filters=filters, mode=mode, include_projects=include_projects,
+                          via="context_search")
         svc.receipts.log_retrievals(
             svc.scope(project_id), "context_search", query,
             [(c.item_id, c.source_id, c.content_hash, round(c.score, 4)) for c in resp.items if "project_id" not in c.extra],

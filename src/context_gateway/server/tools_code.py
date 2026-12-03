@@ -38,7 +38,7 @@ def register(server: Any, svc: Services) -> None:
             svc, project_id, path_prefix=path_prefix, languages=languages, kinds=["code"],
             changed_only=changed_only, git_base=git_base,
         )
-        resp = svc.search(project_id, query, limit=limit, filters=filters, mode=mode)
+        resp = svc.search(project_id, query, limit=limit, filters=filters, mode=mode, via="code_search")
         return search_response(svc, project_id, query, resp, stage, max_response_tokens, warns)
 
     @gateway_tool(
