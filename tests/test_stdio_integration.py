@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from mcp import Client
-from mcp.client.stdio import StdioServerParameters
+from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from .conftest import make_repo
 from .test_server import SPEC_TOOLS
@@ -32,7 +32,7 @@ async def call(c: Client, name: str, args: dict) -> dict:
 
 async def test_real_stdio_server_exposes_all_tools_and_serves_every_group(tmp_path: Path):
     ws = make_repo(tmp_path / "ws")
-    async with Client(params(ws)) as c:
+    async with Client(stdio_client(params(ws))) as c:
         tools = (await c.list_tools()).tools
         assert {t.name for t in tools} == SPEC_TOOLS and len(tools) == 26
 
@@ -124,7 +124,7 @@ async def test_stdio_server_stdout_carries_only_protocol_frames(tmp_path: Path):
 
 async def test_stdio_server_with_watch_indexes_new_files(tmp_path: Path):
     ws = make_repo(tmp_path / "ws")
-    async with Client(params(ws, "--watch")) as c:
+    async with Client(stdio_client(params(ws, "--watch"))) as c:
         reg = await call(c, "project_register", {"root_path": str(ws), "project_id": "w"})
         assert reg.get("watching") is True
         time.sleep(0.5)

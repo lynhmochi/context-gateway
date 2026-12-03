@@ -50,6 +50,7 @@ import jsrefs_eval  # noqa: E402
 import lsp_warm  # noqa: E402
 import ops_timing  # noqa: E402
 import refs_eval  # noqa: E402
+import secondary_eval  # noqa: E402
 
 # --------------------------------------------------------------------------------------------- corpora
 STDLIB = Path(sysconfig.get_paths()["stdlib"])
@@ -360,6 +361,33 @@ def bench_packages(work: Path, ind: TokenCounter | None, *, min_relevance: float
         svc.close()
 
 
+def bench_secondary(work: Path) -> dict[str, Any]:
+    """fill vs compact on secondary evidence (callers, tests, docs) next to the 18 primary-file labels. The corpus adds
+    tests/ to the usual 'self' corpus so the test labels are reachable; the default strategy is changed only on this evidence."""
+    corpus = work / "corpus-selfsec"
+    if corpus.exists():
+        shutil.rmtree(corpus)
+    prepare_corpus("self", work)
+    shutil.copytree(work / "corpus-self", corpus)
+    shutil.copytree(ROOT / "tests", corpus / "tests", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    out: dict[str, Any] = {"strategies": {}}
+    for strategy, floor, novelty in (("fill", None, None), ("compact", None, None), ("compact", 0.3, 0.15), ("compact", 0.4, 0.2),
+                                     ("compact", 0.0, 0.0)):
+        tag = strategy if floor is None else f"compact(floor={floor},novelty={novelty})"
+        svc = make_services(work, f"secondary-{tag}", assembly={} if floor is None else
+                            {"compact_relative_floor": floor, "compact_min_novelty": novelty})
+        try:
+            info = index_corpus(svc, corpus, "self")
+            out["files_indexed"] = info["files_indexed"]
+            out["strategies"][tag] = secondary_eval.evaluate(svc, "self", SELF_TASKS, SELF_PREFIX, strategy=strategy)
+        finally:
+            svc.close()
+    out["labels"] = {c: sum(len(s[c]) for s in secondary_eval.SECONDARY) for c in secondary_eval.CLASSES}
+    out["note"] = ("labels were written by hand before the run; recall is file-level (a labelled file counts when any of it is "
+                   "delivered); 'any' also counts reference pointers")
+    return out
+
+
 def bench_compact_sweep(work: Path) -> dict[str, Any]:
     """Size vs gold-file retention of the compact strategy across gate settings (0/0 disables both gates)."""
     corpus = prepare_corpus("self", work)
@@ -600,8 +628,11 @@ async def _memory_eval(svc: Services, pid: str) -> dict[str, Any]:
     return out
 
 
-def bench_memory(work: Path, local: bool = False) -> dict[str, Any]:
-    embedding = {}
+def bench_memory(work: Path, local: bool = False, http_model: str | None = None) -> dict[str, Any]:
+    embedding: dict[str, Any] = {}
+    if http_model:
+        embedding = {"provider": "openai-compatible", "model": http_model, "base_url": "http://127.0.0.1:11434/v1",
+                     "timeout_s": 120.0, "batch_size": 64, **json.loads(os.environ.get("CG_BENCH_EMBED_EXTRA", "{}"))}
     if local:
         path = os.environ.get("CG_TEST_SENTENCE_MODEL")
         if not path or not Path(path).is_dir():
@@ -666,77 +697,25 @@ async def _wire(work: Path) -> dict[str, Any]:
 
 def bench_conflicts(work: Path) -> dict[str, Any]:
     """Precision/recall of memory conflict flags on the hand-labelled pairs in conflict_pairs.json (no services)."""
-    from context_gateway.memory.conflicts import compare_detailed
+    from context_gateway.memory.conflicts import compare
 
     pairs = json.loads((ROOT / "benchmarks" / "conflict_pairs.json").read_text(encoding="utf-8"))["pairs"]
     cats: dict[str, dict[str, int]] = {}
     wrong: list[dict[str, Any]] = []
-    # "flagged" = any finding is recorded; "blocking" = only high-confidence findings (what on_conflict=reject acts on)
-    m = {k: {"tp": 0, "fp": 0, "fn": 0, "tn": 0} for k in ("flagged", "blocking")}
+    m = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
     for p in pairs:
-        c = compare_detailed(*p["a"], *p["b"])
-        flags = {"flagged": bool(c.signals), "blocking": bool(c.signals) and c.confidence == "high"}
-        cat = cats.setdefault(p["cat"], {"pairs": 0, "flagged": 0, "blocking": 0})
+        signals = compare(*p["a"], *p["b"])[2]
+        flagged = bool(signals)
+        cat = cats.setdefault(p["cat"], {"pairs": 0, "flagged": 0})
         cat["pairs"] += 1
-        for k, v in flags.items():
-            cat[k] += v
-            m[k][("tp" if v else "fn") if p["conflict"] else ("fp" if v else "tn")] += 1
-        if flags["flagged"] != p["conflict"] or flags["blocking"] != flags["flagged"]:
-            wrong.append({"id": p["id"], "expected": p["conflict"], "signals": [s["type"] for s in c.signals], "confidence": c.confidence})
-    out: dict[str, Any] = {"pairs": len(pairs)}
-    for k, v in m.items():
-        tp, fp, fn, tn = v["tp"], v["fp"], v["fn"], v["tn"]
-        out[k] = {**v, "precision": round(tp / (tp + fp), 3) if tp + fp else None, "recall": round(tp / (tp + fn), 3) if tp + fn else None,
-                  "false_positive_rate": round(fp / (fp + tn), 3) if fp + tn else None}
-    return {**out, "by_category": cats, "wrong": wrong}
-
-
-def bench_dedup_layout(work: Path) -> dict[str, Any]:
-    """Soundness and yield of the brace-language dedup key on mutated real JS, judged by Node's bundled acorn parser.
-
-    A mutation is "same program" when both sources parse to the same acorn AST (literal text kept, positions removed).
-    A false drop is a pair whose keys are equal although the ASTs differ or the mutant no longer parses.
-    """
-    import subprocess
-
-    from context_gateway.assembly.bracekey import brace_token_key
-    from context_gateway.assembly.layout import layout_key
-
-    node = shutil.which("node")
-    root = Path(os.environ["CG_BENCH_JS_DIR"]) if os.environ.get("CG_BENCH_JS_DIR") else (
-        Path(node).parent / "node_modules" if node else None)
-    if node is None or root is None or not root.is_dir():
-        return {"skipped": "needs node and a directory of JS files (CG_BENCH_JS_DIR)"}
-    dest = work / "js_oracle.json"
-    subprocess.run([node, "--expose-internals", str(ROOT / "benchmarks" / "js_layout_oracle.mjs"), str(root), str(dest), "150", "7", "6"],
-                   check=True, capture_output=True, timeout=600)
-    data = json.loads(dest.read_text(encoding="utf-8"))
-    originals: dict[str, str] = {}
-    per: dict[str, dict[str, Any]] = {}
-    false_drops: list[dict[str, Any]] = []
-    for r in data["records"]:
-        a = originals.setdefault(r["file"], Path(r["file"]).read_text(encoding="utf-8").replace("\r\n", "\n"))
-        ka = brace_token_key(a, "javascript")
-        row = per.setdefault(f"{r['kind']}/{r['op']}", {"mutations": 0, "same_ast": 0, "original_keyable": 0, "old_rule_drops": 0,
-                                                        "new_rule_drops": 0, "false_drops": 0, "tokens_dropped_new_rule": 0})
-        row["mutations"] += 1
-        row["same_ast"] += r["same_ast"]
-        row["original_keyable"] += ka is not None
-        old = layout_key(a) == layout_key(r["b"])
-        new = old or (ka is not None and ka == brace_token_key(r["b"], "javascript"))
-        row["old_rule_drops"] += old
-        row["new_rule_drops"] += new
-        row["tokens_dropped_new_rule"] += len(r["b"]) // 4 if new else 0
-        if new and not r["same_ast"]:
-            row["false_drops"] += 1
-            false_drops.append({"file": r["file"], "op": r["op"]})
-    layout = [v for k, v in per.items() if k.startswith("layout/")]
-    same = sum(v["same_ast"] for v in layout)
-    return {"files": data["files"], "mutations": len(data["records"]), "false_drops_total": len(false_drops),
-            "layout_mutations_same_ast": same, "layout_dropped_old_rule": sum(v["old_rule_drops"] for v in layout),
-            "layout_dropped_new_rule": sum(v["new_rule_drops"] for v in layout),
-            "layout_tokens_dropped_new_rule_estimate": sum(v["tokens_dropped_new_rule"] for v in layout),
-            "by_operation": per, "false_drop_examples": false_drops[:10]}
+        cat["flagged"] += flagged
+        m[("tp" if flagged else "fn") if p["conflict"] else ("fp" if flagged else "tn")] += 1
+        if flagged != p["conflict"]:
+            wrong.append({"id": p["id"], "expected": p["conflict"], "signals": [s["type"] for s in signals]})
+    tp, fp, fn, tn = m["tp"], m["fp"], m["fn"], m["tn"]
+    return {"pairs": len(pairs), **m, "precision": round(tp / (tp + fp), 3) if tp + fp else None,
+            "recall": round(tp / (tp + fn), 3) if tp + fn else None,
+            "false_positive_rate": round(fp / (fp + tn), 3) if fp + tn else None, "by_category": cats, "wrong": wrong}
 
 
 BENCHES = {
@@ -754,7 +733,6 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     available = {**BENCHES, "latency-vec": lambda w, ind: bench_latency(w, "sqlite-vec"),
                  "conflicts": lambda w, ind: bench_conflicts(w),
-                 "dedup-layout": lambda w, ind: bench_dedup_layout(w),
                  "cold-cli": lambda w, ind: ops_timing.bench_cold_cli(w, ROOT),
                  "watcher": lambda w, ind: ops_timing.bench_watcher(w),
                  "refs": lambda w, ind: refs_eval.bench_refs(w, ROOT),
@@ -763,7 +741,9 @@ def main() -> int:
                  "packages-strict": lambda w, ind: bench_packages(w, ind, min_relevance=0.65),
                  "packages-compact": lambda w, ind: bench_packages(w, ind, strategy="compact"),
                  "packages-compact-sweep": lambda w, ind: bench_compact_sweep(w),
-                 "memory-local": lambda w, ind: bench_memory(w, local=True)}
+                 "packages-secondary": lambda w, ind: bench_secondary(w),
+                 "memory-local": lambda w, ind: bench_memory(w, local=True),
+                 "memory-http": lambda w, ind: bench_memory(w, http_model=os.environ.get("CG_BENCH_OLLAMA_MODEL", "all-minilm"))}
     ap.add_argument("--only", help="comma separated subset of: " + ",".join(available))
     ap.add_argument("--work-dir", default=str(ROOT / "logs" / "bench"))
     ap.add_argument("--out", default=str(ROOT / "benchmarks" / "results" / "latest.json"))

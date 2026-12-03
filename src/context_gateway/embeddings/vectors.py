@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import heapq
 import json
+import math
 from abc import ABC, abstractmethod
 from array import array
-from operator import mul
 
 from ..storage.scope import ProjectScope
 from .base import pack, unpack
@@ -97,7 +97,7 @@ class BruteForceBackend(_StoredVectors):
         ids, vecs = self._load(scope, owner_type, model_key)
         q = array("f", query)
         scored = (
-            (sum(map(mul, q, v)), oid)
+            (math.sumprod(q, v), oid)
             for oid, v in zip(ids, vecs, strict=True)
             if len(v) == len(q) and (allowed is None or oid in allowed)
         )
