@@ -482,7 +482,9 @@ grammar dependency was added: where a grammar would be the only way to improve a
 
 **Compact vs fill, with secondary evidence** (`--only packages-secondary`, `benchmarks/secondary_eval.py`). 18 tasks
 with the original primary-file labels plus hand-labelled secondary evidence: 28 callers, 20 tests, 20 docs files.
-"secondary" is the share of those files whose content is in the package.
+"secondary" is the share of those files whose content is in the package. Token figures are the package counter's
+estimates (`budget.used` with this harness's chars/4 heuristic, `tiktoken_mode=off`, averaged over the 18 tasks); they
+exclude the MCP response envelope and any host-side duplication and are not tokenizer-backed or provider-billed counts.
 
 | Budget | fill: tokens / secondary | compact: tokens / secondary | primary (both) |
 |---|---|---|---|
@@ -515,8 +517,10 @@ four settings and about 400 lines for a latency win that exists only against the
 thousands of vectors, so it was removed. The cheap part was kept: the pure-Python exact scan now uses `math.sumprod`
 (1.66x faster, identical top-10 and scores). Both backends still scan every eligible vector.
 
-**MCP SDK range.** The whole suite including the real stdio subprocess test passes on `mcp` 2.0.0, 2.0.1, 2.1.1, 2.2.0
-and 2.3.0 (a throwaway virtual environment per release). `mcp` 1.30.0 cannot run the suite (different client API), so 1.x
+**MCP SDK range.** The whole suite including the real stdio subprocess test passed on `mcp` 2.0.0, 2.0.1, 2.1.1 and
+2.2.0 (a throwaway virtual environment per release, run on an earlier tree of this branch before its final audit
+commits: 277 passed, 9 skipped of 286) and on 2.3.0 on the final tree (318 passed / 1 skipped with all extras; 299 / 10
+on a minimal install and in a Linux container). The final tree was not re-run on 2.0.0-2.2.0. `mcp` 1.30.0 cannot run the suite (different client API), so 1.x
 is unsupported. `pyproject.toml` now declares `mcp>=2.0,<3` (it was `>=2.3`). Releases after 2.3.0 were not available.
 
 **Output tokens.** `CreateMessageResult` in mcp 2.3.0 has no usage field, so a server cannot observe model output tokens;

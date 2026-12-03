@@ -208,7 +208,8 @@ one indexed Python definition is resolved from that definition (`position_source
 `lsp_fallback_reason`). Unlike the lexical result, the server's result contains semantic references only (no
 string/comment mentions).
 
-The server stays warm between requests (`code.lsp_idle_s`, default 120 s; `0` = one process per request). A session
+`code.lsp` is off by default. When it is enabled the server stays warm between requests (`code.lsp_idle_s`, default
+120 s; `0` = one process per request, the previous behaviour). A session
 is keyed by project root and restarted when the indexed Python files change (count / newest `indexed_at` / total size),
 after 30 min, on failure (one retry), or when idle; at most 2 sessions exist and requests on a session are serialised.
 Every request starts from what is on disk: the gateway sends the file's current text and clears Jedi's in-memory parse
@@ -245,9 +246,11 @@ Each item says what was checked in the last hardening pass and why the remainder
   extraction for those languages is regex over comment/string-masked source (checked against real parsers for ten
   languages; remaining misses include C++ macro-declared tests, Ruby `class << x`, Kotlin/Dart corner cases). No
   type inference: same-named members of different classes are not distinguished. The optional language server is
-  Python-only because the gateway starts only a server it ships and can sandbox (other servers need toolchains it does
-  not install, and a repository-selected server would widen the trust boundary). With it, a bare symbol with one
-  indexed definition needs no position, and a warm session is opt-in; an ambiguous name still falls back to lexical.
+  Python-only: the gateway starts only a server it ships and can sandbox. No other language-server adapter was built
+  or validated (Go and Java parsers in containers and the TypeScript checker served only as measurement oracles), so
+  there is no evidence to justify one, and a repository-selected server would widen the trust boundary. With it, a
+  bare symbol with one indexed definition needs no position; `code.lsp` is off by default and a warm session
+  (`code.lsp_idle_s`, new in this pass) applies only once it is enabled; an ambiguous name still falls back to lexical.
 * **Vector search** still scans every eligible vector (exact). An approximate index was built and measured, then
   removed: it only beat the exact scan against the pure-Python backend at tens of thousands of vectors, lost to
   sqlite-vec on Linux, and its recall depended on the embedding. Default hashing has no synonym knowledge. Real models
@@ -256,17 +259,20 @@ Each item says what was checked in the last hardening pass and why the remainder
   differences (5 of 34 benign pairs on the implementer's 80-pair fixture; precision 0.88, recall 0.80). Every finding
   blocks `on_conflict="reject"`; there is no confidence tier. Not natural-language contradiction detection.
 * **Dedup** drops only identical bytes, line-ending/outer-whitespace variants and, for `language="python"`, an identical
-  token stream. Reformatted code in other languages, reformatted prose, and any case, number, literal or indentation
-  variant are kept and flagged `similar_but_different`. A layout-insensitive rule for brace languages was built (98 % of
+  token stream (baseline behaviour, unchanged). Reformatted code in other languages, reformatted prose, and any case,
+  number, literal or indentation variant are retained when equivalence cannot be proven and flagged
+  `similar_but_different`. A layout-insensitive rule for brace languages was built (98 % of
   3,255 same-AST JavaScript variants dropped, 0 AST-changing drops) and removed, because layout is observable at run
   time (`Function.prototype.toString`, C# `CallerArgumentExpression`/`CallerLineNumber`, C `#x` and `__LINE__`, Rust
   `line!`) and the observer can live outside the chunk. The token cost of that safety stays.
 * **Condensation** is extractive, not LLM-written. `fill` (default) uses most of the budget; opt-in `compact` saves 6 % /
-  24 % of tokens at 4k / 8k but returns 0.064 / 0.080 fewer of the labelled caller/test/doc files (18 tasks,
+  24 % of the package's estimated tokens (package counter; excludes the MCP response envelope and host-side
+  duplication) at 4k / 8k but returns 0.064 / 0.080 fewer of the labelled caller/test/doc files (18 tasks,
   hand-labelled), so `fill` stays the default. Neither proves the task has enough evidence; `assembly.min_relevance` is a
   plain score floor.
 * **Transport and SDK.** stdio only, no authentication (the server trusts its local client). The suite, including the
-  real stdio subprocess test, passes on `mcp` 2.0.0, 2.0.1, 2.1.1, 2.2.0 and 2.3.0 (declared range `>=2.0,<3`); 1.x is
+  real stdio subprocess test, passed on `mcp` 2.0.0, 2.0.1, 2.1.1 and 2.2.0 on an earlier tree of this branch and on
+  2.3.0 on the final tree (declared range `>=2.0,<3`; the final tree was not re-run on the older releases); 1.x is
   unsupported and releases after 2.3.0 were not available to test.
 * **Operations.** The query cache is per process (a cross-process cache could save only 36 ms of a 1.14 s one-shot CLI
   search, so none exists). The watcher is event-driven (watchdog) with a 0.3 s debounce: a single write is searchable after about
