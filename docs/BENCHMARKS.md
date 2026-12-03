@@ -18,7 +18,7 @@ independent tiktoken `cl100k_base` count.
 # optional: lets the independent tiktoken counter work offline after the first download
 $env:TIKTOKEN_CACHE_DIR = "$PWD\logs\tiktoken-cache"
 python benchmarks\run_benchmarks.py                        # everything, ~5 min
-python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing latency packages compliance dedup memory wire
+python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing latency packages compliance dedup memory wire conflicts
 # Follow-up: install tree-sitter, sqlite-vec and embeddings-local extras. Download the pretrained model separately.
 $env:HF_HUB_OFFLINE = "1"
 $env:CG_TEST_SENTENCE_MODEL = "C:\models\all-MiniLM-L6-v2"   # existing local model directory
@@ -248,6 +248,32 @@ gateway's token accounting controls; the budget applies to the *package*, not th
 whole response was 1.46x the package text (receipt, budget summary, notes and omitted list are extra). The default
 `output="text"` mode caps `omitted` at 10 compact entries to limit this.
 
+## 8. Memory conflict flags (80 hand-labelled pairs, `benchmarks/conflict_pairs.json`)
+
+Pairs were written before the rules were changed and are not relabelled to fit them: 46 genuine conflicts
+(negation, numbers, antonym, choice, reversal, bounds, multi-sentence, 8 paraphrases with no lexical cue) and 34 benign
+pairs (format variants, different scopes, extensions, refinements, same-direction restatements). Run with
+`python benchmarks\run_benchmarks.py --only conflicts`; no services are used.
+
+| Rule set | flagged TP / FP / FN / TN | precision | recall | false-positive rate |
+|---|---|---|---|---|
+| before (whole-text negation, raw number strings) | 35 / 17 / 11 / 17 | 0.673 | 0.761 | 0.500 |
+| after, every finding (low-confidence included) | 37 / 5 / 9 / 29 | 0.881 | 0.804 | 0.147 |
+| after, high-confidence only (what `on_conflict="reject"` blocks on) | 37 / 0 / 9 / 34 | 1.000 | 0.804 | 0.000 |
+
+What changed: formatting variants of one value no longer count as different (`1,000`/`1000`, `5`/`5.0`, `five`/`5`,
+`5 s`/`5000 ms`, `2 MB`/`2048 KB` under either decimal or binary kilo, `3.12`/`3.12.1`, `> 17`/`>= 18`, `at least 18`/`>= 18`),
+while `5 seconds` vs `5 minutes` is now caught; contractions (`don't`, `aren't`) count as negation; a negation only
+counts when a negated clause restates (>= 60 % of the terms of) a clause on the other side, so an extra negated
+sentence about something else is an extension, not a contradiction. Findings whose titles share a head noun but carry
+different qualifiers the other statement never mentions ("Billing storage" vs "Reporting storage") are still recorded
+but marked `confidence: "low"` and never block `on_conflict="reject"`.
+
+Honest residue: the 8 paraphrase pairs stay missed (no lexical cue; not claimed solvable), `cho-7` (different
+title *and* wording, fewer than two shared topic terms) stays missed, and `para-3` was previously flagged only because a
+negation word appeared elsewhere in the text, an accident the clause rule removes. The 5 flagged-but-low-confidence
+scope pairs are the price of not suppressing true conflicts that merely have different titles. The fixture is small and
+hand-made by the implementer: treat the figures as a regression floor, not as field accuracy.
 ## Known limits of these benchmarks
 
 * One machine, one run per figure; no confidence intervals. Differences of a few percent are noise.

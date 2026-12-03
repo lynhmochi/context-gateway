@@ -137,7 +137,7 @@ def register(server: Any, svc: Services) -> None:
         parent_id: Annotated[str | None, Field(max_length=80, description="Memory this was derived from.")] = None,
         supersedes: Annotated[str | None, Field(max_length=80, description="Memory id this replaces (it stays in history, marked superseded).")] = None,
         links: Annotated[list[LinkSpec] | None, Field(max_length=20)] = None,
-        on_conflict: Annotated[OnConflict, Field(description="flag: store and record conflicts; reject: store nothing; ignore: skip detection.")] = "flag",
+        on_conflict: Annotated[OnConflict, Field(description="flag: store and record conflicts; reject: store nothing when a high-confidence conflict exists (low-confidence, different-scope findings are only flagged); ignore: skip detection.")] = "flag",
         dedupe: Annotated[bool, Field(description="Return the existing memory when identical content exists.")] = True,
     ) -> dict[str, Any]:
         out = mem.create(

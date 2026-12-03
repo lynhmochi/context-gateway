@@ -97,9 +97,9 @@ Loop: pick a member, implement with focused tests, measure on a corpus, update t
 | 2b | Hashing lacks synonyms | BOUNDARY | stays; neural providers are the answer (2c/2d) | open |
 | 2c | One model / small corpus | IMPROVED | >=2 local models on the paraphrase set + a code-query set, or documented why not | open |
 | 2d | HTTP provider unverified | IMPROVED | real loopback HTTP server serving a real local model through `OpenAICompatibleProvider`; key isolates endpoints | open |
-| 3a | Misses paraphrased contradictions | BOUNDARY | not claimed solvable; labelled fixture reports recall honestly | open |
-| 3b | Flags benign differences | IMPROVED | adversarial labelled fixture (benign vs conflicting, formatting vs content): FP count lower, TP count not lower | open |
-| 3c | Opposite numeric bounds | VERIFIED | existing tests still pass | open |
+| 3a | Misses paraphrased contradictions | BOUNDARY | not claimed solvable; labelled fixture reports recall honestly | BOUNDARY. 8/8 paraphrase pairs still missed (no lexical cue); `cho-7` (different title and wording, <2 shared topic terms) missed; not claimed solvable. See BENCHMARKS s8 |
+| 3b | Flags benign differences | IMPROVED | adversarial labelled fixture (benign vs conflicting, formatting vs content): FP count lower, TP count not lower | IMPROVED. 80-pair fixture: FP 17 -> 5 flagged (0 blocking), TP 35 -> 37; precision 0.673 -> 0.881 (1.000 blocking). Number/unit/version/bound normalisation, clause-level negation, contractions, low-confidence scope findings. `para-3` recall accident lost (reported) |
+| 3c | Opposite numeric bounds | VERIFIED | existing tests still pass | VERIFIED. Opposite-bound tests pass unchanged; verbal bounds (`at least`/`no more than`) now canonicalised |
 | 4a/4e | Only certain copies; case/indent/literal significant | VERIFIED | must never drop numeric/case/literal/indent variants (adversarial tests) | open |
 | 4c | Other languages kept | IMPROVED | brace-language token-stream equality for horizontal whitespace outside literals/comments; newlines stay significant | open |
 | 4b | Reformatted prose kept | IMPROVED/RULED OUT | only if a rule drops zero adversarial variants; else kept with evidence | open |

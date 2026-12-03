@@ -99,6 +99,75 @@ def test_opposing_decision_operators_do_not_share_a_memory(svc: Services, scope)
     assert not store("Accept when weight >= 3.")["conflicts"]  # these rules intersect at 3
 
 
+def test_formatting_variants_of_one_value_are_not_conflicts_but_real_changes_are():
+    from context_gateway.memory.conflicts import compare
+
+    def flagged(a, b):
+        return bool(compare("Limit", a, "Limit", b)[2])
+
+    same = [
+        ("Responses are capped at 1,000 items.", "Responses are capped at 1000 items."),
+        ("Calls time out after 5 seconds.", "Calls time out after 5000 ms."),
+        ("Calls time out after five seconds.", "Calls time out after 5 s."),
+        ("Uploads are limited to 2 MB.", "Uploads are limited to 2048 KB."),
+        ("The service requires Python 3.12.", "The service requires Python 3.12.1."),
+        ("Accept users when age >= 18.", "Accept users when age > 17."),
+        ("Accept users when age is at least 18.", "Accept users when age >= 18."),
+        ("Indent with four spaces.", "Indent with 4 spaces."),
+        ("Do not use Redis for caching.", "Don't use Redis for caching."),
+    ]
+    different = [
+        ("Calls time out after 5 seconds.", "Calls time out after 5 minutes."),
+        ("Uploads are limited to 2 MB.", "Uploads are limited to 3 MB."),
+        ("The service requires Python 3.1.", "The service requires Python 3.10."),
+        ("The service requires Python 3.12.1.", "The service requires Python 3.12.2."),
+        ("Accept users when age >= 18.", "Accept users when age >= 21."),
+        ("Indent with two spaces.", "Indent with four spaces."),
+        ("Retries are allowed for idempotent calls.", "Retries aren't allowed for idempotent calls."),
+    ]
+    assert [p for p in same if flagged(*p)] == []
+    assert [p for p in different if not flagged(*p)] == []
+
+
+def test_negation_only_counts_when_it_restates_the_other_statement():
+    from context_gateway.memory.conflicts import compare
+
+    base = "Use PostgreSQL for persistence."
+    assert not compare("Persistence", f"{base} Do not store secrets in the database.", "Persistence", base)[2]
+    assert not compare("Cache", "Use Redis as the cache layer.", "Cache", "Use Redis as the cache layer, but do not cache user profiles.")[2]
+    assert compare("Cache", "Use Redis as the cache layer.", "Cache", "Do not use Redis as the cache layer.")[2]
+
+
+def test_conflict_fixture_precision_recall_floor():
+    """benchmarks/conflict_pairs.json holds hand-labelled pairs; the fixed rules must keep these floors."""
+    import json
+
+    from context_gateway.memory.conflicts import compare_detailed
+
+    pairs = json.loads((Path(__file__).resolve().parent.parent / "benchmarks" / "conflict_pairs.json").read_text(encoding="utf-8"))["pairs"]
+    benign_blocking, missed_explicit = [], []
+    for p in pairs:
+        c = compare_detailed(*p["a"], *p["b"])
+        if not p["conflict"] and c.signals and c.confidence == "high":
+            benign_blocking.append(p["id"])
+        if p["conflict"] and p["cat"] != "paraphrase" and not c.signals:
+            missed_explicit.append(p["id"])
+    assert benign_blocking == []
+    assert set(missed_explicit) <= {"cho-7"}  # known: different title/wording leaves < 2 shared topic terms
+
+
+def test_different_scope_conflicts_are_flagged_but_never_block_reject_mode(svc: Services, scope):
+    svc.memory.record_decision(scope, title="Billing storage", decision="The billing service uses PostgreSQL for storage.")
+    out = svc.memory.record_decision(
+        scope, title="Reporting storage", decision="The reporting service uses MySQL for storage.", on_conflict="reject",
+    )
+    assert out["created"] and [c["signals"][0]["type"] for c in out["conflicts"]] == ["choice"]
+    assert "low confidence" in out["conflicts"][0]["reason"]
+    svc.memory.record_decision(scope, title="Cache layer", decision="Use Redis as the cache layer.")
+    with pytest.raises(ConflictDetected):
+        svc.memory.record_decision(scope, title="Cache layer", decision="Do not use Redis as the cache layer.", on_conflict="reject")
+
+
 def test_memory_dedupe_merges_only_certain_copies(svc: Services, scope):
     def store(content):
         return svc.memory.create(scope, title="Invoice export", content=content)

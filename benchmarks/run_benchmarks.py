@@ -658,6 +658,33 @@ async def _wire(work: Path) -> dict[str, Any]:
     return out
 
 
+def bench_conflicts(work: Path) -> dict[str, Any]:
+    """Precision/recall of memory conflict flags on the hand-labelled pairs in conflict_pairs.json (no services)."""
+    from context_gateway.memory.conflicts import compare_detailed
+
+    pairs = json.loads((ROOT / "benchmarks" / "conflict_pairs.json").read_text(encoding="utf-8"))["pairs"]
+    cats: dict[str, dict[str, int]] = {}
+    wrong: list[dict[str, Any]] = []
+    # "flagged" = any finding is recorded; "blocking" = only high-confidence findings (what on_conflict=reject acts on)
+    m = {k: {"tp": 0, "fp": 0, "fn": 0, "tn": 0} for k in ("flagged", "blocking")}
+    for p in pairs:
+        c = compare_detailed(*p["a"], *p["b"])
+        flags = {"flagged": bool(c.signals), "blocking": bool(c.signals) and c.confidence == "high"}
+        cat = cats.setdefault(p["cat"], {"pairs": 0, "flagged": 0, "blocking": 0})
+        cat["pairs"] += 1
+        for k, v in flags.items():
+            cat[k] += v
+            m[k][("tp" if v else "fn") if p["conflict"] else ("fp" if v else "tn")] += 1
+        if flags["flagged"] != p["conflict"] or flags["blocking"] != flags["flagged"]:
+            wrong.append({"id": p["id"], "expected": p["conflict"], "signals": [s["type"] for s in c.signals], "confidence": c.confidence})
+    out: dict[str, Any] = {"pairs": len(pairs)}
+    for k, v in m.items():
+        tp, fp, fn, tn = v["tp"], v["fp"], v["fn"], v["tn"]
+        out[k] = {**v, "precision": round(tp / (tp + fp), 3) if tp + fp else None, "recall": round(tp / (tp + fn), 3) if tp + fn else None,
+                  "false_positive_rate": round(fp / (fp + tn), 3) if fp + tn else None}
+    return {**out, "by_category": cats, "wrong": wrong}
+
+
 BENCHES = {
     "indexing": lambda w, ind: bench_indexing(w),
     "latency": lambda w, ind: bench_latency(w),
@@ -672,6 +699,7 @@ BENCHES = {
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     available = {**BENCHES, "latency-vec": lambda w, ind: bench_latency(w, "sqlite-vec"),
+                 "conflicts": lambda w, ind: bench_conflicts(w),
                  "packages-strict": lambda w, ind: bench_packages(w, ind, min_relevance=0.65),
                  "packages-compact": lambda w, ind: bench_packages(w, ind, strategy="compact"),
                  "packages-compact-sweep": lambda w, ind: bench_compact_sweep(w),
