@@ -94,7 +94,9 @@ Many projects live in the same file; **every row carries `project_id`**.
   backup-API transaction; a failure before that leaves the live database unchanged. `--remap ID=PATH` (opt-in,
   validated by `PathGuard.validate_root`, never inside the data directory) moves a project and deletes its
   file-derived rows (sources, chunks, `chunks_fts`, symbols, deps, chunk vectors, embedding cache) so nothing from the
-  old root is served before `index`; memories, tasks, state, receipts and analytics stay. Every restored project's
+  old root is served before `index`; memories, tasks, state, receipts and analytics stay. `--reindex` (needs
+  `--remap`) then runs the normal incremental index for exactly those remapped projects after the restore has
+  committed; a failed rebuild is reported per project (exit 1) and the restore stays. Every restored project's
   `data_version` is set above both the backup's and the live database's value. Missing roots that were not remapped
   are reported as `stale_roots`. Restore must be done with the server stopped.
 * Timestamps are REAL epoch seconds internally and ISO-8601 at API boundaries.

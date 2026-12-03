@@ -219,6 +219,29 @@ def test_cli_restore_remap(cli_ws: Path, tmp_path: Path, capsys):
     assert "Keep me" in run(capsys, "memory", "list", "--project", pid)[1]
 
 
+def test_cli_restore_reindex_rebuilds_only_remapped_projects(cli_ws: Path, tmp_path: Path, capsys, monkeypatch):
+    assert run(capsys, "init")[0] == 0
+    backup = Path(json.loads(run(capsys, "--json", "backup")[1])["path"])
+    pid = json.loads(run(capsys, "--json", "project", "list")[1])["projects"][0]["project_id"]
+    new = make_repo(tmp_path / "moved")
+    _write(new, "app/where.py", "LOCATION = 'quartzfeather moved checkout'\n")
+    before = _snapshot(cli_ws / ".context-gateway" / "gateway.db")
+
+    code, _ = run(capsys, "restore", str(backup), "--yes", "--reindex")  # nothing remapped: refused, nothing guessed
+    assert code == 2 and _snapshot(cli_ws / ".context-gateway" / "gateway.db") == before
+
+    code, out = run(capsys, "--json", "restore", str(backup), "--yes", "--remap", f"{pid}={new}", "--reindex")
+    done = json.loads(out)["reindexed"]
+    assert code == 0 and [d["project_id"] for d in done] == [pid] and done[0]["new"] >= 1 and done[0]["error_count"] == 0
+    assert "moved checkout" in run(capsys, "search", "quartzfeather", "--project", pid)[1]  # no separate `index` needed
+
+    # a failing rebuild leaves the (already complete) restore in place and says how to finish
+    monkeypatch.setattr(Services, "index", lambda self, *a, **k: (_ for _ in ()).throw(RuntimeError("disk on fire")))
+    code, out = run(capsys, "restore", str(backup), "--yes", "--remap", f"{pid}={new}", "--reindex")
+    assert code == 1 and "disk on fire" in out and f"index --project {pid}" in out
+    assert Path(json.loads(run(capsys, "--json", "project", "list")[1])["projects"][0]["root_path"]) == new.resolve()
+
+
 def test_backup_is_consistent_while_connection_is_open_and_verified(tmp_path: Path, repo: Path):
     svc = Services(make_settings(tmp_path), tmp_path)
     try:
