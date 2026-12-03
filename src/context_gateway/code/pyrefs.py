@@ -4,7 +4,8 @@ This is still a *name-based* analysis, not type inference: it cannot tell which 
 receiver refers to. What it adds over a plain word match is exact syntax: an occurrence is a real NAME token (never
 inside a string or comment), and it is classified by its syntactic role and by the scope that binds it, so callers can
 separate a call or definition from a keyword argument, a parameter, a function-local variable that shadows the
-module-level symbol, a module-path component of an import, or an attribute of an unrelated object."""
+module-level symbol, or a module-path component of an import. An attribute (`x.name`) is never dropped: without type
+inference there is no proof that its receiver is not the module (`alias = mod; alias.name()`)."""
 
 from __future__ import annotations
 
@@ -27,7 +28,6 @@ class Occurrence:
     # def | import | import_path | call | load | store | attr | attr_call | param | kw | except_name | global_decl
     role: str
     bound_in: tuple[int, int] | None = None  # (first, last) line of the function scope that locally binds the name
-    recv: str | None = None  # attributes only: `self` (self/cls), `module` (an imported name) or `other`
 
 
 @dataclass(frozen=True)
@@ -118,19 +118,18 @@ class _Analyzer:
     def __init__(self, lines: list[str], tree: ast.Module):
         self.lines = lines
         self.tree = tree
-        self.roles: dict[tuple[int, int], tuple[str, tuple[int, int] | None, str | None]] = {}
-        self.imported: set[str] = set()
+        self.roles: dict[tuple[int, int], tuple[str, tuple[int, int] | None]] = {}
         self.chain: list[_Scope] = []
 
     def char_col(self, line: int, byte_col: int) -> int:
         raw = self.lines[line - 1].encode("utf-8", "surrogatepass")
         return len(raw[:byte_col].decode("utf-8", "surrogatepass"))
 
-    def put(self, line: int, byte_col: int, role: str, bound: tuple[int, int] | None = None, recv: str | None = None) -> None:
-        self.roles[(line, self.char_col(line, byte_col))] = (role, bound, recv)
+    def put(self, line: int, byte_col: int, role: str, bound: tuple[int, int] | None = None) -> None:
+        self.roles[(line, self.char_col(line, byte_col))] = (role, bound)
 
     def put_at(self, line: int, col: int, role: str, bound: tuple[int, int] | None = None) -> None:
-        self.roles[(line, col)] = (role, bound, None)
+        self.roles[(line, col)] = (role, bound)
 
     def resolve(self, name: str) -> tuple[int, int] | None:
         """Span of the function/lambda/comprehension that binds `name` locally; None for module, class or builtin."""
@@ -157,9 +156,6 @@ class _Analyzer:
         module = _Scope("module")
         _collect_bindings(self.tree.body, module)
         self.chain = [module]
-        for node in ast.walk(self.tree):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                self.imported.update((a.asname or a.name.split(".")[0]) for a in node.names if a.name != "*")
         for stmt in self.tree.body:
             self.visit(stmt, None)
 
@@ -248,18 +244,9 @@ class _Analyzer:
 
     def v_Attribute(self, node: ast.Attribute, parent: ast.AST | None) -> None:
         self.visit(node.value, node)
-        root: ast.AST = node.value
-        while isinstance(root, (ast.Attribute, ast.Call, ast.Subscript)):
-            root = root.func if isinstance(root, ast.Call) else root.value
-        if isinstance(root, ast.Name) and root.id in ("self", "cls"):
-            recv = "self"
-        elif isinstance(root, ast.Name) and root.id in self.imported:
-            recv = "module"
-        else:
-            recv = "other"
         role = "attr_call" if isinstance(parent, ast.Call) and parent.func is node else "attr"
         line = node.end_lineno or node.lineno
-        self.put(line, (node.end_col_offset or 0) - len(node.attr.encode("utf-8")), role, None, recv)
+        self.put(line, (node.end_col_offset or 0) - len(node.attr.encode("utf-8")), role)
 
     def v_keyword(self, node: ast.keyword, parent: ast.AST | None) -> None:
         if node.arg is not None:
@@ -343,8 +330,8 @@ def analyze(text: str) -> FileAnalysis | None:
     by_name: dict[str, list[Occurrence]] = defaultdict(list)
     for tok in tokens:
         if tok.type == tokenize.NAME:
-            role, bound, recv = an.roles.get(tok.start, ("load", None, None))
-            by_name[tok.string].append(Occurrence(tok.start[0], tok.start[1] + 1, role, bound, recv))
+            role, bound = an.roles.get(tok.start, ("load", None))
+            by_name[tok.string].append(Occurrence(tok.start[0], tok.start[1] + 1, role, bound))
         elif tok.type == tokenize.COMMENT:
             out.texts.append(TextMention("comment", tok.start[0], tok.start[1] + 1, tok.string))
         elif tok.type == tokenize.STRING:
@@ -368,7 +355,7 @@ def select(
     """Occurrences of `symbol` in one analysed file, minus those that cannot be a reference to a symbol of that name.
 
     `known` says the index holds at least one definition of the symbol; only then is anything dropped (without a
-    definition there is no basis to call a same-named parameter or attribute unrelated). `def_lines` are this file's
+    definition there is no basis to call a same-named parameter or object key unrelated). `def_lines` are this file's
     definition lines, `has_member_def` whether any definition is a class member."""
     kept: list[Selected] = []
     dropped: dict[str, int] = defaultdict(int)
@@ -387,8 +374,6 @@ def select(
                 reason = "import_module_path"
             elif oc.role in ("load", "store", "call") and oc.bound_in is not None and not in_def_scope(oc.bound_in):
                 reason = "local_variable_shadow"
-            elif oc.role in ("attr", "attr_call") and not has_member_def and oc.recv != "module":
-                reason = "attribute_of_unrelated_object"
             elif oc.role == "key" and not has_member_def:
                 reason = "object_key_or_attribute_name"
         if reason:

@@ -89,10 +89,9 @@ class _Walker:
         self.ascii = data.isascii()
         self.lines = data.split(b"\n")
         self.prog: _Scope | None = None
-        self.pending: list[tuple[str, int, int, str, _Scope, tuple[int, int] | None, str | None]] = []
+        self.pending: list[tuple[str, int, int, str, _Scope, tuple[int, int] | None]] = []
         self.texts: list[TextMention] = []
         self.members: set[str] = set()
-        self.imports: set[str] = set()
         self.stack: list[tuple[Node, str, str | None, _Scope, tuple[_Scope, str] | None]] = []
         self.handlers = {
             "program": self.h_default, "identifier": self.h_ident, "type_identifier": self.h_ident,
@@ -123,8 +122,8 @@ class _Walker:
             return byte_col + 1
         return len(self.lines[row][:byte_col].decode("utf-8", "replace")) + 1
 
-    def put(self, node: Node, role: str, scope: _Scope, *, direct: tuple[int, int] | None = None, recv: str | None = None) -> None:
-        self.pending.append((node.text.decode("utf-8", "replace"), node.start_point.row + 1, self.col(node), role, scope, direct, recv))
+    def put(self, node: Node, role: str, scope: _Scope, *, direct: tuple[int, int] | None = None) -> None:
+        self.pending.append((node.text.decode("utf-8", "replace"), node.start_point.row + 1, self.col(node), role, scope, direct))
 
     def text(self, kind: str, node: Node) -> None:
         self.texts.append(TextMention(kind, node.start_point.row + 1, self.col(node), node.text.decode("utf-8", "replace")))
@@ -141,17 +140,6 @@ class _Walker:
         while scope.kind not in (_PROGRAM, _FUNCTION) and scope.parent is not None:
             scope = scope.parent
         return scope
-
-    def receiver(self, obj: Node | None) -> str | None:
-        if obj is None:
-            return "other"
-        if obj.type in ("this", "super"):
-            return "self"
-        if obj.type == "identifier":
-            return "@" + obj.text.decode("utf-8", "replace")  # `module` when an import binding; resolved after the walk
-        if obj.type == "member_expression" and obj.text == b"module.exports":
-            return "module"
-        return "other"
 
     # ------------------------------------------------------------------ main loop
     def run(self, root: Node) -> None:
@@ -197,16 +185,19 @@ class _Walker:
         self.put(node, "load", scope)  # a property name in a position no rule above recognises: always kept
 
     def h_member(self, node: Node, ptype: str, fld: str | None, scope: _Scope) -> None:
-        obj = node.child_by_field_name("object")
-        prop = node.child_by_field_name("property")
+        # child_by_field_name is wrong for the aliased member_expression inside `typeof A.b.c` (it returns `b` for `c`)
+        obj = prop = None
+        for i, ch in enumerate(node.children):
+            f = node.field_name_for_child(i)
+            if f == "object":
+                obj = ch
+            elif f == "property":
+                prop = ch
         if prop is not None and prop.type == "property_identifier":
             call = (fld == "function" and ptype == "call_expression") or (fld == "constructor" and ptype == "new_expression")
-            recv = self.receiver(obj)
-            if recv == "@exports" or recv == "@module":
-                recv = "module"
             if ptype in ("assignment_expression", "augmented_assignment_expression") and fld == "left":
                 self.members.add(prop.text.decode("utf-8", "replace"))  # `this.x = …`, `exports.x = …`, `A.prototype.x = …` declare x
-            self.put(prop, "attr_call" if call else "attr", scope, recv=recv)
+            self.put(prop, "attr_call" if call else "attr", scope)
         elif prop is not None:
             self.push(prop, node, "property", scope)
         if obj is not None:
@@ -216,7 +207,7 @@ class _Walker:
         name = node.child_by_field_name("name")
         module = node.child_by_field_name("module")
         if name is not None:
-            self.put(name, "attr", scope, recv="module")
+            self.put(name, "attr", scope)
         if module is not None:
             self.push(module, node, "module", scope)
 
@@ -447,7 +438,6 @@ class _Walker:
     def bind_import(self, node: Node, role: str) -> None:
         name = node.text.decode("utf-8", "replace")
         self.prog.names.add(name)
-        self.imports.add(name)
         self.put(node, role, self.prog)
 
     def import_clause(self, clause: Node) -> None:
@@ -466,7 +456,6 @@ class _Walker:
                     local = alias if alias is not None else name
                     text = local.text.decode("utf-8", "replace")
                     self.prog.names.add(text)
-                    self.imports.add(text)
                     if alias is not None:
                         self.put(alias, "load", self.prog)
 
@@ -496,8 +485,6 @@ class _Walker:
         if t in _BINDABLE:
             name = node.text.decode("utf-8", "replace")
             target.names.add(name)
-            if role == "import" and target is self.prog:
-                self.imports.add(name)
             self.put(node, role, target, direct=target.span if role in ("param", "except_name") else None)
             if t == "shorthand_property_identifier_pattern":
                 self.put(node, "key", scope)  # `const { x } = obj` also reads the property x of obj
@@ -528,7 +515,7 @@ class _Walker:
     def finish(self) -> JsAnalysis:
         out = JsAnalysis(members=self.members)
         by_name: dict[str, list[Occurrence]] = defaultdict(list)
-        for name, line, col, role, scope, direct, recv in self.pending:
+        for name, line, col, role, scope, direct in self.pending:
             bound = direct
             if bound is None and role in ("load", "store", "call"):
                 s: _Scope | None = scope
@@ -536,9 +523,7 @@ class _Walker:
                     s = s.parent
                 if s is not None and s.kind != _PROGRAM:
                     bound = s.span
-            if recv is not None and recv.startswith("@"):
-                recv = "module" if recv[1:] in self.imports else "other"
-            by_name[name].append(Occurrence(line, col, role, bound, recv))
+            by_name[name].append(Occurrence(line, col, role, bound))
         for occs in by_name.values():
             occs.sort(key=lambda o: (o.line, o.col))
         out.names = dict(by_name)

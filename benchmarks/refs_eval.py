@@ -109,6 +109,15 @@ def aggregate(rs: list[dict[str, Any]]) -> dict[str, Any]:
         "recall_micro": {k: round(100 * sum(r["hit_" + k] for r in rs) / truth_total, 1) if truth_total else float("nan") for k in ("old", "new_code", "new_all")},
         "lines_returned": {"old": sum(r["n_old"] for r in rs), "new_code": sum(r["n_new_code"] for r in rs), "new_all": sum(r["n_new_all"] for r in rs)},
         "true_lines_lost_by_filtering": sum(len(r["lost"]) for r in rs),
+        # every oracle line is exactly one of: returned as a code line, returned but typed string/comment/doc,
+        # dropped by the syntax filter (present with include_unrelated=True), or not produced even unfiltered
+        "truth_lines": {
+            "total": truth_total,
+            "returned_as_code": sum(r["hit_new_code"] for r in rs),
+            "returned_typed_as_text": sum(r["hit_new_all"] - r["hit_new_code"] for r in rs),
+            "dropped_by_filter": sum(len(r["lost"]) for r in rs),
+            "not_returned_even_unfiltered": sum(r["truth"] - r["hit_new_all"] - len(r["lost"]) for r in rs),
+        },
     }
 
 

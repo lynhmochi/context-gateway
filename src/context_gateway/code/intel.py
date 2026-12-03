@@ -399,7 +399,8 @@ class CodeIntel:
     def _load_analysis(self, root: Path, row: Any, group: str) -> tuple[str, FileAnalysis, str] | None:
         """(group, syntax analysis, text) of one indexed Python or JS/TS file read from disk, or None to use the chunk-regex
         path (file unreadable/missing, syntax errors, no grammar). A changed file is never served a stale analysis: the
-        cache key is the content hash of what was just read."""
+        cache key is the hash of the bytes just read (not the indexed hash: a same-size edit with a restored mtime still
+        looks fresh by metadata)."""
         rel = row["path"]
         try:
             state, data = self.reader.freshness(root, row)
@@ -410,7 +411,7 @@ class CodeIntel:
         except (OSError, GatewayError):
             return None
         text = decode_bytes(data)
-        digest = row["content_hash"] if state == "fresh" else sha256_bytes(data)
+        digest = sha256_bytes(data)
         if group == "python":
             analysis = self._syntax_cache.get(f"py:{digest}", lambda: pyrefs.analyze(text))
         else:

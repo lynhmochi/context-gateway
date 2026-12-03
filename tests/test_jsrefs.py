@@ -52,13 +52,22 @@ def test_a_nested_definition_inside_the_shadowing_scope_keeps_the_occurrence():
     assert (3, "call") in kept and not dropped
 
 
-def test_object_keys_and_attributes_of_unrelated_objects_are_dropped_unless_a_member_exists():
-    src = 'function save() {}\nconst o = { save: 1 };\nobj.save();\nthis.save();\nexports.save = save;\n'
+def test_object_keys_are_dropped_unless_a_member_exists_but_attributes_never_are():
+    src = 'function save() {}\nconst o = { save: 1 };\nobj.save();\nthis.save();\nexports.save = save;\nconst alias = lib;\nalias.save();\n'
     kept, dropped = _sel(src, "save", {1})
-    assert sorted(set(kept)) == [(1, "definition"), (5, "reference")]  # `exports.save` (a module receiver) and `= save` stay
-    assert dropped == {"object_key_or_attribute_name": 1, "attribute_of_unrelated_object": 2}
+    assert sorted(set(kept)) == [(1, "definition"), (3, "call"), (4, "call"), (5, "reference"), (7, "call")]
+    assert dropped == {"object_key_or_attribute_name": 1}  # `obj.save()` could be an alias of the module: kept
     kept, _ = _sel(src, "save", {1}, has_member_def=True)
     assert (2, "reference") in kept and (3, "call") in kept and (4, "call") in kept
+
+
+def test_a_member_chain_inside_a_typeof_type_query_keeps_its_last_property():
+    # found while reconciling recall: tree-sitter's child_by_field_name returned `prototype` for `createTime` here
+    src = "interface I {\n  time: typeof Scheduler.prototype.createTime;\n}\n"
+    kept, _ = _sel(src, "createTime", {99}, dialect="typescript")
+    assert (2, "reference") in kept
+    an = analyze(src, "typescript")
+    assert an is not None and [o.col for o in an.names["prototype"]] == [26] and [o.col for o in an.names["createTime"]] == [36]
 
 
 def test_shorthand_properties_and_destructuring_still_read_the_property():
@@ -129,9 +138,9 @@ def test_find_references_end_to_end_for_js_and_ts(tmp_path: Path):
         got = {(r["path"], r["line"]): r["type"] for r in out["references"]}
         assert got[("lib.js", 1)] == "definition" and got[("app.ts", 1)] == "import" and got[("app.ts", 3)] == "call"
         assert got[("app.ts", 5)] == "string" and got[("lib.js", 4)] == "comment"
-        assert ("app.ts", 4) not in got and ("app.ts", 7) not in got
+        assert got[("app.ts", 4)] == "call" and ("app.ts", 7) not in got  # `obj.save()` could be the module through an alias
         assert out["method"].startswith("lexical + javascript/typescript syntax")
-        assert out["filtered"]["attribute_of_unrelated_object"] == 1
+        assert "attribute_of_unrelated_object" not in out["filtered"]
         assert out["syntax_analysis"] == {"js_files_analysed": 2, "js_files_regex_fallback": 0}
 
         raw = svc.intel.find_references(svc.scope("p"), "save", root=root, include_unrelated=True)

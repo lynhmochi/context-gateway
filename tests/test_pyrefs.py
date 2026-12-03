@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -69,12 +70,13 @@ def test_keyword_argument_names_and_import_paths_are_not_references():
     assert dropped == {"import_module_path": 2, "binding_or_keyword_argument": 1}
 
 
-def test_attribute_of_an_unrelated_object_is_dropped_only_without_a_member_definition():
-    src = "import mod\n\ndef parse(): pass\n\nobj.parse()\nmod.parse()\nself.parse()\n"
-    kept, dropped = _sel(src, "parse", {3})
-    assert kept == [(3, "definition"), (6, "call")] and dropped == {"attribute_of_unrelated_object": 2}
-    kept, dropped = _sel(src, "parse", {3}, has_member_def=True)
-    assert len(kept) == 4 and not dropped
+def test_attributes_are_never_dropped_because_the_receiver_may_be_the_module_through_an_alias():
+    # a reproduced regression: `alias = mod; alias.target()` is a real reference, and no type inference is available to
+    # prove any other receiver unrelated, so every `x.name` stays whatever x is
+    src = "import mod\n\ndef parse(): pass\n\nobj.parse()\nmod.parse()\nself.parse()\nalias = mod\nalias.parse()\n"
+    for member in (False, True):
+        kept, dropped = _sel(src, "parse", {3}, has_member_def=member)
+        assert [ln for ln, _ in kept] == [3, 5, 6, 7, 9] and not dropped
 
 
 def test_nothing_is_dropped_without_an_indexed_python_definition_or_when_asked_to_keep_all():
@@ -157,15 +159,47 @@ def test_find_references_end_to_end_separates_code_from_text_and_reports_what_it
         got = {(r["path"], r["line"]): r["type"] for r in out["references"]}
         assert got[("lib.py", 1)] == "definition" and got[("app.py", 1)] == "import" and got[("app.py", 5)] == "call"
         assert got[("app.py", 7)] == "string" and got[("lib.py", 2)] == "comment"
-        assert ("app.py", 6) not in got and ("app.py", 10) not in got and ("app.py", 11) not in got
+        assert got[("app.py", 6)] == "call"  # `obj.save()` stays: obj could be anything, including the module
+        assert ("app.py", 10) not in got and ("app.py", 11) not in got
         assert got[("notes.go", 2)] == "call"  # languages without a syntax analysis keep the regex path
         assert out["method"].startswith("lexical + python syntax")
-        assert out["filtered"]["attribute_of_unrelated_object"] == 1
+        assert "attribute_of_unrelated_object" not in out["filtered"]
         assert out["syntax_analysis"] == {"python_files_analysed": 2, "python_files_regex_fallback": 0}
         assert [r["type"] for r in out["references"]][:2] == ["definition", "definition"]  # definitions rank first
 
         raw = svc.intel.find_references(svc.scope("p"), "save", root=root, include_unrelated=True)
         assert ("app.py", 6) in {(r["path"], r["line"]) for r in raw["references"]} and not raw["filtered"]
+    finally:
+        svc.close()
+
+
+def test_module_alias_receivers_are_references(tmp_path: Path):
+    svc = Services(make_settings(tmp_path), tmp_path)
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "a.py").write_text("def target():\n    return 1\n", encoding="utf-8", newline="\n")
+    (root / "b.py").write_text("import a as mod\nalias = mod\nalias.target()\n", encoding="utf-8", newline="\n")
+    svc.projects.register(str(root), project_id="p")
+    svc.index("p")
+    try:
+        out = svc.intel.find_references(svc.scope("p"), "target", root=root)
+        assert ("b.py", 3, "call") in {(r["path"], r["line"], r["type"]) for r in out["references"]}
+    finally:
+        svc.close()
+
+
+def test_a_same_size_edit_with_a_restored_mtime_is_not_served_a_stale_analysis(tmp_path: Path):
+    svc, root = _svc(tmp_path)
+    try:
+        svc.intel.find_references(svc.scope("p"), "save", root=root)  # warms the syntax cache for the indexed bytes
+        app = root / "app.py"
+        before = app.stat()
+        app.write_text(APP.replace("save(path=path)", "sav3(path=path)"), encoding="utf-8", newline="\n")
+        os.utime(app, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = app.stat()
+        assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)  # looks fresh by metadata
+        out = svc.intel.find_references(svc.scope("p"), "save", root=root)
+        assert ("app.py", 5) not in {(r["path"], r["line"]) for r in out["references"]}
     finally:
         svc.close()
 
