@@ -35,7 +35,7 @@ _REASON_TEXT = {
     "duplicate_of_delivered": "same content as an item supplied earlier",
     "exact_duplicate": "exact duplicate of an included item",
     "normalized_duplicate": "duplicate of an included item (only line endings/outer whitespace differ)",
-    "near_duplicate": "same Python tokens as an included item (only spacing/blank lines differ)",
+    "near_duplicate": "same code tokens as an included item (only spacing/indentation/blank lines differ)",
     "per_source_limit": "per-source chunk limit reached",
     "low_relevance": "below the relevance floor for this profile",
     "budget": "did not fit the token budget",

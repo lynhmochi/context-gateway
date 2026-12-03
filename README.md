@@ -216,9 +216,14 @@ versioned migrations; `context-gateway backup` / `restore` (restore with the ser
   result above is one model and one small corpus, not evidence about other models or HTTP providers.
 * Conflict detection between memories is a lexical heuristic: it can miss paraphrased contradictions and flag benign
   differences. Opposite numeric bounds in otherwise identical rules can now be flagged.
-* Dedup drops only certain copies (same bytes, line endings/outer whitespace, or identical Python tokens for
-  `language="python"`). Case, indentation and literal whitespace are significant, so reformatted prose and other
-  languages are kept and flagged, which costs tokens (benchmark: 7.6k-9.4k more than the old folding rule).
+* Dedup drops only certain copies: same bytes, line endings/outer whitespace, or an identical token stream for
+  `language="python"` or a brace language (javascript, typescript, java, go, rust, c, cpp, csharp, kotlin) where only
+  spacing, indentation and blank lines differ (case, numbers, literals, comments and every line break are compared
+  exactly; anything the lexer is unsure about, such as JSX or nested templates, is kept). Prose, markdown, YAML and
+  languages without a lexer are compared as plain text, so reformatted prose is kept and flagged: whitespace can carry
+  meaning there and no collapsing rule was found that is safe. Benchmark: Python 7.6k-9.4k more tokens than the old
+  folding rule; JavaScript 98 % of 3,255 layout-only variants dropped with 0 false drops against an independent parser
+  (acorn) on 150 real files, but only JavaScript has that parser check.
 * Condensation is extractive, not LLM-written. The default `fill` strategy uses most of the budget (benchmark mean
   0.90-0.99 of usable). The opt-in `compact` strategy stops when evidence runs out or repeats (8k: 6,509 -> 4,700
   mean tokens; 4k: 3,556 -> 3,342) with unchanged file-level gold recall, but that benchmark cannot show whether the

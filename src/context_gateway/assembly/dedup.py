@@ -4,27 +4,25 @@ from __future__ import annotations
 
 import hashlib
 import io
-import re
 import tokenize
 from dataclasses import dataclass, field
 from itertools import zip_longest
 
 from ..util import normalize_text, sha256_text
+from .bracekey import brace_token_key
+from .layout import layout_key
 
 _MAX_NEAR_POOL = 300  # similarity comparison is pairwise; beyond this only certain-equivalence dedup applies
-_LEADING_BLANK_LINES = re.compile(r"\A(?:[^\S\n]*\n)+")
 # f-strings (3.12+) hide spacing that changes output, e.g. f"{x = }" vs f"{x=}"; any other token type is unknown.
 _SAFE_PY_TOKENS = frozenset({tokenize.NAME, tokenize.NUMBER, tokenize.STRING, tokenize.OP, tokenize.COMMENT,
                              tokenize.NEWLINE, tokenize.NL, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER})
 
 
-def layout_key(text: str) -> str:
-    """Only line-ending style and whitespace at the item's outer edges are ignored.
-
-    Case, indentation and inner whitespace are kept: they can be part of identifiers, literals or syntax.
-    """
-    unified = text.replace("\r\n", "\n").replace("\r", "\n").rstrip()
-    return _LEADING_BLANK_LINES.sub("", unified)
+def token_key(text: str, language: str | None) -> str | None:
+    """Layout-insensitive token digest for the languages with a lexer here (Python, brace languages)."""
+    if language == "python":
+        return python_token_key(text)
+    return brace_token_key(text, language)
 
 
 def python_token_key(text: str) -> str | None:
@@ -91,7 +89,8 @@ class DupVerdict:
 class DupIndex:
     """Incremental duplicate detector. Feed items in priority order; the first occurrence wins.
 
-    Drops: exact bytes; same text apart from line endings/outer whitespace; for Python, the same token stream.
+    Drops: exact bytes; same text apart from line endings/outer whitespace; for Python and the brace languages in
+    bracekey.BRACE_DEDUP_LANGUAGES, the same token stream (spacing/blank lines/brace-language indentation differ).
     Everything else that merely looks similar is kept and reported as similar_but_different.
     """
 
@@ -99,7 +98,7 @@ class DupIndex:
         self.similar_threshold = similar_threshold
         self._exact: dict[str, str] = {}
         self._layout: dict[str, str] = {}
-        self._python: dict[str, str] = {}
+        self._tokens: dict[str, str] = {}  # python and brace-language digests already include the language
         self._near: list[tuple[str, frozenset[str], str]] = []
 
     def check(self, item_id: str, text: str, content_hash: str | None = None, language: str | None = None) -> DupVerdict | None:
@@ -109,8 +108,8 @@ class DupIndex:
         layout = layout_key(text)
         if (hit := self._layout.get(sha256_text(layout))) is not None:
             return DupVerdict("normalized_duplicate", hit, 1.0)
-        if language == "python" and self._python and (key := python_token_key(text)) is not None:
-            if (hit := self._python.get(key)) is not None:
+        if self._tokens and (key := token_key(text, language)) is not None:
+            if (hit := self._tokens.get(key)) is not None:
                 return DupVerdict("near_duplicate", hit, 1.0)
         if not self._near:
             return None
@@ -129,7 +128,7 @@ class DupIndex:
         self._exact.setdefault(content_hash or sha256_text(text), item_id)
         layout = layout_key(text)
         self._layout.setdefault(sha256_text(layout), item_id)
-        if language == "python" and (key := python_token_key(text)) is not None:
-            self._python.setdefault(key, item_id)
+        if (key := token_key(text, language)) is not None:
+            self._tokens.setdefault(key, item_id)
         if len(self._near) < _MAX_NEAR_POOL:
             self._near.append((item_id, shingles(text), layout))

@@ -18,7 +18,7 @@ independent tiktoken `cl100k_base` count.
 # optional: lets the independent tiktoken counter work offline after the first download
 $env:TIKTOKEN_CACHE_DIR = "$PWD\logs\tiktoken-cache"
 python benchmarks\run_benchmarks.py                        # everything, ~5 min
-python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing latency packages compliance dedup memory wire conflicts
+python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing latency packages compliance dedup memory wire conflicts dedup-layout
 # Follow-up: install tree-sitter, sqlite-vec and embeddings-local extras. Download the pretrained model separately.
 $env:HF_HUB_OFFLINE = "1"
 $env:CG_TEST_SENTENCE_MODEL = "C:\models\all-MiniLM-L6-v2"   # existing local model directory
@@ -274,6 +274,37 @@ title *and* wording, fewer than two shared topic terms) stays missed, and `para-
 negation word appeared elsewhere in the text, an accident the clause rule removes. The 5 flagged-but-low-confidence
 scope pairs are the price of not suppressing true conflicts that merely have different titles. The fixture is small and
 hand-made by the implementer: treat the figures as a regression floor, not as field accuracy.
+
+## 9. Brace-language layout dedup (150 real JavaScript files, independent parser as oracle)
+
+`python benchmarks\run_benchmarks.py --only dedup-layout` (needs `node`; corpus = the `node_modules` JS shipped with
+node, or `CG_BENCH_JS_DIR`). `benchmarks/js_layout_oracle.mjs` mutates each file and parses original and mutant with
+Node's bundled acorn 8.19, an independent JS parser (`same_ast` ignores positions). Layout operations (insert/remove
+spaces, re-indent, insert blank lines, add trailing spaces) and content operations (change a number, string,
+identifier case; delete a token; insert or join lines; add a space inside a template literal; edit a comment) give
+9,370 mutants. The gateway drops a mutant only when `context_deduplicate(language="javascript")` reports a
+`near_duplicate` of the original.
+
+| Measure | Result |
+|---|---|
+| False drops (mutant dropped although acorn's AST differs) | **0 of 6,104 content mutants** |
+| Layout mutants with an identical AST | 3,255 |
+| Dropped by the previous rule (outer whitespace only, no language rule) | 0 |
+| Dropped by the token key | 3,193 (98 %), about 2.15 M estimated tokens (chars/4) |
+| Files whose original could be keyed | 148 of 150 (the 2 others contain nested template literals) |
+
+Per operation (dropped / same-AST mutants): indent 758/765, blank lines 881/894, trailing spaces 881/894, spaces
+673/702. Content operations: 0 drops in every category. The 62 undropped layout mutants are 2 files the lexer refuses
+(nested template literals) and spaces the key deliberately keeps (inside `${ }` templates, `.#private`, `from'x'`,
+next to a number such as `1 .toString()`). Insert-newline
+and join-lines mutants that kept the AST (878 and 753) are correctly *not* dropped: a line break can end a statement
+(ASI), so every line break is kept. Unit tests (`tests/test_dedup_layout.py`) cover the same families for Java, Go,
+Rust, C, C++, C#, Kotlin and TypeScript (adversarial: numbers, case, literals, comments, templates, raw strings,
+lifetimes, preprocessor lines, regex literals, `a - -b`) plus prose and unsupported languages, where indentation,
+double spaces, trailing double-space line breaks, tables and code fences stay significant and are kept. Only JavaScript
+has an independent-parser check; the other languages rely on those unit tests. Python figures from section 5 are
+unchanged (44,624 tokens after dedup without `language`, re-run after this change).
+
 ## Known limits of these benchmarks
 
 * One machine, one run per figure; no confidence intervals. Differences of a few percent are noise.

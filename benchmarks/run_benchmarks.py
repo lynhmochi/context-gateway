@@ -685,6 +685,54 @@ def bench_conflicts(work: Path) -> dict[str, Any]:
     return {**out, "by_category": cats, "wrong": wrong}
 
 
+def bench_dedup_layout(work: Path) -> dict[str, Any]:
+    """Soundness and yield of the brace-language dedup key on mutated real JS, judged by Node's bundled acorn parser.
+
+    A mutation is "same program" when both sources parse to the same acorn AST (literal text kept, positions removed).
+    A false drop is a pair whose keys are equal although the ASTs differ or the mutant no longer parses.
+    """
+    import subprocess
+
+    from context_gateway.assembly.bracekey import brace_token_key
+    from context_gateway.assembly.layout import layout_key
+
+    node = shutil.which("node")
+    root = Path(os.environ["CG_BENCH_JS_DIR"]) if os.environ.get("CG_BENCH_JS_DIR") else (
+        Path(node).parent / "node_modules" if node else None)
+    if node is None or root is None or not root.is_dir():
+        return {"skipped": "needs node and a directory of JS files (CG_BENCH_JS_DIR)"}
+    dest = work / "js_oracle.json"
+    subprocess.run([node, "--expose-internals", str(ROOT / "benchmarks" / "js_layout_oracle.mjs"), str(root), str(dest), "150", "7", "6"],
+                   check=True, capture_output=True, timeout=600)
+    data = json.loads(dest.read_text(encoding="utf-8"))
+    originals: dict[str, str] = {}
+    per: dict[str, dict[str, Any]] = {}
+    false_drops: list[dict[str, Any]] = []
+    for r in data["records"]:
+        a = originals.setdefault(r["file"], Path(r["file"]).read_text(encoding="utf-8").replace("\r\n", "\n"))
+        ka = brace_token_key(a, "javascript")
+        row = per.setdefault(f"{r['kind']}/{r['op']}", {"mutations": 0, "same_ast": 0, "original_keyable": 0, "old_rule_drops": 0,
+                                                        "new_rule_drops": 0, "false_drops": 0, "tokens_dropped_new_rule": 0})
+        row["mutations"] += 1
+        row["same_ast"] += r["same_ast"]
+        row["original_keyable"] += ka is not None
+        old = layout_key(a) == layout_key(r["b"])
+        new = old or (ka is not None and ka == brace_token_key(r["b"], "javascript"))
+        row["old_rule_drops"] += old
+        row["new_rule_drops"] += new
+        row["tokens_dropped_new_rule"] += len(r["b"]) // 4 if new else 0
+        if new and not r["same_ast"]:
+            row["false_drops"] += 1
+            false_drops.append({"file": r["file"], "op": r["op"]})
+    layout = [v for k, v in per.items() if k.startswith("layout/")]
+    same = sum(v["same_ast"] for v in layout)
+    return {"files": data["files"], "mutations": len(data["records"]), "false_drops_total": len(false_drops),
+            "layout_mutations_same_ast": same, "layout_dropped_old_rule": sum(v["old_rule_drops"] for v in layout),
+            "layout_dropped_new_rule": sum(v["new_rule_drops"] for v in layout),
+            "layout_tokens_dropped_new_rule_estimate": sum(v["tokens_dropped_new_rule"] for v in layout),
+            "by_operation": per, "false_drop_examples": false_drops[:10]}
+
+
 BENCHES = {
     "indexing": lambda w, ind: bench_indexing(w),
     "latency": lambda w, ind: bench_latency(w),
@@ -700,6 +748,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     available = {**BENCHES, "latency-vec": lambda w, ind: bench_latency(w, "sqlite-vec"),
                  "conflicts": lambda w, ind: bench_conflicts(w),
+                 "dedup-layout": lambda w, ind: bench_dedup_layout(w),
                  "packages-strict": lambda w, ind: bench_packages(w, ind, min_relevance=0.65),
                  "packages-compact": lambda w, ind: bench_packages(w, ind, strategy="compact"),
                  "packages-compact-sweep": lambda w, ind: bench_compact_sweep(w),
