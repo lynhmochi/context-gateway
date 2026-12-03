@@ -95,6 +95,8 @@ class FakeLsp:
         self.locations = locations or []
         self.error = error
         self.calls: list[tuple[Path, int, int]] = []
+        self.epochs: list[str] = []
+        self.closed = False
 
     def available(self) -> bool:
         return True
@@ -110,6 +112,12 @@ class FakeLsp:
         if self.error:
             raise self.error
         return list(self.locations)
+
+    def refresh(self, root, epoch):
+        self.epochs.append(epoch)
+
+    def close(self):
+        self.closed = True
 
 
 def test_lsp_results_are_scoped_to_indexed_files_under_the_root(tmp_path: Path):
@@ -198,6 +206,123 @@ async def test_find_references_tool_accepts_a_position(tmp_path: Path):
             assert bad.is_error
     finally:
         svc.close()
+
+
+def test_position_is_resolved_from_a_unique_indexed_definition(tmp_path: Path):
+    root = tmp_path / "repo"
+    fake = FakeLsp([LspLocation(str(root / "pkg" / "main.py"), 3, 5)])
+    svc, root = _svc(tmp_path, adapter=fake)
+    try:
+        scope = svc.scope("p")
+        models = root.resolve() / "pkg" / "models.py"
+        out = svc.intel.find_references(scope, "Alpha", root=root)
+        assert out["method"].startswith("lsp:fake") and fake.calls == [(models, 1, 7)]
+        assert out["position"] == {"path": "pkg/models.py", "line": 1, "column": 7}
+        assert out["position_source"] == "unique indexed definition (pkg/models.py:1)"
+
+        fake.calls.clear()
+        ambiguous = svc.intel.find_references(scope, "save", root=root)
+        assert not fake.calls and ambiguous["method"].startswith("lexical")
+        assert "2 indexed Python definitions" in ambiguous["lsp_fallback_reason"]
+        assert "pkg/models.py:2" in ambiguous["lsp_fallback_reason"] and "pkg/models.py:7" in ambiguous["lsp_fallback_reason"]
+
+        svc.intel.find_references(scope, "Alpha.save", root=root)
+        svc.intel.find_references(scope, "Beta.save", root=root)
+        svc.intel.find_references(scope, "models.Alpha", root=root)  # a module qualifier selects the top-level definition
+        assert fake.calls == [(models, 2, 9), (models, 7, 9), (models, 1, 7)]
+
+        fake.calls.clear()
+        nope = svc.intel.find_references(scope, "Nope.save", root=root)
+        assert not fake.calls and nope["lsp_fallback_reason"] == "no indexed Python definition of Nope.save"
+        svc.intel.find_references(scope, "Alpha", root=root, include_unrelated=True)  # asked for everything: no server
+        svc.intel.find_references(scope, "Alpha")  # without a root nothing can be read or resolved
+        assert not fake.calls
+
+        (root / "pkg" / "models.py").write_text("\n" * 40 + MODELS, encoding="utf-8")  # moved after indexing
+        moved = svc.intel.find_references(scope, "Alpha", root=root)
+        assert "moved since pkg/models.py was indexed" in moved["lsp_fallback_reason"] and not fake.calls
+    finally:
+        svc.close()
+
+
+def test_position_less_lookup_falls_back_when_the_server_finds_nothing(tmp_path: Path):
+    fake = FakeLsp([])
+    svc, root = _svc(tmp_path, adapter=fake)
+    try:
+        scope = svc.scope("p")
+        out = svc.intel.find_references(scope, "Alpha", root=root)
+        assert out["method"].startswith("lexical") and "returned nothing" in out["lsp_fallback_reason"]
+        assert ("pkg/main.py", 3) in _hits(out)
+        narrowed = svc.intel.find_references(scope, "Alpha", root=root, path_prefix="pkg/main.py")
+        assert narrowed["method"].startswith("lsp:fake") and narrowed["references"] == []  # an honest empty answer
+    finally:
+        svc.close()
+
+
+def test_assignment_definitions_are_located_for_position_less_lookup(tmp_path: Path):
+    fake = FakeLsp([LspLocation(str(tmp_path / "repo" / "pkg" / "consts.py"), 3, 1)])
+    svc, root = _svc(tmp_path, adapter=fake)
+    try:
+        (root / "pkg" / "consts.py").write_text('"""c"""\n\nLIMIT: int = 5\n', encoding="utf-8")
+        svc.index("p")
+        out = svc.intel.find_references(svc.scope("p"), "LIMIT", root=root)
+        assert out["position"] == {"path": "pkg/consts.py", "line": 3, "column": 1}
+    finally:
+        svc.close()
+
+
+def test_the_index_epoch_tracks_python_files_and_close_reaches_the_adapter(tmp_path: Path):
+    fake = FakeLsp([LspLocation(str(tmp_path / "repo" / "pkg" / "main.py"), 5, 3)])
+    svc, root = _svc(tmp_path, adapter=fake)
+    scope = svc.scope("p")
+    try:
+        svc.intel.find_references(scope, "save", root=root, path="pkg/models.py", line=2)
+        svc.index("p")
+        svc.intel.find_references(scope, "save", root=root, path="pkg/models.py", line=2)
+        assert fake.epochs[0] == fake.epochs[1]  # nothing changed: a warm server stays valid
+        (root / "pkg" / "extra.py").write_text("def more():\n    pass\n", encoding="utf-8")
+        svc.index("p")
+        svc.intel.find_references(scope, "save", root=root, path="pkg/models.py", line=2)
+        assert fake.epochs[2] != fake.epochs[1]
+        (root / "pkg" / "extra.py").unlink()
+        svc.index("p")
+        svc.intel.find_references(scope, "save", root=root, path="pkg/models.py", line=2)
+        assert fake.epochs[3] != fake.epochs[2]
+        assert not fake.closed
+    finally:
+        svc.close()
+    assert fake.closed
+
+
+def test_warm_pylsp_follows_edits_new_files_and_deletions_between_requests(tmp_path: Path):
+    pytest.importorskip("pylsp")
+    svc, root = _svc(tmp_path, code={"lsp": "pylsp", "lsp_timeout_s": 60, "lsp_idle_s": 60})
+    main = root / "pkg" / "main.py"
+    try:
+        scope = svc.scope("p")
+        first = svc.intel.find_references(scope, "Alpha", root=root)
+        assert first["method"].startswith("lsp:pylsp"), first.get("lsp_fallback_reason")
+        assert _hits(first) == [("pkg/main.py", 1), ("pkg/main.py", 3), ("pkg/models.py", 1)]
+        assert first["position_source"] == "unique indexed definition (pkg/models.py:1)"
+        assert svc.lsp.stats["spawned"] == 1
+
+        main.write_text("\n" + MAIN, encoding="utf-8")  # shifted on disk, index not refreshed: the answer follows the disk
+        shifted = svc.intel.find_references(scope, "Alpha", root=root)
+        assert _hits(shifted) == [("pkg/main.py", 2), ("pkg/main.py", 4), ("pkg/models.py", 1)]
+        assert svc.lsp.stats["spawned"] == 1 and svc.lsp.stats["reused"] == 1
+
+        (root / "pkg" / "extra.py").write_text("from pkg.models import Alpha\n\nx = Alpha()\n", encoding="utf-8")
+        svc.index("p")  # new indexed file -> new epoch -> the warm server is replaced
+        added = svc.intel.find_references(scope, "Alpha", root=root)
+        assert ("pkg/extra.py", 3) in _hits(added) and svc.lsp.stats["invalidated"] == 1
+
+        (root / "pkg" / "extra.py").unlink()
+        svc.index("p")
+        gone = svc.intel.find_references(scope, "Alpha", root=root)
+        assert all(p != "pkg/extra.py" for p, _ in _hits(gone))
+    finally:
+        svc.close()
+    assert not svc.lsp._sessions
 
 
 def test_utf16_column_conversion_round_trips():

@@ -95,6 +95,7 @@ analytics:
 code:
   lsp: "off"                        # off | pylsp: local python-lsp-server for position-based Python references (lsp extra)
   lsp_timeout_s: 30.0               # per request; on timeout or error references fall back to the lexical search
+  lsp_idle_s: 120.0                 # keep one warm pylsp per project root this long after its last request; 0 = one process per request
 
 assembly:
   max_chunks_per_source: 3

@@ -110,6 +110,8 @@ class CodeSettings(_Section):
     # opt-in local language server for position-based references; "off" keeps the lexical text search
     lsp: Literal["off", "pylsp"] = "off"
     lsp_timeout_s: float = Field(30.0, ge=1.0, le=600.0)
+    # seconds a warm pylsp session (one per project root) is kept after its last request; 0 = one process per request
+    lsp_idle_s: float = Field(120.0, ge=0.0, le=3600.0)
 
 
 class AssemblySettings(_Section):

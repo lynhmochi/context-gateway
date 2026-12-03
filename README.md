@@ -186,9 +186,23 @@ caching.
 same-named symbols apart. With the `lsp` extra and `code.lsp: pylsp`, passing the position of a use or definition
 (`path`, `line`, optional 1-based `column`) in a Python file resolves references with a local python-lsp-server/Jedi
 process instead (`method` starts `lsp:pylsp`). Verified with python-lsp-server 1.15.0 / Jedi 0.20.1: for two classes
-that both define `save`, each position returns only its own call sites. Each request starts a fresh server
-(0.96-1.09 s per request over 6 requests on a 4-file test project). If the server is missing, fails, times out or the
-file is not Python, the result is lexical and `lsp_fallback_reason` says why.
+that both define `save`, each position returns only its own call sites. Without a position, a symbol with exactly
+one indexed Python definition is resolved from that definition (`position_source` names it; `Class.name` or
+`module.name` picks among several; an ambiguous bare name falls back with the candidate list in
+`lsp_fallback_reason`). Unlike the lexical result, the server's result contains semantic references only (no
+string/comment mentions).
+
+The server stays warm between requests (`code.lsp_idle_s`, default 120 s; `0` = one process per request as before).
+A session is keyed by project root and restarted when the indexed Python files change (count / newest
+`indexed_at` / total size), after 30 min, on failure (one retry), or when idle; at most 2 sessions exist, requests
+on a session are serialised, and each request sends the file's current text (`didOpen`/`didClose`) while Jedi
+re-checks mtimes of other files itself. On 24 symbols of two corpora (this repository and `_pytest`) the warm result
+was identical to the per-request result 24/24 times, median latency fell from 0.99-1.09 s to 0.11-0.15 s, and the
+server's resident memory was 53-57 MB after the first request and 100-113 MB after all of them
+([docs/BENCHMARKS.md](docs/BENCHMARKS.md) section 12). A rewrite that keeps the same mtime on a coarse-timestamp
+filesystem inside the idle window can be served stale until the next index change, idle expiry or restart. If the
+server is missing, fails, times out or the file is not Python, the result is lexical and `lsp_fallback_reason` says
+why.
 
 Trust boundary: the gateway starts the server itself (`<its python> -I -m context_gateway.code.pylsp_runner`, from
 its own data directory); no command, plugin, virtualenv, or linter/formatter config from the repository is used. Only

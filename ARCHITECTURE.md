@@ -174,7 +174,7 @@ context assembly uses (`context_search` itself returns indexed sources only).
   File scanning, exclusions, generated-file checks and size limits apply before parsing. Errors from syntax
   recovery are recorded on the source.
 * **Language server (references)**: `code/lsp.py` holds a minimal stdio JSON-RPC client and the `LspAdapter`
-  protocol. `PylspAdapter` (`code.lsp: pylsp`, `lsp` extra) starts `code/pylsp_runner.py` per request with the
+  protocol. `PylspAdapter` (`code.lsp: pylsp`, `lsp` extra) starts `code/pylsp_runner.py` with the
   gateway's interpreter in isolated mode (`-I`), a gateway-owned working directory and a scrubbed environment
   (`VIRTUAL_ENV`, `CONDA_PREFIX`, `PYTHON*` removed). The runner registers only pylsp's built-in Jedi
   references/definition plugins, never imports third-party pylsp entry points, keeps parso trees in memory, and
@@ -182,10 +182,18 @@ context assembly uses (`context_search` itself returns indexed sources only).
   `CodeIntel.find_references` validates the requested position against an indexed source, then keeps only returned
   locations that resolve under the project root and are indexed sources, applies `path_prefix`/`include_tests`,
   and redacts line text. Unavailable/failed/unsupported cases return the lexical result with `lsp_fallback_reason`.
+  Sessions are warm (`code.lsp_idle_s`, `0` = per-request process): `_Session` holds one server per project root
+  (LRU, max 2, max age 30 min, idle reaper thread, per-session lock, one retry when a warm server died, none on a
+  cold-start failure); `CodeIntel._lsp_references` passes an index epoch (`COUNT/MAX(indexed_at)/SUM(size)` of
+  indexed Python sources) to `refresh()`, which retires the session on change; every request re-sends the file's
+  text with an increasing `didOpen` version and closes it. `Services.close()` stops the adapter; no `atexit`
+  hook is needed since pylsp exits on stdin EOF. Without a position, `_unique_definition_position` resolves the
+  symbol from the index (unique definition, or `Class.name`/`module.name` qualifier) and falls back with a reason
+  when ambiguous or stale.
 * **Profiles**: override or add task profiles in `assembly.profiles` (config).
 
 ## Not implemented (deliberately honest)
 
-ANN indexing, language servers other than the optional Python pylsp adapter (and any persistent/warm server), neural
+ANN indexing, language servers other than the optional Python pylsp adapter, neural
 conflict detection, LLM-written summaries (condensed text is
 extractive), HTTP/SSE transports (stdio only), authentication (the server trusts its local client).

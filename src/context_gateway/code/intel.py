@@ -56,6 +56,7 @@ _SYNTAX_METHOD = ("lexical + python syntax (word match over indexed chunks; Pyth
                   "`filtered`; not type inference: same-named members of different classes are not distinguished)")
 _REF_ORDER = {"definition": 0, "import": 1, "call": 2, "reference": 3, "string": 4, "comment": 5}
 _CANDIDATE_CHUNKS = 400  # chunk rows scanned per reference lookup
+_DEF_SCAN_LINES = 20  # lines after a definition's first (decorator) line searched for its `def`/`class` keyword
 
 
 def _word_re(symbol: str) -> re.Pattern[str]:
@@ -200,11 +201,14 @@ class CodeIntel:
         column: int | None = None,
         include_unrelated: bool = False,
     ) -> dict[str, Any]:
-        symbol = (symbol or "").strip().split(".")[-1]
+        symbol_parts = (symbol or "").strip().split(".")
+        symbol = symbol_parts[-1]
+        qualifier = symbol_parts[-2] if len(symbol_parts) > 1 else None
         if not _IDENT.match(symbol):
             raise InvalidInput("symbol must be an identifier (letters, digits, _ or $)")
         limit = max(1, min(limit, 500))
         fallback_reason = None
+        defs: list[Any] | None = None
         if path is not None or line is not None or column is not None:
             if path is None or line is None or root is None:
                 raise InvalidInput("position-based lookup needs path and line (column is optional)")
@@ -214,6 +218,19 @@ class CodeIntel:
             )
             if result is not None:
                 return result
+        elif root is not None and not include_unrelated:
+            defs = self._definitions(scope, symbol)
+            pos, fallback_reason = self._unique_definition_position(root, symbol, qualifier, defs)
+            if pos is not None:
+                result, fallback_reason = self._lsp_references(
+                    scope, root, symbol, pos[0], pos[1], pos[2], path_prefix=path_prefix, limit=limit,
+                    include_tests=include_tests,
+                )
+                if result is not None and (result["references"] or path_prefix):
+                    result["position_source"] = f"unique indexed definition ({pos[0]}:{pos[1]})"
+                    return result
+                if result is not None:
+                    fallback_reason = "the language server returned nothing for the indexed definition"
         params: dict[str, Any] = {}
         filt = _prefix_clause(path_prefix, params)
         pattern = _word_re(symbol)
@@ -225,7 +242,8 @@ class CodeIntel:
             f"WHERE chunks_fts MATCH :q AND c.project_id = :project_id{filt} ORDER BY s.path, c.start_line LIMIT {_CANDIDATE_CHUNKS}",
             {"q": f'"{symbol}"', **params},
         )
-        defs = self._definitions(scope, symbol)
+        if defs is None:
+            defs = self._definitions(scope, symbol)
         def_lines = {(d["path"], int(d["start_line"])) for d in defs}
         py_defs = [d for d in defs if d["language"] == "python"]
         known = bool(py_defs)  # without an indexed Python definition nothing can be called unrelated
@@ -283,6 +301,57 @@ class CodeIntel:
 
     def _definition_lines(self, scope: ProjectScope, symbol: str) -> set[tuple[str, int]]:
         return {(r["path"], int(r["start_line"])) for r in self._definitions(scope, symbol)}
+
+    def _unique_definition_position(
+        self, root: Path, symbol: str, qualifier: str | None, defs: list[Any],
+    ) -> tuple[tuple[str, int, int] | None, str | None]:
+        """(path, line, column) of the one indexed Python definition of `symbol`, or (None, reason-or-None).
+
+        Only an unambiguous definition is used: a guess between same-named definitions would make the language server
+        answer for the wrong symbol. `qualifier` is the part before the last dot of "Class.name" / "module.name"."""
+        if self.lsp.unavailable_reason() is not None:
+            return None, (self.lsp.unavailable_reason() if self.lsp.name != "none" else None)
+        if "python" not in self.lsp.languages:
+            return None, None
+        cands = [d for d in defs if d["language"] == "python"]
+        if not cands:
+            return None, None
+        if qualifier:
+            def matches(d: Any) -> bool:
+                if d["parent"]:
+                    return str(d["parent"]).split(".")[-1] == qualifier
+                stem = posixpath.basename(d["path"]).rsplit(".", 1)[0]
+                return stem == qualifier or (stem == "__init__" and posixpath.basename(posixpath.dirname(d["path"])) == qualifier)
+            cands = [d for d in cands if matches(d)]
+            if not cands:
+                return None, f"no indexed Python definition of {qualifier}.{symbol}"
+        if len(cands) > 1:
+            where = ", ".join(f"{d['path']}:{d['start_line']}" for d in sorted(cands, key=lambda d: (d["path"], d["start_line"]))[:4])
+            more = f" and {len(cands) - 4} more" if len(cands) > 4 else ""
+            return None, (f"{len(cands)} indexed Python definitions of {symbol!r} ({where}{more}); pass path and line, "
+                          "or qualify the symbol as Class.name, to use the language server")
+        d = cands[0]
+        try:
+            text = self.reader.guard.resolve_in_project(root, d["path"]).read_text(encoding="utf-8", errors="replace")
+        except (OSError, GatewayError):
+            return None, f"cannot read {d['path']} to locate the definition"
+        lines = text.splitlines()
+        first = int(d["start_line"])
+        named = re.escape(symbol)
+        for rx in (re.compile(rf"^\s*(?:async\s+def|def|class)\s+({named})\b"), re.compile(rf"^\s*({named})\s*(?::[^=]*)?=")):
+            for i in range(first - 1, min(len(lines), first - 1 + _DEF_SCAN_LINES)):
+                m = rx.match(lines[i])
+                if m:
+                    return (d["path"], i + 1, m.start(1) + 1), None
+        return None, f"the definition of {symbol!r} moved since {d['path']} was indexed; re-index the project"
+
+    def _index_epoch(self, scope: ProjectScope) -> str:
+        """Changes whenever an indexed Python file is added, removed or re-indexed: a warm server is then restarted."""
+        row = scope.query_one(
+            "SELECT COUNT(*) AS c, MAX(indexed_at) AS m, SUM(size) AS s FROM sources "
+            "WHERE project_id = :project_id AND language = 'python' AND status = 'indexed'"
+        )
+        return f"{row['c']}:{row['m']}:{row['s']}" if row else "0"
 
     def _python_refs(
         self, root: Path, row: Any, symbol: str, *, def_lines: set[int], known: bool, member_def: bool, keep_all: bool,
@@ -354,6 +423,7 @@ class CodeIntel:
         if row["language"] not in self.lsp.languages:
             return None, f"{self.lsp.name} does not handle {row['language'] or 'this file type'} files"
         try:
+            self.lsp.refresh(root, self._index_epoch(scope))
             locations = self.lsp.references(root, abs_path, line, column)
         except Exception as exc:  # the language server is an enhancement; never fail the lookup because of it
             return None, f"{self.lsp.name} failed: {exc}"

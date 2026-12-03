@@ -46,6 +46,7 @@ from context_gateway.services import Services  # noqa: E402
 from context_gateway.tokens.counter import TokenCounter  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lsp_warm  # noqa: E402
 import ops_timing  # noqa: E402
 import refs_eval  # noqa: E402
 
@@ -756,6 +757,7 @@ def main() -> int:
                  "cold-cli": lambda w, ind: ops_timing.bench_cold_cli(w, ROOT),
                  "watcher": lambda w, ind: ops_timing.bench_watcher(w),
                  "refs": lambda w, ind: refs_eval.bench_refs(w, ROOT),
+                 "lsp-warm": lambda w, ind: lsp_warm.bench_lsp_warm(w, ROOT),
                  "packages-strict": lambda w, ind: bench_packages(w, ind, min_relevance=0.65),
                  "packages-compact": lambda w, ind: bench_packages(w, ind, strategy="compact"),
                  "packages-compact-sweep": lambda w, ind: bench_compact_sweep(w),

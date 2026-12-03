@@ -76,8 +76,10 @@ def register(server: Any, svc: Services) -> None:
         "attributes of unrelated objects are filtered (counted in `filtered`; pass include_unrelated=true to keep "
         "them). Same-named members of different classes are still not distinguished. When the gateway has a local "
         "language server enabled (code.lsp = \"pylsp\") and you pass the position of a use or definition (path + "
-        "line, optional 1-based column) in a Python file, references are resolved semantically; `method` says which "
-        "was used and `lsp_fallback_reason` why the server was not.",
+        "line, optional 1-based column) in a Python file, references are resolved semantically. Without a position "
+        "the server is still used when the index holds exactly one Python definition of the symbol (a `Class.name` "
+        "or `module.name` qualifier selects among several; `position_source` says which definition was used). "
+        "`method` says which was used and `lsp_fallback_reason` why the server was not (e.g. an ambiguous name).",
     )
     def code_find_references(
         project_id: PID,

@@ -61,7 +61,8 @@ class Services:
         self.retrieval = RetrievalEngine(settings, self.embeddings)
         self.reader = SourceReader(settings, self.tokens, self.secrets, self.guard)
         self.lsp: LspAdapter = lsp or make_lsp_adapter(
-            settings.code.lsp, work_dir=self.data_dir / "lsp", timeout_s=settings.code.lsp_timeout_s
+            settings.code.lsp, work_dir=self.data_dir / "lsp", timeout_s=settings.code.lsp_timeout_s,
+            idle_s=settings.code.lsp_idle_s,
         )
         self.intel = CodeIntel(settings, self.tokens, self.reader, lsp=self.lsp)
         self.receipts = ReceiptStore()
@@ -183,4 +184,7 @@ class Services:
 
     def close(self) -> None:
         self.watchers.stop_all()
-        self.db.close()
+        try:
+            self.lsp.close()
+        finally:
+            self.db.close()

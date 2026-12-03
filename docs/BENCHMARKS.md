@@ -363,6 +363,33 @@ re-reading and parsing the candidate files from disk (so results reflect edits m
 content hash. Without `root`, or for files that do not parse, the previous chunk-regex path is used and the output says
 so in `syntax_analysis`.
 
+## 12. Warm vs per-request language server (`code.lsp_idle_s`)
+
+`python benchmarks\run_benchmarks.py --only lsp-warm` (`benchmarks/lsp_warm.py`). python-lsp-server 1.15.0 / Jedi 0.20.1,
+Python 3.12 on Windows. For two corpora (this repository and the installed `_pytest`), 12 hash-ordered symbols each with
+exactly one indexed Python definition (and at least 3 lexical matches) are resolved position-less through the index,
+once with `lsp_idle_s = 0` (the previous behaviour: a new server process for every request) and once with a warm session
+(`lsp_idle_s = 300`).
+
+| | this repo (12 symbols) | `_pytest` (12 symbols) |
+| --- | --- | --- |
+| per-request median / p90 / max | 987 / 1,577 / 3,518 ms | 1,094 / 2,174 / 2,646 ms |
+| warm, first request | 832 ms | 968 ms |
+| warm, later requests median / p90 / max | 148 / 307 / 1,601 ms | 111 / 523 / 574 ms |
+| identical result sets, warm vs per-request | 12 / 12 | 12 / 12 |
+| processes started: per-request / warm | 12 / 1 | 12 / 1 |
+| server resident memory after the first request / after all 12 | 52.8 / 113.0 MB | 57.3 / 100.0 MB |
+| server lines vs syntax analysis | 36 vs 68 (server missed 0 that the syntax analysis found; syntax returned 32 more) | 74 vs 89 (0 missed; 15 more) |
+
+Reading: the warm session removes the process start and Jedi project load (about 0.85 s); later requests still cost
+0.1-0.5 s because Jedi resolves references over the project on each call (this is not a cache of results). Memory is
+whatever Jedi holds for the corpus: it is bounded in lifetime (idle expiry, 30 min age, at most 2 sessions) and was
+measured at about 100-113 MB here, not capped in size. The "syntax lines the server does not return" are the string,
+comment and unresolved-receiver lines that Section 11 types separately; the server is stricter by design. Staleness
+is covered by tests (`tests/test_lsp_sessions.py` with a stand-in server; `tests/test_lsp.py` with the real server:
+edits, new files and deletions between requests are observed) and by a probe in which one initialised pylsp saw all five
+on-disk changes made between requests. Timing is one run on one machine.
+
 ## Known limits of these benchmarks
 
 * One machine, one run per figure; no confidence intervals. Differences of a few percent are noise.
