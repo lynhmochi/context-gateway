@@ -144,7 +144,7 @@ def _svc(tmp_path: Path):
     root.mkdir()
     (root / "lib.py").write_text(LIB, encoding="utf-8", newline="\n")
     (root / "app.py").write_text(APP, encoding="utf-8", newline="\n")
-    (root / "notes.js").write_text("function save() {}\nsave()\n", encoding="utf-8", newline="\n")
+    (root / "notes.go").write_text("func save() {}\nfunc other() { save() }\n", encoding="utf-8", newline="\n")
     svc.projects.register(str(root), project_id="p")
     svc.index("p")
     return svc, root
@@ -158,7 +158,7 @@ def test_find_references_end_to_end_separates_code_from_text_and_reports_what_it
         assert got[("lib.py", 1)] == "definition" and got[("app.py", 1)] == "import" and got[("app.py", 5)] == "call"
         assert got[("app.py", 7)] == "string" and got[("lib.py", 2)] == "comment"
         assert ("app.py", 6) not in got and ("app.py", 10) not in got and ("app.py", 11) not in got
-        assert got[("notes.js", 2)] == "call"  # non-Python files keep the regex path
+        assert got[("notes.go", 2)] == "call"  # languages without a syntax analysis keep the regex path
         assert out["method"].startswith("lexical + python syntax")
         assert out["filtered"]["attribute_of_unrelated_object"] == 1
         assert out["syntax_analysis"] == {"python_files_analysed": 2, "python_files_regex_fallback": 0}

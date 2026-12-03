@@ -390,6 +390,42 @@ is covered by tests (`tests/test_lsp_sessions.py` with a stand-in server; `tests
 edits, new files and deletions between requests are observed) and by a probe in which one initialised pylsp saw all five
 on-disk changes made between requests. Timing is one run on one machine.
 
+## 13. `code_find_references` for JavaScript/TypeScript: lexical vs tree-sitter syntax analysis, scored against the TypeScript checker
+
+`python benchmarks\run_benchmarks.py --only js-refs` (`benchmarks/jsrefs_eval.py`, `benchmarks/ts_refs_oracle.mjs`; needs
+`node` + `npm`, installs the public `typescript` 5.9.3 package into the work directory). Four real corpora indexed with
+the gateway, none written for the benchmark: the JavaScript of the npm CLI that ships with Node (`lib` 137 files,
+`@npmcli/arborist` 64, `semver` 50) and the TypeScript sources of rxjs 7.8.1 (`src`, 251 files). 60 hash-ordered symbols
+per corpus (indexed JS/TS definition names of length >= 4 that the old lexical search matched on at least 3 lines), 240
+in total (180 JS, 60 TS), 31 of them names defined in more than one place. Ground truth is the TypeScript language
+service `findReferences` at **every definition of the name that the gateway's own index holds** (so a local variable
+that merely reuses the name is not part of the truth), scored per `(path, line)`. The checker works on plain
+JavaScript only through inference, so precision is a lower bound for JS; the figure to read is recall (does a filter drop
+a line the checker proves is a reference?).
+
+| | lexical (before) | syntax analysis, code lines | + typed string/comment lines |
+| --- | --- | --- | --- |
+| lines returned (240 symbols) | 6,058 | 2,925 | 5,189 |
+| precision, micro | 23.2 % | 47.6 % | 27.1 % |
+| precision, macro (mean per symbol) | 63.2 % | 79.4 % | 64.0 % |
+| recall vs the checker, micro / macro | 100 % / 100 % | 98.9 % / 99.1 % | 99.9 % / 99.9 % |
+| true lines lost by the filters | n/a | 0 | 0 |
+| JS only (180 symbols): precision micro / recall micro | 19.2 % / 100 % | 36.4 % / 100 % | 23.5 % / 100 % |
+| TS only (60 symbols): precision micro / recall micro | 34.3 % / 100 % | 93.4 % / 97.3 % | 35.6 % / 99.8 % |
+| median latency per query | 0.3-0.6 ms | 3.7-22.8 ms per corpus (parse cache warm across the run) | |
+
+"Code lines" are `definition`, `import`, `call`, `reference`; strings, template/JSX text, regex literals and comments are
+typed and ranked last. The 1.0 % of checker-proven lines that only the last column returns are references inside string
+literals or comments (JSDoc `@param`, `keyof`-style string keys); they are still returned, typed `string`/`comment`.
+Where the syntax filter acted (67 symbols) precision rose from 10.8 % to 26.0 % micro with nothing lost. The first
+version lost 3 checker-proven lines (`const { target } = this` and `{ error, complete }` shorthand properties read the
+property as well as binding a local); both are now handled and pinned by tests (`tests/test_jsrefs.py`). Without a
+grammar, for a file with syntax errors, a lone `\r` line break or a file over 600 kB, the chunk-regex path is used and
+`syntax_analysis` reports `js_files_regex_fallback`. This is name-based scope analysis, not type inference: same-named
+members of different classes are not distinguished, and a property whose receiver is not `this`, an imported module
+or a `module.exports`/`exports` object is dropped only when no class/interface/object member of that name is declared in
+the candidate files.
+
 ## Known limits of these benchmarks
 
 * One machine, one run per figure; no confidence intervals. Differences of a few percent are noise.

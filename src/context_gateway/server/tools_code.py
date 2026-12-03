@@ -71,10 +71,11 @@ def register(server: Any, svc: Services) -> None:
         svc,
         "code_find_references",
         "Find where an identifier is used: definitions, imports, calls and other references with file:line and the "
-        "line text. Default is LEXICAL (word-boundary match over indexed chunks); Python files are additionally "
-        "tokenized so strings/comments rank last and parameters, keyword arguments, function-local shadows and "
-        "attributes of unrelated objects are filtered (counted in `filtered`; pass include_unrelated=true to keep "
-        "them). Same-named members of different classes are still not distinguished. When the gateway has a local "
+        "line text. Default is LEXICAL (word-boundary match over indexed chunks); Python files (stdlib parser) and, "
+        "with the optional tree-sitter grammars, JavaScript/TypeScript files are additionally parsed so "
+        "strings/comments rank last and parameters, keyword arguments, function-local shadows and "
+        "attributes/object keys of unrelated objects are filtered (counted in `filtered`; pass include_unrelated=true "
+        "to keep them). Same-named members of different classes are still not distinguished. When the gateway has a local "
         "language server enabled (code.lsp = \"pylsp\") and you pass the position of a use or definition (path + "
         "line, optional 1-based column) in a Python file, references are resolved semantically. Without a position "
         "the server is still used when the index holds exactly one Python definition of the symbol (a `Class.name` "
@@ -90,7 +91,7 @@ def register(server: Any, svc: Services) -> None:
         path: Annotated[str | None, Field(max_length=1000)] = None,
         line: Annotated[int | None, Field(ge=1)] = None,
         column: Annotated[int | None, Field(ge=1)] = None,
-        include_unrelated: Annotated[bool, Field(description="Keep Python matches the syntax analysis would drop.")] = False,
+        include_unrelated: Annotated[bool, Field(description="Keep Python/JS/TS matches the syntax analysis would drop.")] = False,
     ) -> ReferencesOut:
         data = svc.intel.find_references(
             svc.scope(project_id), symbol, path_prefix=path_prefix, limit=limit, include_tests=include_tests,

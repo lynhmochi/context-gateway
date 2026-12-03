@@ -1,4 +1,4 @@
-"""Code intelligence over the index: symbol lookup, references, related files, repository map.
+﻿"""Code intelligence over the index: symbol lookup, references, related files, repository map.
 
 Honest scope: everything here is derived from the gateway's own index (AST, tree-sitter or regex extraction)
 plus text matching. Reference finding is LEXICAL by default: it cannot distinguish two unrelated symbols that share
@@ -19,8 +19,9 @@ from ..security.untrusted import detect_injection, wrap_untrusted
 from ..storage.scope import ProjectScope
 from ..tokens.counter import TokenCounter
 from ..util import sha256_bytes, split_identifier
+from . import jsrefs, pyrefs
 from .lsp import LspAdapter, NullLspAdapter, utf16_to_index
-from .pyrefs import AnalysisCache, Selected
+from .pyrefs import AnalysisCache, FileAnalysis, Selected
 from .pyrefs import select as select_python_occurrences
 from .source import SourceReader, decode_bytes
 
@@ -50,11 +51,31 @@ def is_test_path(path: str) -> bool:
 
 _LEXICAL_METHOD = ("lexical (text-based word-boundary match over indexed chunks; not semantic: same-named unrelated "
                    "symbols are not distinguished)")
-_SYNTAX_METHOD = ("lexical + python syntax (word match over indexed chunks; Python files are re-read and tokenized so "
-                  "strings and comments are typed separately and parameters, keyword arguments, function-local "
-                  "shadows, import-path parts and attributes of unrelated objects are filtered with counts in "
-                  "`filtered`; not type inference: same-named members of different classes are not distinguished)")
+_SYNTAX_PARTS = {
+    "python": ("python", "Python files are re-read and tokenized so strings and comments are typed separately and "
+               "parameters, keyword arguments, function-local shadows, import-path parts and attributes of unrelated objects "
+               "are filtered"),
+    "js": ("javascript/typescript", "JavaScript/TypeScript files are re-read and parsed with tree-sitter so strings, "
+           "template/JSX text and comments are typed separately and parameters, function-local shadows, object-literal keys "
+           "and attributes of unrelated objects are filtered"),
+}
+_SYNTAX_TAIL = ("with counts in `filtered`; not type inference: same-named members of different classes are not "
+                "distinguished)")
+
+
+def _syntax_method(groups: list[str]) -> str:
+    return (f"lexical + {' and '.join(_SYNTAX_PARTS[g][0] for g in groups)} syntax (word match over indexed chunks; "
+            f"{'; '.join(_SYNTAX_PARTS[g][1] for g in groups)} {_SYNTAX_TAIL}")
 _REF_ORDER = {"definition": 0, "import": 1, "call": 2, "reference": 3, "string": 4, "comment": 5}
+
+
+def _group_of(language: str | None) -> str | None:
+    """Syntax-analysis group of an index language: "python", "js" (JS and TS share one name space) or None."""
+    if language == "python":
+        return "python"
+    if language in ("javascript", "typescript") and jsrefs.available():
+        return "js"
+    return None
 _CANDIDATE_CHUNKS = 400  # chunk rows scanned per reference lookup
 _DEF_SCAN_LINES = 20  # lines after a definition's first (decorator) line searched for its `def`/`class` keyword
 
@@ -97,7 +118,7 @@ class CodeIntel:
         self.tokens = tokens
         self.reader = reader
         self.lsp: LspAdapter = lsp or NullLspAdapter()
-        self._py_cache = AnalysisCache()
+        self._syntax_cache = AnalysisCache()
 
     # ------------------------------------------------------------------ symbols
     def symbol_lookup(
@@ -245,29 +266,46 @@ class CodeIntel:
         if defs is None:
             defs = self._definitions(scope, symbol)
         def_lines = {(d["path"], int(d["start_line"])) for d in defs}
-        py_defs = [d for d in defs if d["language"] == "python"]
-        known = bool(py_defs)  # without an indexed Python definition nothing can be called unrelated
-        member_def = any(d["parent"] or d["kind"] == "method" for d in py_defs)
+        # per syntax-analysis group ("python", "js"): are there indexed definitions of the symbol, and is one a class member
+        group_defs: dict[str, list[Any]] = {"python": [], "js": []}
+        for d in defs:
+            g = _group_of(d["language"])
+            if g:
+                group_defs[g].append(d)
+        known = {g: bool(ds) for g, ds in group_defs.items()}  # without an indexed definition nothing can be called unrelated
+        member_def = {g: any(d["parent"] or d["kind"] == "method" for d in ds) for g, ds in group_defs.items()}
         by_path: dict[str, list[Any]] = defaultdict(list)
         for r in chunk_rows:
             if include_tests or not is_test_path(r["path"]):
                 by_path[r["path"]].append(r)
+        loaded: dict[str, tuple[str, FileAnalysis, str] | None] = {}
+        attempted: dict[str, int] = defaultdict(int)
+        if root is not None:
+            for rel_path, rows in by_path.items():
+                g = _group_of(rows[0]["language"])
+                if g:
+                    attempted[g] += 1
+                    loaded[rel_path] = self._load_analysis(root, rows[0], g)
+                    got_members = getattr(loaded[rel_path][1], "members", ()) if loaded[rel_path] else ()
+                    if symbol in got_members:
+                        member_def[g] = True  # declared as a member (`this.x = …`, class field, object method) in a candidate file
         refs: list[dict[str, Any]] = []
         filtered: dict[str, int] = defaultdict(int)
-        analysed = regex_fallback = 0
+        analysed: dict[str, int] = defaultdict(int)
         for rel_path, rows in by_path.items():
-            if root is not None and rows[0]["language"] == "python":
-                got = self._python_refs(
-                    root, rows[0], symbol, def_lines={ln for (p, ln) in def_lines if p == rel_path}, known=known,
-                    member_def=member_def, keep_all=include_unrelated,
+            got = loaded.get(rel_path)
+            if got is not None:
+                g, analysis, text = got
+                result = self._select_refs(
+                    rel_path, analysis, text, symbol, def_lines={ln for (p, ln) in def_lines if p == rel_path},
+                    known=known[g], member_def=member_def[g], keep_all=include_unrelated,
                 )
-                if got is not None:
-                    refs.extend(got[0])
-                    for reason, n in got[1].items():
+                if result is not None:
+                    refs.extend(result[0])
+                    for reason, n in result[1].items():
                         filtered[reason] += n
-                    analysed += 1
+                    analysed[g] += 1
                     continue
-                regex_fallback += 1
             seen: set[int] = set()
             for r in rows:
                 for i, text in enumerate(r["content"].split("\n")):
@@ -277,11 +315,16 @@ class CodeIntel:
                     seen.add(ln)
                     refs.append({"path": rel_path, "line": ln, "type": _ref_type(text, (rel_path, ln) in def_lines, call_re),
                                  "text": text.strip()[:200], "is_test": is_test_path(rel_path)})
-        out = _references_out(symbol, refs, limit, _SYNTAX_METHOD if analysed else _LEXICAL_METHOD,
+        used = [g for g in ("python", "js") if analysed[g]]
+        out = _references_out(symbol, refs, limit, _syntax_method(used) if used else _LEXICAL_METHOD,
                               "" if refs else "no references found in the indexed sources")
-        if analysed:
+        if used:
             out["filtered"] = dict(filtered)
-            out["syntax_analysis"] = {"python_files_analysed": analysed, "python_files_regex_fallback": regex_fallback}
+            out["syntax_analysis"] = {}
+            for g in ("python", "js"):
+                if attempted[g]:
+                    out["syntax_analysis"][f"{g}_files_analysed"] = analysed[g]
+                    out["syntax_analysis"][f"{g}_files_regex_fallback"] = attempted[g] - analysed[g]
         if len(chunk_rows) >= _CANDIDATE_CHUNKS:
             out["note"] = (f"candidate limit reached ({_CANDIDATE_CHUNKS} chunks, ordered by path): later files were not "
                            f"scanned; narrow with path_prefix. {out['note']}").strip()
@@ -353,10 +396,10 @@ class CodeIntel:
         )
         return f"{row['c']}:{row['m']}:{row['s']}" if row else "0"
 
-    def _python_refs(
-        self, root: Path, row: Any, symbol: str, *, def_lines: set[int], known: bool, member_def: bool, keep_all: bool,
-    ) -> tuple[list[dict[str, Any]], dict[str, int]] | None:
-        """Syntax-aware references in one Python file read from disk, or None to use the chunk-regex path."""
+    def _load_analysis(self, root: Path, row: Any, group: str) -> tuple[str, FileAnalysis, str] | None:
+        """(group, syntax analysis, text) of one indexed Python or JS/TS file read from disk, or None to use the chunk-regex
+        path (file unreadable/missing, syntax errors, no grammar). A changed file is never served a stale analysis: the
+        cache key is the content hash of what was just read."""
         rel = row["path"]
         try:
             state, data = self.reader.freshness(root, row)
@@ -367,9 +410,19 @@ class CodeIntel:
         except (OSError, GatewayError):
             return None
         text = decode_bytes(data)
-        analysis = self._py_cache.get(row["content_hash"] if state == "fresh" else sha256_bytes(data), lambda: text)
-        if analysis is None:
-            return None
+        digest = row["content_hash"] if state == "fresh" else sha256_bytes(data)
+        if group == "python":
+            analysis = self._syntax_cache.get(f"py:{digest}", lambda: pyrefs.analyze(text))
+        else:
+            dialect = jsrefs.dialect_for(rel)
+            analysis = self._syntax_cache.get(f"{dialect}:{digest}", lambda: jsrefs.analyze(text, dialect))
+        return (group, analysis, text) if analysis is not None else None
+
+    def _select_refs(
+        self, rel: str, analysis: FileAnalysis, text: str, symbol: str, *, def_lines: set[int], known: bool, member_def: bool,
+        keep_all: bool,
+    ) -> tuple[list[dict[str, Any]], dict[str, int]] | None:
+        """References to `symbol` in one analysed file, or None when redaction moved line numbers (use the chunk path)."""
         kept, dropped = select_python_occurrences(
             analysis, symbol, def_lines=def_lines, known=known, has_member_def=member_def, keep_all=keep_all,
         )

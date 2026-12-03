@@ -389,6 +389,8 @@ def select(
                 reason = "local_variable_shadow"
             elif oc.role in ("attr", "attr_call") and not has_member_def and oc.recv != "module":
                 reason = "attribute_of_unrelated_object"
+            elif oc.role == "key" and not has_member_def:
+                reason = "object_key_or_attribute_name"
         if reason:
             dropped[reason] += 1
             continue
@@ -420,12 +422,12 @@ class AnalysisCache:
         self._items: OrderedDict[str, FileAnalysis | None] = OrderedDict()
         self._lock = Lock()
 
-    def get(self, key: str, text_fn: Callable[[], str]) -> FileAnalysis | None:
+    def get(self, key: str, compute: Callable[[], FileAnalysis | None]) -> FileAnalysis | None:
         with self._lock:
             if key in self._items:
                 self._items.move_to_end(key)
                 return self._items[key]
-        value = analyze(text_fn())
+        value = compute()
         with self._lock:
             self._items[key] = value
             while len(self._items) > self.max_files:

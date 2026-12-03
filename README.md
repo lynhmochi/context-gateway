@@ -183,7 +183,18 @@ caching.
 ## Code references
 
 `code_find_references` is **lexical** by default: a word-boundary match over indexed chunks that cannot tell two
-same-named symbols apart. With the `lsp` extra and `code.lsp: pylsp`, passing the position of a use or definition
+same-named symbols apart. On top of that, Python files (stdlib parser) and, with the `tree-sitter` extra, JavaScript/
+TypeScript files are parsed: each match is typed (definition, import, call, reference, string, comment), strings and
+comments rank last, and parameters, keyword arguments, import-path components, shadowing locals and attributes/object
+keys of unrelated objects are dropped (counted in `filtered`; `include_unrelated: true` keeps them). Scored against
+Jedi (180 Python symbols) and the TypeScript checker (240 JS/TS symbols) the filter raised micro precision from 23 % to
+53 % (Python) and from 23 % to 48 % (JS/TS) with 0 proven references lost
+([docs/BENCHMARKS.md](docs/BENCHMARKS.md) sections 11 and 13). It is name-based scope analysis, not type inference:
+same-named members of different classes are still not distinguished, and a file that does not parse (or has no
+grammar, or is over 600 kB for JS/TS) goes through the chunk-regex path, which `syntax_analysis` reports. Other
+languages stay lexical.
+
+With the `lsp` extra and `code.lsp: pylsp`, passing the position of a use or definition
 (`path`, `line`, optional 1-based `column`) in a Python file resolves references with a local python-lsp-server/Jedi
 process instead (`method` starts `lsp:pylsp`). Verified with python-lsp-server 1.15.0 / Jedi 0.20.1: for two classes
 that both define `save`, each position returns only its own call sites. Without a position, a symbol with exactly

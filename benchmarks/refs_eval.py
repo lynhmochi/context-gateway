@@ -96,6 +96,22 @@ def _pct(xs: list[float]) -> float:
     return round(100 * st.mean(xs), 1) if xs else float("nan")
 
 
+def aggregate(rs: list[dict[str, Any]]) -> dict[str, Any]:
+    def micro(key_hit: str, key_n: str) -> float:
+        n = sum(r[key_n] for r in rs)
+        return round(100 * sum(r[key_hit] for r in rs) / n, 1) if n else float("nan")
+    truth_total = sum(r["truth"] for r in rs)
+    return {
+        "symbols": len(rs),
+        "precision_macro": {"old": _pct([r["old"][0] for r in rs]), "new_code": _pct([r["new_code"][0] for r in rs]), "new_all": _pct([r["new_all"][0] for r in rs])},
+        "recall_macro": {"old": _pct([r["old"][1] for r in rs]), "new_code": _pct([r["new_code"][1] for r in rs]), "new_all": _pct([r["new_all"][1] for r in rs])},
+        "precision_micro": {"old": micro("hit_old", "n_old"), "new_code": micro("hit_new_code", "n_new_code"), "new_all": micro("hit_new_all", "n_new_all")},
+        "recall_micro": {k: round(100 * sum(r["hit_" + k] for r in rs) / truth_total, 1) if truth_total else float("nan") for k in ("old", "new_code", "new_all")},
+        "lines_returned": {"old": sum(r["n_old"] for r in rs), "new_code": sum(r["n_new_code"] for r in rs), "new_all": sum(r["n_new_all"] for r in rs)},
+        "true_lines_lost_by_filtering": sum(len(r["lost"]) for r in rs),
+    }
+
+
 def bench_refs(work: Path, root: Path, per_corpus: int = 60) -> dict[str, Any]:
     import jedi
 
@@ -168,27 +184,12 @@ def bench_refs(work: Path, root: Path, per_corpus: int = 60) -> dict[str, Any]:
                            "new_warm_median": round(1000 * st.median(t_new_warm), 1) if t_new_warm else None},
         }
 
-    def agg(rs: list[dict[str, Any]]) -> dict[str, Any]:
-        def micro(key_hit: str, key_n: str) -> float:
-            n = sum(r[key_n] for r in rs)
-            return round(100 * sum(r[key_hit] for r in rs) / n, 1) if n else float("nan")
-        truth_total = sum(r["truth"] for r in rs)
-        return {
-            "symbols": len(rs),
-            "precision_macro": {"old": _pct([r["old"][0] for r in rs]), "new_code": _pct([r["new_code"][0] for r in rs]), "new_all": _pct([r["new_all"][0] for r in rs])},
-            "recall_macro": {"old": _pct([r["old"][1] for r in rs]), "new_code": _pct([r["new_code"][1] for r in rs]), "new_all": _pct([r["new_all"][1] for r in rs])},
-            "precision_micro": {"old": micro("hit_old", "n_old"), "new_code": micro("hit_new_code", "n_new_code"), "new_all": micro("hit_new_all", "n_new_all")},
-            "recall_micro": {k: round(100 * sum(r["hit_" + k] for r in rs) / truth_total, 1) if truth_total else float("nan") for k in ("old", "new_code", "new_all")},
-            "lines_returned": {"old": sum(r["n_old"] for r in rs), "new_code": sum(r["n_new_code"] for r in rs), "new_all": sum(r["n_new_all"] for r in rs)},
-            "true_lines_lost_by_filtering": sum(len(r["lost"]) for r in rs),
-        }
-
-    result["overall"] = agg(rows_all)
+    result["overall"] = aggregate(rows_all)
     result["by_stratum"] = {
-        "single_definition": agg([r for r in rows_all if r["defs"] == 1]),
-        "name_shared_by_several_definitions": agg([r for r in rows_all if r["defs"] > 1]),
-        "syntax_filter_changed_result": agg([r for r in rows_all if r["filtered"]]),
-        "syntax_filter_no_effect": agg([r for r in rows_all if not r["filtered"]]),
+        "single_definition": aggregate([r for r in rows_all if r["defs"] == 1]),
+        "name_shared_by_several_definitions": aggregate([r for r in rows_all if r["defs"] > 1]),
+        "syntax_filter_changed_result": aggregate([r for r in rows_all if r["filtered"]]),
+        "syntax_filter_no_effect": aggregate([r for r in rows_all if not r["filtered"]]),
     }
     result["lost_examples"] = [{"symbol": r["symbol"], "corpus": r["corpus"], "lines": r["lost"][:5]} for r in rows_all if r["lost"]][:15]
     return result

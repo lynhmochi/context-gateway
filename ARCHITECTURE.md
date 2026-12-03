@@ -42,7 +42,7 @@ MCP client (coordinator)
 | Project Memory | `memory/` | L0 working, L1 project, L2 historical, L3 raw sources (the indexed files themselves); versions, links, conflicts, tasks |
 | Semantic Search | `embeddings/` | `EmbeddingProvider` interface; default `HashingEmbedder`; exact cosine via Python or optional `sqlite-vec` |
 | Lexical Search | `retrieval/lexical.py`, `storage/migrations.py` | FTS5 `porter unicode61` with an extra identifier-split `terms` column |
-| Code Intelligence | `code/` | Python `ast`, optional tree-sitter JS/JSX/TS/TSX, regex fallback, lexical references or optional local pylsp (Python, position-based), import graph, git diff awareness |
+| Code Intelligence | `code/` | Python `ast`, optional tree-sitter JS/JSX/TS/TSX, regex fallback, lexical references with Python (`pyrefs`) and JS/TS (`jsrefs`) syntax analysis or optional warm local pylsp (Python), import graph, git diff awareness |
 | Context Assembly | `assembly/engine.py`, `assembly/profiles.py`, `assembly/render.py` | The core: gather → filter → allocate → place → verify on the rendered text |
 | Token Budget Manager | `tokens/counter.py` + budget logic in `assembly/engine.py` | per-category allocation with rollover, 10 % headroom, `over_budget` status instead of silent truncation |
 | Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact copies, copies differing only in line endings or outer whitespace, Python token-identical code, and previously delivered hashes; case, indentation and literal whitespace are significant, and similarity alone never discards anything |
@@ -61,7 +61,7 @@ src/context_gateway/
   embeddings/  base.py hashing.py providers.py service.py vectors.py
   assembly/    engine.py profiles.py dedup.py receipts.py render.py
   memory/      engine.py conflicts.py source.py types.py
-  code/        symbols.py tree_symbols.py deps.py git.py intel.py lsp.py pylsp_runner.py source.py
+  code/        symbols.py tree_symbols.py pyrefs.py jsrefs.py deps.py git.py intel.py lsp.py pylsp_runner.py source.py
   security/    paths.py secrets.py untrusted.py
   storage/     db.py migrations.py scope.py backup.py
   tokens/      counter.py
