@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tomllib
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .errors import ConfigError
 
@@ -107,6 +108,7 @@ class AnalyticsSettings(_Section):
 
 class AssemblySettings(_Section):
     max_chunks_per_source: int = Field(3, ge=1, le=50)
+    # Deprecated and ignored: similarity never removes an item (only certain copies are dropped).
     near_duplicate_threshold: float = Field(0.88, ge=0.5, le=1.0)
     min_relevance: float = Field(0.15, ge=0.0, le=1.0)  # profile-adjusted score floor for inclusion
     max_references: int = Field(8, ge=0, le=100)  # pointer-only entries per package
@@ -115,6 +117,14 @@ class AssemblySettings(_Section):
     # {name: {allocation: {...}, kind_boost: {...}, weights: {...}, test_boost: 1.0, include_repo_map: false}}
     profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
     verify_sources: bool = True
+
+    @field_validator("near_duplicate_threshold")
+    @classmethod
+    def _deprecated_threshold(cls, v: float) -> float:
+        if v != 0.88:
+            logging.getLogger("context_gateway.config").warning(
+                "assembly.near_duplicate_threshold is deprecated and ignored: similar texts are flagged, never dropped")
+        return v
 
 
 class MemorySettings(_Section):

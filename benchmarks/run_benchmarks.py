@@ -422,34 +422,52 @@ async def _dedup_detection(svc: Services, pid: str) -> dict[str, Any]:
         m = re.search(r"(?<![\w.])(\d+)(?![\w.])", text)
         return text[: m.start()] + str(int(m.group(1)) + 7) + text[m.end():] if m else text
 
+    def swap_literal_case(text: str) -> str | None:
+        m = re.search(r'"([^"\n]*[A-Za-z][^"\n]*)"', text)
+        return text[: m.start(1)] + m.group(1).swapcase() + text[m.end(1):] if m else None
+
     exact = originals[:20]
-    near = [("\n".join(line.rstrip() + "  " for line in c.splitlines()) + "\n\n") if i % 2 == 0 else (c.rstrip() + "\n# reviewed\n")
-            for i, c in enumerate(originals[20:40])]
+    trailing = ["\n".join(line.rstrip() + "  " for line in c.splitlines()) + "\n\n" for c in originals[20:30]]
+    comment = [c.rstrip() + "\n# reviewed\n" for c in originals[30:40]]
     changed = [tweak_number(c) for c in originals[40:60]]
-    items = [{"id": f"o{i}", "text": t} for i, t in enumerate(originals)]
-    items += [{"id": f"e{i}", "text": t} for i, t in enumerate(exact)]
-    items += [{"id": f"n{i}", "text": t} for i, t in enumerate(near)]
-    items += [{"id": f"c{i}", "text": c} for i, c in enumerate(changed)]
+    case = [v for v in (swap_literal_case(c) for c in originals[60:90]) if v is not None][:10]
+    base = [{"id": f"o{i}", "text": t} for i, t in enumerate(originals)]
+    base += [{"id": f"e{i}", "text": t} for i, t in enumerate(exact)]
+    base += [{"id": f"t{i}", "text": t} for i, t in enumerate(trailing)]
+    base += [{"id": f"m{i}", "text": t} for i, t in enumerate(comment)]
+    base += [{"id": f"c{i}", "text": c} for i, c in enumerate(changed)]
+    base += [{"id": f"s{i}", "text": c} for i, c in enumerate(case)]
+    result: dict[str, Any] = {"items_sent": len(base)}
     async with Client(build_server(svc)) as c:
-        r = await c.call_tool("context_deduplicate", {"project_id": pid, "items": items})
-    out = r.structured_content
-    dropped = {d["id"]: d for d in out["duplicates"]}
-    kept = {d["id"] for d in out["unique"]}
+        for label, language in (("without_language", None), ("language_python", "python")):
+            items = [{**it, "language": language} if language else it for it in base]
+            r = await c.call_tool("context_deduplicate", {"project_id": pid, "items": items})
+            if r.is_error:
+                result[label] = {"error": str(r.content)[:300]}
+                continue
+            out = r.structured_content
+            dropped = {d["id"]: d for d in out["duplicates"]}
+            kept = {d["id"] for d in out["unique"]}
 
-    def rate(prefix: str, n: int, want_dropped: bool) -> str:
-        good = sum(f"{prefix}{i}" in (dropped if want_dropped else kept) for i in range(n))
-        return f"{good}/{n}"
+            def rate(prefix: str, n: int, want_dropped: bool) -> str:
+                good = sum(f"{prefix}{i}" in (dropped if want_dropped else kept) for i in range(n))
+                return f"{good}/{n}"
 
-    return {
-        "items_sent": len(items), "tokens_before": out["tokens_before"], "tokens_after": out["tokens_after"], "tokens_saved": out["tokens_saved"],
-        "exact_copies_dropped": rate("e", len(exact), True),
-        "whitespace_or_comment_variants_dropped": rate("n", len(near), True),
-        "one_number_changed_variants_kept": rate("c", len(changed), False),
-        "distinct_originals_kept": rate("o", len(originals), False),
-        "similar_but_different_flagged": len(out["similar_but_different"]),
-        "drop_kinds_seen": sorted({d["kind"] for d in dropped.values()}),
-        "note": "originals are real stdlib chunks (shuffled, seed 7); a genuine repeat among them counts against distinct_originals_kept",
-    }
+            result[label] = {
+                "tokens_before": out["tokens_before"], "tokens_after": out["tokens_after"], "tokens_saved": out["tokens_saved"],
+                "exact_copies_dropped": rate("e", len(exact), True),
+                "trailing_space_blank_line_variants_dropped": rate("t", len(trailing), True),
+                "appended_comment_variants_dropped": rate("m", len(comment), True),
+                "one_number_changed_variants_kept": rate("c", len(changed), False),
+                "string_literal_case_changed_variants_kept": rate("s", len(case), False),
+                "distinct_originals_kept": rate("o", len(originals), False),
+                "similar_but_different_flagged": len(out["similar_but_different"]),
+                "drop_kinds_seen": sorted({d["kind"] for d in dropped.values()}),
+            }
+    result["note"] = ("originals are real stdlib chunks (shuffled, seed 7); a genuine repeat among them counts against "
+                      "distinct_originals_kept. Appended comments are deliberately NOT treated as equivalent: equivalence "
+                      "is only claimed when it is certain, so they are kept and flagged similar_but_different")
+    return result
 
 
 def bench_dedup(work: Path) -> dict[str, Any]:

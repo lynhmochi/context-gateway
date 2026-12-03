@@ -94,7 +94,7 @@ analytics:
 
 assembly:
   max_chunks_per_source: 3
-  near_duplicate_threshold: 0.88
+  near_duplicate_threshold: 0.88    # deprecated, ignored: similarity never drops text (only certain copies are removed)
   min_relevance: 0.15
   max_references: 8
   pool_size: 12

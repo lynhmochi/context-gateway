@@ -137,36 +137,48 @@ about.
   encoding download or a populated `TIKTOKEN_CACHE_DIR`); with it every package in the sweep was within budget.
 * Every output labels token counts as `estimate` / names the counter used.
 
-## 5. Deduplication (`context_deduplicate`, 150 items built from real stdlib chunks)
+## 5. Deduplication (`context_deduplicate`, 160 items built from real stdlib chunks)
 
-| Case | Result |
-|---|---|
-| exact copies dropped | 20/20 |
-| whitespace-only / trailing-comment variants dropped | 20/20 |
-| one-number-changed variants kept | **20/20** (baseline reproduced: 17/20) |
-| distinct originals kept | 90/90 |
-| items flagged `similar_but_different` | 21 |
-| tokens before -> after | 47,945 -> 35,204 (12,741 saved, estimated) |
+Measured twice on the same items: the code at `2da75ae` (case/whitespace-folding equivalence) and the conservative
+rule (`dedup` and `dedup_baseline_case_folding_2da75ae` in `hardening.json`).
 
-Previously the critical signature was a **set**: changing a repeated number to another number already present could
-leave it unchanged. The normalized-hash shortcut also erased signs/comparison operators. The follow-up retains
-punctuation and ordered wording; near matches collapse only for delimiter padding or a standalone editorial footer
-(`reviewed`, `EOF`, `end of file` following `#` or `//`). In this corpus, retaining the three variants costs 1,789
-additional estimated tokens. This is not a general test of semantic equivalence.
+| Case | `2da75ae` (folding) | conservative, no `language` | conservative, `language="python"` |
+|---|---|---|---|
+| exact copies dropped | 20/20 | 20/20 | 20/20 |
+| trailing spaces on every line + blank lines dropped | 10/10 | 0/10 | 6/10 |
+| appended `# reviewed` comment dropped | 10/10 | 0/10 | 0/10 |
+| one-number-changed variants kept | 20/20 | 20/20 | 20/20 |
+| string-literal case changed (`"Foo"` -> `"fOO"`) kept | **0/10** | 10/10 | 10/10 |
+| distinct originals kept | 90/90 | 90/90 | 90/90 |
+| items flagged `similar_but_different` | 21 | 51 | 45 |
+| tokens before -> after (estimated) | 50,878 -> 35,204 | 50,878 -> 44,624 | 50,878 -> 42,799 |
+
+The folding rule erased a real difference in all 10 case-changed literals (data loss). Equivalence is now claimed only
+when certain: byte-identical; identical after unifying line endings and dropping leading blank lines and trailing
+whitespace of the whole item; or, for items
+declared Python, identical Python tokens (only spacing between tokens, trailing whitespace outside literals and blank
+lines differ; case, indentation, string literals, f-strings and comments are compared exactly; anything that does not
+tokenize is kept). The 4 trailing-space variants still kept in the Python pass put the spaces inside docstrings, so the
+string values really differ. The cost of certainty on this corpus is 9,420 (no language) or 7,595 (Python) extra
+estimated tokens versus the folding rule; anything not dropped is listed in `similar_but_different` with the first
+difference so a caller can decide. This is not a general test of semantic equivalence.
 
 ### Follow-up packages with `previous_context_ids` (self corpus, 6 task pairs, budget 4,000)
 
+The self corpus is this repository's own source, so these figures move when the code changes (re-measured with the
+conservative dedup; identical with the `2da75ae` dedup on the same corpus).
+
 | Metric | Value |
 |---|---|
-| Package B tokens, without `previous_context_ids` | mean 3,564 |
-| Package B tokens, with `previous_context_ids` | mean 3,557 |
-| Tokens avoided (items already delivered, estimated) | mean 1,232 |
-| Items in plain B that were already delivered in A | 5.2 of 11.7 |
+| Package B tokens, without `previous_context_ids` | mean 3,551 |
+| Package B tokens, with `previous_context_ids` | mean 3,542 |
+| Tokens avoided (items already delivered, estimated) | mean 1,435 |
+| Items in plain B that were already delivered in A | 5.2 of 11.8 |
 | Items re-sent at the same or lower detail as before | **0** |
-| Items re-sent at a *richer* detail than before | 11 (across the 6 pairs) |
+| Items re-sent at a *richer* detail than before | 8 (across the 6 pairs) |
 
 The total size does not drop: the assembler refills the freed budget with new material. What the receipt provides is that
-nothing already delivered is repeated at the same or lower fidelity. The 11 "richer" resends are intended behaviour: an
+nothing already delivered is repeated at the same or lower fidelity. The 8 "richer" resends are intended behaviour: an
 item delivered earlier only as a reference/condensed entry is re-sent as full content when the new task needs it.
 
 ## 6. Memory retrieval accuracy (81 memories: 30 targets + 51 distractor stdlib docstrings)

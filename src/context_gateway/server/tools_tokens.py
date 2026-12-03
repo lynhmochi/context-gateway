@@ -25,6 +25,9 @@ class TextItem(BaseModel):
     text: str = Field(max_length=2_000_000)
     id: str | None = Field(default=None, max_length=200, description="Label for this text in the results.")
     category: str | None = Field(default=None, description="Budget category: " + ", ".join(CONTENT_CATEGORIES))
+    language: str | None = Field(default=None, max_length=32, description=(
+        "Source language, if known. 'python' also collapses copies whose Python tokens are identical "
+        "(only spacing/blank lines differ); other values are compared as plain text."))
 
 
 def _estimate_note(svc: Services) -> str:
@@ -186,25 +189,30 @@ def register(server: Any, svc: Services) -> None:
         server,
         svc,
         "context_deduplicate",
-        "Remove redundancy from a candidate set before sending it: exact, whitespace/case-normalized and near duplicates "
-        "are dropped (first occurrence wins); texts that are near-identical but differ in numbers/negations/limits are "
-        "KEPT and flagged similar_but_different; items already delivered (previous_context_ids) are listed as "
-        "already_supplied. Pass raw items and/or indexed item_ids. Returns tokens saved (estimate).",
+        "Remove redundancy from a candidate set before sending it. Only certain copies are dropped (first occurrence "
+        "wins): exact copies, copies differing only in line endings or outer whitespace, and, for items marked "
+        "language='python' or indexed Python chunks, copies with identical Python tokens. Case, indentation and inner "
+        "whitespace count as content. Similar texts are KEPT and flagged similar_but_different; items already "
+        "delivered (previous_context_ids) are listed as already_supplied. Pass raw items and/or indexed item_ids. "
+        "Returns tokens saved (estimate).",
     )
     def context_deduplicate(
         project_id: Annotated[str, Field(min_length=1, max_length=64)],
         items: Annotated[list[TextItem] | None, Field(max_length=_MAX_ITEMS, description="Raw texts (id optional).")] = None,
         item_ids: Annotated[list[str] | None, Field(max_length=_MAX_ITEMS, description="Indexed chunk ids and/or memory ids to include in the check.")] = None,
         previous_context_ids: Annotated[list[str] | None, Field(max_length=500, description="package_ids / item ids already delivered.")] = None,
-        near_duplicate_threshold: Annotated[float, Field(ge=0.5, le=1.0, description="Shingle similarity for near-duplicates.")] = 0.88,
+        near_duplicate_threshold: Annotated[float, Field(ge=0.5, le=1.0, description=(
+            "Deprecated and ignored: similarity alone never removes an item."))] = 0.88,
     ) -> DedupOut:
         if not (items or item_ids):
             raise InvalidInput("provide items and/or item_ids")
         scope = svc.scope(project_id)
         warnings: list[str] = []
-        entries: list[tuple[str, str, str, bool]] = []  # id, text, hash, from_index
+        if near_duplicate_threshold != 0.88:
+            warnings.append("near_duplicate_threshold is deprecated and ignored: similar texts are flagged, never dropped")
+        entries: list[tuple[str, str, str, str | None]] = []  # id, text, hash, language
         for n, it in enumerate(items or []):
-            entries.append((it.id or f"text_{n}", it.text, sha256_text(it.text), False))
+            entries.append((it.id or f"text_{n}", it.text, sha256_text(it.text), (it.language or "").lower() or None))
         if item_ids:
             wanted = list(dict.fromkeys(item_ids))
             loaded = {c.item_id: c for c in svc.load_items(scope, wanted)}
@@ -213,23 +221,23 @@ def register(server: Any, svc: Services) -> None:
                 if c is None:
                     warnings.append(f"item id {i!r} not found in this project; skipped")
                 else:
-                    entries.append((i, c.content, c.content_hash, True))
+                    entries.append((i, c.content, c.content_hash, c.language))
         previous = svc.receipts.resolve_previous(scope, list(previous_context_ids or []))
         warnings.extend(previous.warnings)
-        idx = DupIndex(near_duplicate_threshold)
+        idx = DupIndex()
         unique: list[dict[str, Any]] = []
         dups: list[dict[str, Any]] = []
         similar: list[dict[str, Any]] = []
         supplied: list[dict[str, Any]] = []
         before = after = 0
-        for ident, text, h, _ in entries:
+        for ident, text, h, language in entries:
             tok = svc.tokens.count(text)
             before += tok
             prev = previous.items.get(ident)
             if prev is not None and prev.same_content(h) and prev.rank >= RANK["full"]:
                 supplied.append({"id": ident, "tokens": tok, "delivered_in": prev.package_id})
                 continue
-            verdict = idx.check(ident, text, h)
+            verdict = idx.check(ident, text, h, language)
             if verdict is not None and verdict.drop:
                 dups.append({"id": ident, "kind": verdict.kind, "duplicate_of": verdict.of, "similarity": verdict.similarity, "tokens": tok})
                 continue
@@ -237,8 +245,8 @@ def register(server: Any, svc: Services) -> None:
             if verdict is not None:
                 row |= {"similar_to": verdict.of, "similarity": verdict.similarity, "differs_in": verdict.differs_in}
                 similar.append({**row, "kept": True,
-                                "note": "similar text differs in more than formatting; both kept on purpose"})
-            idx.add(ident, text, h)
+                                "note": "similar text is not provably equivalent; both kept on purpose"})
+            idx.add(ident, text, h, language)
             unique.append(row)
             after += tok
         return DedupOut(

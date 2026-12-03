@@ -202,16 +202,20 @@ def test_previous_context_id_forms(svc: Services, project: str):
     assert len(unknown.warnings) == 2 and item.item_id in placed_ids(unknown)
 
 
-def test_exact_and_normalized_duplicates_collapse(svc: Services, repo: Path):
+def test_only_certain_copies_collapse(svc: Services, repo: Path):
     db = (repo / "app" / "db.py").read_text(encoding="utf-8")
     (repo / "app" / "db_copy.py").write_text(db, encoding="utf-8", newline="\n")
-    (repo / "app" / "db_spaced.py").write_text(db.replace("\n", "\n\n").upper().lower().replace("  ", "   "), encoding="utf-8", newline="\n")
+    reformatted = db.replace("sqlite3.connect(path)", "sqlite3.connect( path )").replace("\n\n", "\n\n\n").replace(":\n", ":   \n")
+    (repo / "app" / "db_spaced.py").write_text(reformatted, encoding="utf-8", newline="\n")
+    (repo / "app" / "db_case.py").write_text(db.replace('"app.db"', '"APP.db"'), encoding="utf-8", newline="\n")
     svc.projects.register(str(repo), project_id="dups")
     svc.index("dups")
     res = assemble(svc, "dups", "sqlite connection pool get_connection close_all")
-    db_ids = [s for s in res.placed if "db" in (s.cand.path or "") and "get_connection" in s.cand.content and "_POOL" in s.cand.content]
-    assert len(db_ids) == 1
-    assert res.dedup["removed"] >= 1 and res.dedup["tokens_avoided"] > 0
+    pools = [s for s in res.placed if "get_connection" in s.cand.content and "_POOL" in s.cand.content]
+    assert len([s for s in pools if s.cand.path != "app/db_case.py"]) == 1
+    case = next(s for s in pools if s.cand.path == "app/db_case.py")
+    assert case.similar_to and "APP.db" in " ".join(case.similar_to["differs_in"])
+    assert {"exact_duplicate", "near_duplicate"} <= set(res.dedup["by_reason"])
     assert set(res.dedup["by_reason"]) <= {"exact_duplicate", "normalized_duplicate", "near_duplicate", "per_source_limit", "already_supplied"}
 
 
@@ -220,7 +224,9 @@ async def test_context_deduplicate_keeps_similar_but_different(svc: Services, pr
     items = [
         {"id": "a", "text": base},
         {"id": "a_copy", "text": base},
-        {"id": "a_ws", "text": "  RETRY failed payments up to 3 times  and never retry after a chargeback.\nWait 2 seconds between attempts. "},
+        {"id": "a_ws", "text": "\r\n\r\n" + base + "  \r\n"},
+        {"id": "a_case", "text": base.replace("Retry", "RETRY")},
+        {"id": "a_inner_ws", "text": base.replace("3 times", "3  times")},
         {"id": "changed_number", "text": base.replace("3 times", "5 times")},
         {"id": "negated", "text": base.replace("never retry", "always retry")},
         {"id": "other", "text": "Completely unrelated text about rendering user cards in the web interface."},
@@ -231,8 +237,8 @@ async def test_context_deduplicate_keeps_similar_but_different(svc: Services, pr
         out = r.structured_content
     kinds = {d["id"]: d["kind"] for d in out["duplicates"]}
     assert kinds == {"a_copy": "exact_duplicate", "a_ws": "normalized_duplicate"}
-    assert {u["id"] for u in out["unique"]} == {"a", "changed_number", "negated", "other"}
-    assert {s["id"] for s in out["similar_but_different"]} == {"changed_number", "negated"}
+    assert {u["id"] for u in out["unique"]} == {"a", "a_case", "a_inner_ws", "changed_number", "negated", "other"}
+    assert {s["id"] for s in out["similar_but_different"]} == {"a_case", "a_inner_ws", "changed_number", "negated"}
     assert out["tokens_saved"] > 0 and out["tokens_before"] > out["tokens_after"]
     assert "ESTIMATE" in out["token_method"]
 
@@ -260,8 +266,36 @@ async def test_near_copies_preserve_material_edits(svc: Services, project: str):
                                                                base + "\n// End of file\n"])]
     async with Client(build_server(svc)) as c:
         out = (await c.call_tool("context_deduplicate", {"project_id": project, "items": items})).structured_content
-    assert [r["id"] for r in out["unique"]] == ["0", "1", "2", "3", "4", "5"]
-    assert [(r["id"], r["kind"]) for r in out["duplicates"]] == [("6", "near_duplicate"), ("7", "near_duplicate")]
+    # Padding and footers are not provably meaningless (they may sit inside a literal), so nothing is dropped.
+    assert [r["id"] for r in out["unique"]] == [str(i) for i in range(8)] and not out["duplicates"]
+    assert {r["id"] for r in out["similar_but_different"]} == {str(i) for i in range(1, 8)}
+
+
+async def test_deduplicate_keeps_case_indentation_and_literal_whitespace(svc: Services, project: str):
+    base = 'CURRENCY = "USD"\nLABEL = "Total:  (net)"\n\n\ndef total(items):\n    return sum(items)\n'
+    texts = {
+        "base": base,
+        "case": base.replace('"USD"', '"usd"'),
+        "literal_ws": base.replace("Total:  (net)", "Total: (net)"),
+        "literal_padding": base.replace("(net)", "( net )"),
+        "indent": base.replace("    return", "  return"),
+        "fstring": base + 'MSG = f"{CURRENCY=}"\n',
+        "fstring_spaced": base + 'MSG = f"{CURRENCY = }"\n',
+        "reformatted": "\r\n" + base.replace("def total(items):", "def total( items ):\n").replace("\n", "  \n"),
+        "reformatted_untyped": base.replace("def total(items):", "def total( items ):"),
+        "crlf": base.replace("\n", "\r\n") + "\r\n",
+    }
+    items = [{"id": k, "text": t, **({} if k in ("reformatted_untyped", "crlf") else {"language": "python"})} for k, t in texts.items()]
+    async with Client(build_server(svc)) as c:
+        out = (await c.call_tool("context_deduplicate", {"project_id": project, "items": items,
+                                                         "near_duplicate_threshold": 0.9})).structured_content
+    assert {(d["id"], d["kind"], d["duplicate_of"]) for d in out["duplicates"]} == {
+        ("reformatted", "near_duplicate", "base"), ("crlf", "normalized_duplicate", "base")}
+    assert [u["id"] for u in out["unique"]] == ["base", "case", "literal_ws", "literal_padding", "indent", "fstring",
+                                                 "fstring_spaced", "reformatted_untyped"]
+    flagged = {s["id"]: s["differs_in"] for s in out["similar_but_different"]}
+    assert '"usd"' in flagged["case"][1] and "Total: (net)" in flagged["literal_ws"][1]
+    assert any("deprecated" in w for w in out["warnings"])
 
 
 # ------------------------------------------------------------------------------------ scenario 12

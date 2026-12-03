@@ -11,8 +11,13 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..assembly.dedup import jaccard, normalized_content
+from ..assembly.dedup import jaccard
 from ..util import content_words, normalize_text
+
+
+def _folded(text: str) -> str:
+    """Case/whitespace-folded rule text: used only to compare bounds for a conflict flag, never to drop text."""
+    return " ".join(text.lower().split())
 
 _NEG = frozenset(
     "not no never cannot without dont doesnt isnt wont mustnt avoid ban banned forbidden prohibited disallow disallowed deprecated".split()
@@ -105,7 +110,7 @@ def compare(
         signals.append({"type": "numbers", "detail": f"different values: {sorted(nums_a - nums_b)[:3]} vs {sorted(nums_b - nums_a)[:3]}"})
 
     # Compare directions only in otherwise identical rules. Two inclusive bounds can meet at equality.
-    left, right = normalized_content(a_content), normalized_content(b_content)
+    left, right = _folded(a_content), _folded(b_content)
     if _BOUND.sub(" <bound> ", left) == _BOUND.sub(" <bound> ", right):
         for x, y in zip(_BOUND.findall(left), _BOUND.findall(right)):
             if x[0] != y[0] and (len(x) == 1 or len(y) == 1):

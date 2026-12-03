@@ -33,8 +33,8 @@ _REASON_TEXT = {
     "already_supplied": "already supplied earlier (unchanged)",
     "duplicate_of_delivered": "same content as an item supplied earlier",
     "exact_duplicate": "exact duplicate of an included item",
-    "normalized_duplicate": "duplicate of an included item (ignoring whitespace/case)",
-    "near_duplicate": "near-duplicate of an included item",
+    "normalized_duplicate": "duplicate of an included item (only line endings/outer whitespace differ)",
+    "near_duplicate": "same Python tokens as an included item (only spacing/blank lines differ)",
     "per_source_limit": "per-source chunk limit reached",
     "low_relevance": "below the relevance floor for this profile",
     "budget": "did not fit the token budget",
@@ -274,7 +274,7 @@ class AssemblyEngine:
         self, slots: list[Slot], previous: PreviousContext, min_relevance: float
     ) -> tuple[list[Slot], list[Slot]]:
         cfg = self.settings.assembly
-        idx = DupIndex(cfg.near_duplicate_threshold)
+        idx = DupIndex()
         prev_hashes = {p.hash for p in previous.items.values() if p.rank >= RANK["full"] and not p.prefix}
         per_source: Counter[str] = Counter()
         kept: list[Slot] = []
@@ -301,18 +301,18 @@ class AssemblyEngine:
             elif c.content_hash in prev_hashes:
                 drop(s, "duplicate_of_delivered", "identical content was supplied under another id")
                 continue
-            verdict = idx.check(c.item_id, c.content, c.content_hash)
+            verdict = idx.check(c.item_id, c.content, c.content_hash, c.language)
             if verdict is not None:
                 if verdict.drop:
                     drop(s, verdict.kind, f"of {verdict.of} (similarity {verdict.similarity})")
                     continue
                 s.similar_to = {"item_id": verdict.of, "similarity": verdict.similarity,
                                 "differs_in": verdict.differs_in,
-                                "note": "kept: similar text differs in more than formatting"}
+                                "note": "kept: similar text is not provably equivalent"}
             if not s.required and per_source[c.source_id] >= cfg.max_chunks_per_source:
                 drop(s, "per_source_limit", f"{cfg.max_chunks_per_source} chunks already included from {c.source_id}")
                 continue
-            idx.add(c.item_id, c.content, c.content_hash)
+            idx.add(c.item_id, c.content, c.content_hash, c.language)
             per_source[c.source_id] += 1
             kept.append(s)
         return kept, dropped

@@ -45,7 +45,7 @@ MCP client (coordinator)
 | Code Intelligence | `code/` | Python `ast`, optional tree-sitter JS/JSX/TS/TSX, regex fallback, text-based references, import graph, git diff awareness, `NullLspAdapter` |
 | Context Assembly | `assembly/engine.py`, `assembly/profiles.py`, `assembly/render.py` | The core: gather → filter → allocate → place → verify on the rendered text |
 | Token Budget Manager | `tokens/counter.py` + budget logic in `assembly/engine.py` | per-category allocation with rollover, 10 % headroom, `over_budget` status instead of silent truncation |
-| Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact, case/whitespace-normalised, formatting-only near copies, and previously delivered hashes; high shingle similarity alone never discards changed wording |
+| Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact copies, copies differing only in line endings or outer whitespace, Python token-identical code, and previously delivered hashes; case, indentation and literal whitespace are significant, and similarity alone never discards anything |
 | Provenance | chunk/memory rows + `context_receipts`, `receipt_items`, `retrieval_log` | source type, path/URI, content hash, timestamps, epistemic status, retrieval history |
 | Usage Analytics | `analytics/usage.py` | `usage_events` recorder; ESTIMATED savings; CLI `stats` / `usage`, tool `token_usage_report` |
 
@@ -112,8 +112,8 @@ file) is only available through `context_retrieve(full_source=true)`, token-capp
 ### Context assembly (`context_assemble`)
 1. **Gather** candidates from hybrid retrieval, accepted decisions/constraints (`MemoryAssemblyProvider`) and an
    optional repository map.
-2. **Filter**: already supplied (`previous_context_ids`; a package id or item ids) → exact/normalised/near duplicates →
-   per-source cap → minimum relevance.
+2. **Filter**: already supplied (`previous_context_ids`; a package id or item ids) → certain duplicates (exact bytes,
+   line-ending/outer-whitespace only, identical Python tokens) → per-source cap → minimum relevance.
 3. **Allocate** the usable budget (`budget − 10 % headroom`) to categories per profile, with rollover.
 4. **Place** each item as `full` → `condensed` (extractive) → `reference` (pointer only) until it fits.
 5. **Verify** on the *rendered* package text with the token counter and downgrade until `used ≤ usable`.

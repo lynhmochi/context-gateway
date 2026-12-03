@@ -93,10 +93,26 @@ def test_opposing_decision_operators_do_not_share_a_memory(svc: Services, scope)
     upper = store("Accept when delay > 3.")
     assert upper["created"] and lower["memory"]["memory_id"] != upper["memory"]["memory_id"]
     assert len(upper["conflicts"]) == 1 and "bound" in upper["conflicts"][0]["reason"]
-    assert store("Accept when delay   > 3.")["memory"]["memory_id"] == upper["memory"]["memory_id"]
+    assert store("Accept when delay > 3.  \r\n")["memory"]["memory_id"] == upper["memory"]["memory_id"]
     assert not store("Accept when priority > 3.")["conflicts"]
     assert not store("Accept when weight <= 3.")["conflicts"]
     assert not store("Accept when weight >= 3.")["conflicts"]  # these rules intersect at 3
+
+
+def test_memory_dedupe_merges_only_certain_copies(svc: Services, scope):
+    def store(content):
+        return svc.memory.create(scope, title="Invoice export", content=content)
+
+    first = store('Write the currency as "USD".\nRun:\n    export --fmt "a  b"')
+    assert store('Write the currency as "USD".\r\nRun:\r\n    export --fmt "a  b"\r\n\r\n')["deduplicated"]
+    distinct = [
+        'Write the currency as "usd".\nRun:\n    export --fmt "a  b"',
+        'Write the currency as "USD".\nRun:\n    export --fmt "a b"',
+        'Write the currency as "USD".\nRun:\nexport --fmt "a  b"',
+    ]
+    made = [store(c) for c in distinct]
+    assert all(m["created"] for m in made)
+    assert len({first["memory"]["memory_id"], *(m["memory"]["memory_id"] for m in made)}) == 4
 
 
 # ------------------------------------------------------------------------------------------ scenario 7

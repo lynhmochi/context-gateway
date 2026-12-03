@@ -8,7 +8,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from ..assembly.dedup import normalized_content, normalized_hash
+from ..assembly.dedup import layout_key, normalized_hash
 from ..config import Settings
 from ..embeddings.service import EmbeddingService
 from ..errors import (
@@ -332,8 +332,8 @@ class MemoryEngine:
                 "SELECT * FROM memories WHERE project_id = :project_id AND normalized_hash = :nh AND status = 'active' ORDER BY id",
                 {"nh": nh},
             )
-            normalized = normalized_content(text)
-            existing = next((r for r in matches if normalized_content(f"{r['title']}\n{r['content']}") == normalized), None)
+            layout = layout_key(text)
+            existing = next((r for r in matches if layout_key(f"{r['title']}\n{r['content']}") == layout), None)
             if existing is not None:
                 return {
                     "memory": self.view(existing), "created": False, "deduplicated": True, "conflicts": [],

@@ -186,9 +186,10 @@ versioned migrations; `context-gateway backup` / `restore` (restore with the ser
 * Both vector backends still scan candidate vectors. Default hashing has no synonym knowledge; the local MiniLM
   result above is one model and one small corpus, not evidence about other models or HTTP providers.
 * Conflict detection between memories is a lexical heuristic: it can miss paraphrased contradictions and flag benign
-  differences. Opposite numeric bounds in otherwise identical rules can now be flagged. Dedup kept all 20 changed
-  number variants in the benchmark. It still folds whitespace, case and limited formatting (including editorial
-  footers); it is not a semantic comparison of source code.
+  differences. Opposite numeric bounds in otherwise identical rules can now be flagged.
+* Dedup drops only certain copies (same bytes, line endings/outer whitespace, or identical Python tokens for
+  `language="python"`). Case, indentation and literal whitespace are significant, so reformatted prose and other
+  languages are kept and flagged, which costs tokens (benchmark: 7.6k-9.4k more than the old folding rule).
 * Condensation is extractive, not LLM-written. Assembly can fill much of the budget after finding a relevant file.
   `assembly.min_relevance` filters low-scored optional items; a score floor is not proof the task has enough evidence.
 * stdio transport only; no authentication (the server trusts its local client). Tested only with `mcp` 2.3.x.

@@ -204,58 +204,58 @@
   "dedup": {
     "follow_up_package_with_previous_context": {
       "pairs": 6,
-      "mean_b_tokens_without_previous": 3564,
-      "mean_b_tokens_with_previous": 3557,
-      "mean_tokens_avoided_estimate": 1232,
+      "mean_b_tokens_without_previous": 3551,
+      "mean_b_tokens_with_previous": 3542,
+      "mean_tokens_avoided_estimate": 1435,
       "mean_items_of_b_already_delivered": 5.2,
-      "mean_items_in_plain_b": 11.7,
+      "mean_items_in_plain_b": 11.8,
       "items_resent_at_same_or_lower_detail": 0,
-      "items_resent_at_richer_detail": 11,
+      "items_resent_at_richer_detail": 8,
       "note": "the assembler refills the freed budget with next-best items, so package size stays near the budget; the benefit is that the follow-up carries NEW material instead of repeating what the subagent already has",
       "rows": [
         {
-          "a_tokens": 3579,
-          "b_plain_tokens": 3594,
-          "b_with_previous_tokens": 3543,
-          "tokens_avoided": 796,
+          "a_tokens": 3595,
+          "b_plain_tokens": 3589,
+          "b_with_previous_tokens": 3537,
+          "tokens_avoided": 1404,
           "b_items_already_delivered": 3,
           "b_items_plain": 10,
-          "b_items_with_previous": 11,
+          "b_items_with_previous": 9,
           "resent_at_same_or_lower_detail": 0,
-          "resent_at_richer_detail": 1
+          "resent_at_richer_detail": 0
         },
         {
-          "a_tokens": 3529,
-          "b_plain_tokens": 3564,
-          "b_with_previous_tokens": 3553,
-          "tokens_avoided": 1894,
+          "a_tokens": 3575,
+          "b_plain_tokens": 3515,
+          "b_with_previous_tokens": 3556,
+          "tokens_avoided": 1908,
           "b_items_already_delivered": 8,
-          "b_items_plain": 11,
+          "b_items_plain": 12,
           "b_items_with_previous": 9,
           "resent_at_same_or_lower_detail": 0,
           "resent_at_richer_detail": 3
         },
         {
           "a_tokens": 3585,
-          "b_plain_tokens": 3579,
-          "b_with_previous_tokens": 3584,
+          "b_plain_tokens": 3543,
+          "b_with_previous_tokens": 3579,
           "tokens_avoided": 1172,
           "b_items_already_delivered": 3,
-          "b_items_plain": 13,
+          "b_items_plain": 11,
           "b_items_with_previous": 12,
           "resent_at_same_or_lower_detail": 0,
           "resent_at_richer_detail": 0
         },
         {
-          "a_tokens": 3548,
-          "b_plain_tokens": 3475,
-          "b_with_previous_tokens": 3573,
-          "tokens_avoided": 227,
-          "b_items_already_delivered": 5,
+          "a_tokens": 3586,
+          "b_plain_tokens": 3469,
+          "b_with_previous_tokens": 3504,
+          "tokens_avoided": 823,
+          "b_items_already_delivered": 4,
           "b_items_plain": 11,
           "b_items_with_previous": 9,
           "resent_at_same_or_lower_detail": 0,
-          "resent_at_richer_detail": 3
+          "resent_at_richer_detail": 2
         },
         {
           "a_tokens": 3558,
@@ -269,37 +269,55 @@
           "resent_at_richer_detail": 3
         },
         {
-          "a_tokens": 3551,
-          "b_plain_tokens": 3573,
-          "b_with_previous_tokens": 3589,
+          "a_tokens": 3554,
+          "b_plain_tokens": 3590,
+          "b_with_previous_tokens": 3578,
           "tokens_avoided": 777,
-          "b_items_already_delivered": 3,
-          "b_items_plain": 13,
+          "b_items_already_delivered": 4,
+          "b_items_plain": 15,
           "b_items_with_previous": 13,
           "resent_at_same_or_lower_detail": 0,
-          "resent_at_richer_detail": 1
+          "resent_at_richer_detail": 0
         }
       ]
     },
     "context_deduplicate_detection": {
-      "items_sent": 150,
-      "tokens_before": 47945,
-      "tokens_after": 35204,
-      "tokens_saved": 12741,
-      "exact_copies_dropped": "20/20",
-      "whitespace_or_comment_variants_dropped": "20/20",
-      "one_number_changed_variants_kept": "20/20",
-      "distinct_originals_kept": "90/90",
-      "similar_but_different_flagged": 21,
-      "drop_kinds_seen": [
-        "exact_duplicate",
-        "near_duplicate",
-        "normalized_duplicate"
-      ],
-      "note": "originals are real stdlib chunks (shuffled, seed 7); a genuine repeat among them counts against distinct_originals_kept"
+      "items_sent": 160,
+      "without_language": {
+        "tokens_before": 50878,
+        "tokens_after": 44624,
+        "tokens_saved": 6254,
+        "exact_copies_dropped": "20/20",
+        "trailing_space_blank_line_variants_dropped": "0/10",
+        "appended_comment_variants_dropped": "0/10",
+        "one_number_changed_variants_kept": "20/20",
+        "string_literal_case_changed_variants_kept": "10/10",
+        "distinct_originals_kept": "90/90",
+        "similar_but_different_flagged": 51,
+        "drop_kinds_seen": [
+          "exact_duplicate"
+        ]
+      },
+      "language_python": {
+        "tokens_before": 50878,
+        "tokens_after": 42799,
+        "tokens_saved": 8079,
+        "exact_copies_dropped": "20/20",
+        "trailing_space_blank_line_variants_dropped": "6/10",
+        "appended_comment_variants_dropped": "0/10",
+        "one_number_changed_variants_kept": "20/20",
+        "string_literal_case_changed_variants_kept": "10/10",
+        "distinct_originals_kept": "90/90",
+        "similar_but_different_flagged": 45,
+        "drop_kinds_seen": [
+          "exact_duplicate",
+          "near_duplicate"
+        ]
+      },
+      "note": "originals are real stdlib chunks (shuffled, seed 7); a genuine repeat among them counts against distinct_originals_kept. Appended comments are deliberately NOT treated as equivalent: equivalence is only claimed when it is certain, so they are kept and flagged similar_but_different"
     }
   },
-  "dedup_bench_seconds": 27.2,
+  "dedup_bench_seconds": 31.3,
   "packages": {
     "corpus": {
       "files": 77,
@@ -411,5 +429,30 @@
     "min_relevance": 0.65,
     "note": "package_tokens is the gateway's own estimate of the assembled text; 'selected files whole' is what an agent would spend reading in full every file the package drew from; 'gold files' were hand-labelled per task"
   },
-  "packages-strict_bench_seconds": 3.3
+  "packages-strict_bench_seconds": 3.3,
+  "dedup_started": "2026-12-03 20:02:45",
+  "dedup_baseline_case_folding_2da75ae": {
+    "context_deduplicate_detection": {
+      "items_sent": 160,
+      "without_language": {
+        "tokens_before": 50878,
+        "tokens_after": 35204,
+        "tokens_saved": 15674,
+        "exact_copies_dropped": "20/20",
+        "trailing_space_blank_line_variants_dropped": "10/10",
+        "appended_comment_variants_dropped": "10/10",
+        "one_number_changed_variants_kept": "20/20",
+        "string_literal_case_changed_variants_kept": "0/10",
+        "distinct_originals_kept": "90/90",
+        "similar_but_different_flagged": 21,
+        "drop_kinds_seen": [
+          "exact_duplicate",
+          "near_duplicate",
+          "normalized_duplicate"
+        ]
+      },
+      "note": "originals are real stdlib chunks (shuffled, seed 7); a genuine repeat among them counts against distinct_originals_kept. Appended comments are deliberately NOT treated as equivalent: equivalence is only claimed when it is certain, so they are kept and flagged similar_but_different"
+    },
+    "note": "same benchmark run against commit 2da75ae's src (case/whitespace-folding equivalence); it accepted no per-item language field, so only the without_language pass exists"
+  }
 }
