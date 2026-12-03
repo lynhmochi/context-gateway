@@ -76,7 +76,7 @@ Tools implemented: **26 / 26** (all names enumerated in SPEC §4; asserted by `t
 - `chunks_fts` / `memories_fts` are global and filtered by `project_id`; FTS IDF is shared across projects (scores only).
 - Analytics: cache hits cover the query-result cache of context/memory/code search, not retrieval inside `context_assemble`; the query cache is per process (separate CLI runs never hit it). Savings baselines assume an agent would otherwise read the whole selected files / whole index - an assumption, not a measurement. Model output tokens are unobservable (client-reported only).
 - Wire cost: the MCP SDK sends structured content AND an identical JSON text block (measured: text 1.0-1.3x structured chars), so a host forwarding both pays ~2x; the `context_assemble` envelope is ~1.46x the package text and is not counted in the package budget.
-- stdio transport only, no authentication (trust boundary = the local process). `restore` requires the server stopped; restoring on another machine keeps old `root_path` values. Junction-escape protection is tested on Windows only. Watcher run counts are timing-dependent (polling).
+- stdio transport only, no authentication (trust boundary = the local process). `restore` requires the server stopped; on another machine it keeps recorded roots and reports missing ones as `stale_roots`; `restore --remap ID=PATH` is the explicit, validated way to move a project (its file index is cleared and must be rebuilt with `index`). Junction-escape protection is tested on Windows only. Watcher run counts are timing-dependent (polling).
 - Benchmarks: single machine, single run, small hand-labelled sets, moving "self" corpus; answer quality is not measured.
 
 ## How to run
@@ -91,5 +91,5 @@ Install deps: `python -m uv pip install --python .venv\Scripts\python.exe -e ".[
 ## Next steps
 1. Verify the OpenAI-compatible provider against a real local endpoint; broaden neural retrieval evaluation beyond MiniLM.
 2. Measure where exact vector scans cease to be practical before adding ANN; add an LSP adapter for type-aware references.
-3. Evaluate evidence coverage rather than just raising the score floor (0.65 reduced labelled-file hits from 17/18 to 13/18); design explicit per-project restore relocation with root validation and reindexing before serving from a moved checkout.
+3. Evaluate evidence coverage rather than just raising the score floor (0.65 reduced labelled-file hits from 17/18 to 13/18).
 4. Verify against the 1.x MCP SDK and real VS Code / Copilot hosts; add an auth story if a network transport is ever added.

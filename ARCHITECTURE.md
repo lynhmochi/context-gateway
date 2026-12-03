@@ -88,9 +88,15 @@ Many projects live in the same file; **every row carries `project_id`**.
 * **Atomicity.** Each indexed file, each memory write (row + version + FTS) and each state update is one
   transaction. An interrupted index run leaves a `running` row with a heartbeat; the next run detects the dead PID
   (Windows: `OpenProcess`, never `os.kill(pid, 0)`) and resumes incrementally.
-* **Backup/restore** (`storage/backup.py`): online backup through SQLite's backup API; restore verifies the file
-  (`integrity_check`, schema version) first and keeps a `pre-restore-*.db` safety copy. Restore must be done with the
-  server stopped.
+* **Backup/restore** (`storage/backup.py`): online backup through SQLite's backup API. Restore verifies the file
+  (`integrity_check`, schema version), stages it in a temporary copy next to the live database, migrates and remaps it
+  there, re-checks integrity, then saves a `pre-restore-*.db` safety copy and replaces the live database in one
+  backup-API transaction; a failure before that leaves the live database unchanged. `--remap ID=PATH` (opt-in,
+  validated by `PathGuard.validate_root`, never inside the data directory) moves a project and deletes its
+  file-derived rows (sources, chunks, `chunks_fts`, symbols, deps, chunk vectors, embedding cache) so nothing from the
+  old root is served before `index`; memories, tasks, state, receipts and analytics stay. Every restored project's
+  `data_version` is set above both the backup's and the live database's value. Missing roots that were not remapped
+  are reported as `stale_roots`. Restore must be done with the server stopped.
 * Timestamps are REAL epoch seconds internally and ISO-8601 at API boundaries.
 
 ## Data flow

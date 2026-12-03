@@ -48,7 +48,8 @@ context-gateway stats                                  # index + usage statistic
 context-gateway doctor                                 # tokenizer, database, embedding provider, versions
 ```
 
-Other commands: `usage`, `project list|grants|grant|revoke`, `backup [dest]`, `restore FILE --yes`, `serve`.
+Other commands: `usage`, `project list|grants|grant|revoke`, `backup [dest]`, `restore FILE --yes [--remap ID=PATH]`,
+`serve`.
 Global flags: `--workspace DIR`, `--config FILE`, `--json`, `-v`. `context-gateway <command> --help` has the details.
 
 ## Use it from an MCP client
@@ -193,8 +194,10 @@ versioned migrations; `context-gateway backup` / `restore` (restore with the ser
 * Condensation is extractive, not LLM-written. Assembly can fill much of the budget after finding a relevant file.
   `assembly.min_relevance` filters low-scored optional items; a score floor is not proof the task has enough evidence.
 * stdio transport only; no authentication (the server trusts its local client). Tested only with `mcp` 2.3.x.
-* The query cache is per process; the file watcher's run count is timing-dependent; restoring a backup on another
-  machine keeps the old `root_path` values; junction protection was exercised on Windows only.
+* The query cache is per process; the file watcher's run count is timing-dependent; junction protection was
+  exercised on Windows only. A backup restored on another machine keeps its recorded roots and reports missing ones
+  as `stale_roots`; moving a project needs an explicit `--remap ID=PATH`, which clears its file index until you run
+  `index` (memories are kept). Nothing is relocated automatically.
 * Model output tokens cannot be observed by an MCP server; only client-reported figures are accepted.
 
 ## Development

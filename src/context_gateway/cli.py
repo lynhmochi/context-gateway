@@ -181,16 +181,26 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
-    from .storage.backup import restore_backup
+    from .security.paths import PathGuard
+    from .storage.backup import parse_remap_specs, restore_backup
 
     base = Path(args.workspace).resolve() if args.workspace else Path.cwd()
     settings = load_settings(args.config, base=base)
     configure_logging("WARNING", settings.logging.json_format)
+    remap = parse_remap_specs(args.remap)
     if not args.yes:
         raise InvalidInput("restore replaces the current database", hint="re-run with --yes to confirm (the current database is saved first)")
-    info = restore_backup(settings.db_path(base), Path(args.file), settings.data_dir(base) / "backups")
-    _out(args, info, f"restored {info['path']} -> {info['restored_to']} ({info['projects']} project(s), schema v{info['schema_version']}"
-                     f"{', migrated' if info['migrations_applied'] else ''}); previous database saved at {info['safety_copy'] or '-'}")
+    info = restore_backup(settings.db_path(base), Path(args.file), settings.data_dir(base) / "backups",
+                          remap=remap, guard=PathGuard(settings.security.allowed_roots))
+    lines = [f"restored {info['path']} -> {info['restored_to']} ({info['projects']} project(s), schema v{info['schema_version']}"
+             f"{', migrated' if info['migrations_applied'] else ''}); previous database saved at {info['safety_copy'] or '-'}"]
+    for r in info["remapped"]:
+        lines.append(f"remapped {r['project_id']}: {r['old_root']} -> {r['new_root']}; file index cleared "
+                     f"({r['removed']['sources']} source(s)), memories kept. Rebuild it: {r['hint']}")
+    for s in info["stale_roots"]:
+        lines.append(f"warning: project {s['project_id']} root {s['root_path']} does not exist here; "
+                     f"restore again with --remap {s['project_id']}=<new root> to move it (nothing is relocated automatically)")
+    _out(args, info, "\n".join(lines))
     return 0
 
 
@@ -439,6 +449,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("restore", help="replace the database with a backup (stop the server first)")
     s.add_argument("file")
     s.add_argument("--yes", action="store_true", help="confirm the overwrite; the current database is saved first")
+    s.add_argument("--remap", action="append", metavar="PROJECT_ID=PATH",
+                   help="move a restored project to a new root (validated against security.allowed_roots); its file "
+                        "index is cleared and must be rebuilt with `index`, memories are kept. Repeatable")
     s.set_defaults(fn=cmd_restore)
 
     s = sub.add_parser("doctor", help="diagnose installation, database, tokenizer and embedding provider")

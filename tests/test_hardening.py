@@ -93,6 +93,132 @@ def test_restore_rejects_bad_files_and_keeps_live_db(cli_ws: Path, tmp_path: Pat
     assert "1 project" in run(capsys, "project", "list")[1]
 
 
+def _write(root: Path, rel: str, text: str) -> None:
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _snapshot(db_file: Path) -> tuple:
+    c = sqlite3.connect(db_file)
+    try:
+        return (c.execute("SELECT id, root_path, data_version FROM projects ORDER BY id").fetchall(),
+                c.execute("SELECT count(*) FROM memories").fetchone()[0], c.execute("SELECT count(*) FROM chunks").fetchone()[0])
+    finally:
+        c.close()
+
+
+@pytest.fixture
+def relocation(tmp_path: Path):
+    """A project indexed at `allowed/old` with one memory, backed up; then the old root disappears (another machine)."""
+    allowed = tmp_path / "allowed"
+    old = make_repo(allowed / "old")
+    _write(old, "app/where.py", "LOCATION = 'quartzfeather old checkout'\n")
+    settings = make_settings(tmp_path, security={"allowed_roots": [str(allowed)]})
+    svc = Services(settings, tmp_path)
+    try:
+        svc.projects.register(str(old), project_id="p1")
+        svc.index("p1")
+        svc.memory.create(svc.scope("p1"), title="Billing rule", content="Invoices are rounded half-up to cents.", kind="decision")
+        backup = Path(create_backup(svc.db, tmp_path / "b.db", svc.data_dir / "backups")["path"])
+        svc.memory.create(svc.scope("p1"), title="After backup", content="Recorded after the backup was taken.")
+        live_dv = svc.scope("p1").data_version()
+    finally:
+        svc.close()
+    import shutil
+
+    shutil.rmtree(old)
+    new = make_repo(allowed / "new")
+    _write(new, "app/where.py", "LOCATION = 'quartzfeather new checkout'\n")
+    return {"settings": settings, "base": tmp_path, "backup": backup, "new": new, "allowed": allowed, "live_dv": live_dv}
+
+
+def test_restore_remap_moves_project_and_never_serves_old_content(relocation):
+    from context_gateway.security.paths import PathGuard
+    from context_gateway.storage.backup import restore_backup
+
+    r = relocation
+    db_path, safety = r["settings"].db_path(r["base"]), r["settings"].data_dir(r["base"]) / "backups"
+    plain = restore_backup(db_path, r["backup"], safety)  # no remap: the missing root is reported, not guessed
+    assert [s["project_id"] for s in plain["stale_roots"]] == ["p1"] and plain["remapped"] == []
+
+    res = restore_backup(db_path, r["backup"], safety, remap={"p1": str(r["new"])},
+                         guard=PathGuard(r["settings"].security.allowed_roots))
+    assert res["stale_roots"] == [] and len(res["remapped"]) == 1
+    moved = res["remapped"][0]
+    assert moved["new_root"] == str(r["new"].resolve()) and moved["reindex_required"]
+    assert moved["removed"]["sources"] > 0 and moved["removed"]["chunks"] > 0 and moved["removed"]["chunk_vectors"] > 0
+    assert not list(db_path.parent.glob(f".{db_path.name}.restore-*"))  # staging copy cleaned up
+
+    svc = Services(r["settings"], r["base"])
+    try:
+        scope = svc.scope("p1")
+        assert svc.projects.root_of("p1") == r["new"].resolve()
+        assert scope.data_version() > r["live_dv"]  # beyond any counter a running process may have cached
+        for table in ("sources", "chunks", "symbols", "deps", "embedding_cache"):
+            assert scope.scalar(f"SELECT count(*) FROM {table} WHERE project_id = :project_id") == 0, table
+        assert scope.scalar("SELECT count(*) FROM vectors WHERE project_id = :project_id AND owner_type = 'chunk'") == 0
+        assert svc.search("p1", "quartzfeather checkout").items == []  # nothing from the old root before the rebuild
+        titles = [m["title"] for m in svc.memory.list(scope)["memories"]]
+        assert titles == ["Billing rule"]  # memories come from the backup and survive the move
+        svc.index("p1")
+        hits = svc.search("p1", "quartzfeather checkout").items
+        assert hits and all("old checkout" not in h.content for h in hits)
+        assert any("new checkout" in h.content for h in hits)
+    finally:
+        svc.close()
+
+
+def test_restore_remap_rejects_bad_targets_and_keeps_live_db(relocation, monkeypatch):
+    from context_gateway.errors import InvalidInput, PathViolation, StorageError
+    from context_gateway.security.paths import PathGuard
+    from context_gateway.storage import backup as backup_mod
+
+    r = relocation
+    db_path, safety = r["settings"].db_path(r["base"]), r["settings"].data_dir(r["base"]) / "backups"
+    guard = PathGuard(r["settings"].security.allowed_roots)
+    before, safety_copies = _snapshot(db_path), set(safety.glob("pre-restore-*"))
+    outside = r["base"] / "outside"
+    outside.mkdir()
+    a_file = r["new"] / "README.md"
+    cases = [
+        ({"p1": str(outside)}, PathViolation, guard),  # not authorised by security.allowed_roots
+        ({"p1": str(db_path.parent)}, PathViolation, PathGuard()),  # the gateway's own data directory
+        ({"p1": str(r["allowed"] / "missing")}, InvalidInput, guard),
+        ({"p1": str(a_file)}, InvalidInput, guard),
+        ({"nope": str(r["new"])}, InvalidInput, guard),  # project not in the backup: fails after staging
+    ]
+    for remap, exc, g in cases:
+        with pytest.raises(exc):
+            backup_mod.restore_backup(db_path, r["backup"], safety, remap=remap, guard=g)
+    monkeypatch.setattr(Database, "integrity_check", lambda self: ["page 7 is never used"])
+    with pytest.raises(StorageError, match="live database was not changed"):
+        backup_mod.restore_backup(db_path, r["backup"], safety, remap={"p1": str(r["new"])}, guard=guard)
+    monkeypatch.undo()
+    assert _snapshot(db_path) == before  # still the pre-restore database (2 memories, old root, old index)
+    assert set(safety.glob("pre-restore-*")) == safety_copies
+    assert not list(db_path.parent.glob(f".{db_path.name}.restore-*"))
+
+    for bad in (["p1"], ["=x"], ["p1="], ["Bad Id=x"], ["p1=a", "p1=b"]):
+        with pytest.raises(InvalidInput):
+            backup_mod.parse_remap_specs(bad)
+    assert backup_mod.parse_remap_specs([r"p1=C:\a=b"]) == {"p1": r"C:\a=b"}
+
+
+def test_cli_restore_remap(cli_ws: Path, tmp_path: Path, capsys):
+    assert run(capsys, "init")[0] == 0
+    assert run(capsys, "memory", "add", "Keep me", "Survives the move.")[0] == 0
+    backup = Path(json.loads(run(capsys, "--json", "backup")[1])["path"])
+    pid = json.loads(run(capsys, "--json", "project", "list")[1])["projects"][0]["project_id"]
+    new = make_repo(tmp_path / "moved")
+    assert main(["restore", str(backup), "--yes", "--remap", "nope"]) == 2  # malformed: nothing restored
+    code, out = run(capsys, "restore", str(backup), "--yes", "--remap", f"{pid}={new}")
+    assert code == 0 and f"remapped {pid}" in out and "memories kept" in out and f"index --project {pid}" in out
+    listed = json.loads(run(capsys, "--json", "project", "list")[1])["projects"][0]
+    assert Path(listed["root_path"]) == new.resolve()
+    assert "Keep me" in run(capsys, "memory", "list", "--project", pid)[1]
+
+
 def test_backup_is_consistent_while_connection_is_open_and_verified(tmp_path: Path, repo: Path):
     svc = Services(make_settings(tmp_path), tmp_path)
     try:
