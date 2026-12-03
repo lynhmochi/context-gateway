@@ -18,7 +18,7 @@ independent tiktoken `cl100k_base` count.
 # optional: lets the independent tiktoken counter work offline after the first download
 $env:TIKTOKEN_CACHE_DIR = "$PWD\logs\tiktoken-cache"
 python benchmarks\run_benchmarks.py                        # everything, ~5 min
-python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing latency packages compliance dedup memory wire conflicts dedup-layout cold-cli watcher
+python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing latency packages compliance dedup memory wire conflicts cold-cli watcher refs lsp-warm js-refs packages-secondary memory-http
 # Follow-up: install tree-sitter, sqlite-vec and embeddings-local extras. Download the pretrained model separately.
 $env:HF_HUB_OFFLINE = "1"
 $env:CG_TEST_SENTENCE_MODEL = "C:\models\all-MiniLM-L6-v2"   # existing local model directory
@@ -258,52 +258,53 @@ pairs (format variants, different scopes, extensions, refinements, same-directio
 | Rule set | flagged TP / FP / FN / TN | precision | recall | false-positive rate |
 |---|---|---|---|---|
 | before (whole-text negation, raw number strings) | 35 / 17 / 11 / 17 | 0.673 | 0.761 | 0.500 |
-| after, every finding (low-confidence included) | 37 / 5 / 9 / 29 | 0.881 | 0.804 | 0.147 |
-| after, high-confidence only (what `on_conflict="reject"` blocks on) | 37 / 0 / 9 / 34 | 1.000 | 0.804 | 0.000 |
+| after | 37 / 5 / 9 / 29 | 0.881 | 0.804 | 0.147 |
 
 What changed: formatting variants of one value no longer count as different (`1,000`/`1000`, `5`/`5.0`, `five`/`5`,
 `5 s`/`5000 ms`, `2 MB`/`2048 KB` under either decimal or binary kilo, `3.12`/`3.12.1`, `> 17`/`>= 18`, `at least 18`/`>= 18`),
 while `5 seconds` vs `5 minutes` is now caught; contractions (`don't`, `aren't`) count as negation; a negation only
 counts when a negated clause restates (>= 60 % of the terms of) a clause on the other side, so an extra negated
-sentence about something else is an extension, not a contradiction. Findings whose titles share a head noun but carry
-different qualifiers the other statement never mentions ("Billing storage" vs "Reporting storage") are still recorded
-but marked `confidence: "low"` and never block `on_conflict="reject"`.
+sentence about something else is an extension, not a contradiction.
 
-Honest residue: the 8 paraphrase pairs stay missed (no lexical cue; not claimed solvable), `cho-7` (different
-title *and* wording, fewer than two shared topic terms) stays missed, and `para-3` was previously flagged only because a
-negation word appeared elsewhere in the text, an accident the clause rule removes. The 5 flagged-but-low-confidence
-scope pairs are the price of not suppressing true conflicts that merely have different titles. The fixture is small and
-hand-made by the implementer: treat the figures as a regression floor, not as field accuracy.
+Tried and removed: a `confidence: "low"` mark for findings whose titles carry different qualifiers, exempting them from
+`on_conflict="reject"`. On this fixture it turned the 5 benign flags into non-blocking ones, but title adjectives are not
+evidence of different scopes: "Reliable storage: Use PostgreSQL for all application persistence." against "Durable
+storage: Use MySQL for all application persistence." is one scope and a real conflict, and the mark let it past the
+reject gate that the previous rules enforced (reproduced). Every finding therefore stays blocking;
+`tests/test_memory.py` pins Reliable/Durable, Billing/Reporting and a Redis negation as rejected.
 
-## 9. Brace-language layout dedup (150 real JavaScript files, independent parser as oracle)
+Honest residue: the 5 flagged benign pairs (`scope-1,2,4,5,6`: different title scopes) are the price of the reject
+contract; the 8 paraphrase pairs stay missed (no lexical cue; not claimed solvable); `cho-7` (different title *and*
+wording, fewer than two shared topic terms) stays missed; `para-3` was previously flagged only because a negation
+word appeared elsewhere in the text, an accident the clause rule removes. The fixture is small and written by the
+implementer: treat the figures as a regression floor, not as field accuracy.
 
-`python benchmarks\run_benchmarks.py --only dedup-layout` (needs `node`; corpus = the `node_modules` JS shipped with
-node, or `CG_BENCH_JS_DIR`). `benchmarks/js_layout_oracle.mjs` mutates each file and parses original and mutant with
-Node's bundled acorn 8.19, an independent JS parser (`same_ast` ignores positions). Layout operations (insert/remove
-spaces, re-indent, insert blank lines, add trailing spaces) and content operations (change a number, string,
-identifier case; delete a token; insert or join lines; add a space inside a template literal; edit a comment) give
-9,370 mutants. The gateway drops a mutant only when `context_deduplicate(language="javascript")` reports a
-`near_duplicate` of the original.
+## 9. Brace-language layout dedup: measured, then not kept
 
-| Measure | Result |
+An experiment keyed JS/TS/Java/Go/Rust/C/C++/C#/Kotlin text by its token stream so that spacing, indentation and
+blank-line variants could be dropped as duplicates. Against an independent parser (acorn 8.19 on 150 real JavaScript
+files, 9,370 mutants) it dropped 3,193 of 3,255 same-AST layout variants (98 %, about 2.15 M estimated tokens) with 0
+drops of AST-changing mutants. It was removed anyway, because "same AST" is not "same meaning" for a dedup that
+discards text:
+
+| Observer of source layout | Reproduced result |
 |---|---|
-| False drops (mutant dropped although acorn's AST differs) | **0 of 6,104 content mutants** |
-| Layout mutants with an identical AST | 3,255 |
-| Dropped by the previous rule (outer whitespace only, no language rule) | 0 |
-| Dropped by the token key | 3,193 (98 %), about 2.15 M estimated tokens (chars/4) |
-| Files whose original could be keyed | 148 of 150 (the 2 others contain nested template literals) |
+| JavaScript `Function.prototype.toString` (Node 24) | `function f(){ return f.toString(); }` and `function f(){return f.toString();}` print themselves, so they evaluate differently |
+| C# `[CallerArgumentExpression]` (dotnet 6) | `Cap(a + b)` returns `"a + b"`, `Cap(a  +  b)` returns `"a  +  b"` |
+| C# `[CallerLineNumber]` | `Line()` returns 9 before a blank line was inserted and 11 after |
+| C/C++ `#define STR(x) #x`, `__LINE__` | spacing inside the call and blank lines change the produced string/number; the macro can live in an include outside the chunk |
+| Rust `line!()`, `stringify!` | same observation of line numbers and spelling |
 
-Per operation (dropped / same-AST mutants): indent 758/765, blank lines 881/894, trailing spaces 881/894, spaces
-673/702. Content operations: 0 drops in every category. The 62 undropped layout mutants are 2 files the lexer refuses
-(nested template literals) and spaces the key deliberately keeps (inside `${ }` templates, `.#private`, `from'x'`,
-next to a number such as `1 .toString()`). Insert-newline
-and join-lines mutants that kept the AST (878 and 753) are correctly *not* dropped: a line break can end a statement
-(ASI), so every line break is kept. Unit tests (`tests/test_dedup_layout.py`) cover the same families for Java, Go,
-Rust, C, C++, C#, Kotlin and TypeScript (adversarial: numbers, case, literals, comments, templates, raw strings,
-lifetimes, preprocessor lines, regex literals, `a - -b`) plus prose and unsupported languages, where indentation,
-double spaces, trailing double-space line breaks, tables and code fences stay significant and are kept. Only JavaScript
-has an independent-parser check; the other languages rely on those unit tests. Python figures from section 5 are
-unchanged (44,624 tokens after dedup without `language`, re-run after this change).
+Whether a chunk's layout is observable depends on code outside the chunk, so no per-language rule short of a
+semantic oracle is safe; the lexer, `assembly/bracekey.py`, and its layout rules were deleted rather than layered
+with exceptions (the full experiment is kept only on the local side branch `experiment/removed-ivf-and-brace-dedup`).
+The previous conservative dedup is unchanged and still drops only identical bytes, line-ending/outer-whitespace
+variants and Python token-stream-equal text. `tests/test_dedup_layout.py` keeps the adversarial pairs (the four above,
+numbers, case, literals, comments, templates, preprocessor lines, indentation) as **never dropped** for every language;
+reformatted but equivalent code is kept and flagged `similar_but_different`. The token cost of that safety is the
+baseline's (section 5 records it; this pass did not change it), and about 2.15 M tokens of layout-only variants in the 150-file JavaScript experiment that stay in a package when
+such variants are submitted. The Python rule is baseline behaviour that was not changed; it may observe layout in the
+same way (`inspect.getsource`, traceback line numbers) and is not claimed to be absolute.
 
 ## 10. One-shot CLI cost vs a cross-process cache, and real file-watcher latency
 
@@ -344,51 +345,72 @@ symbols per corpus (hash-ordered Python definition names of length >= 4 that the
 `get_references` run at **every** definition of the name, scored per `(path, line)`. Jedi is an imperfect oracle (it
 cannot always infer receivers), so precision figures are a lower bound; they are for comparison between the two methods,
 not absolute accuracy. "code lines" are the types `definition`, `import`, `call`, `reference`; strings and comments are
-returned separately, typed and ranked last.
+returned separately, typed and ranked last. The filter drops parameters, keyword-argument names, import-path
+components, shadowing locals, `global` declarations and `except ... as` names; **attributes (`x.name`) are never dropped**.
 
 | | lexical (before) | syntax analysis, code lines |
 | --- | --- | --- |
-| lines returned (180 symbols) | 3,108 | 1,352 (+ 1,069 typed string/comment lines) |
-| precision, micro | 23.1 % | 53.1 % |
-| precision, macro (mean per symbol) | 57.9 % | 73.4 % |
+| lines returned (180 symbols) | 3,108 | 1,416 (+ 1,062 typed string/comment lines) |
+| precision, micro | 23.1 % | 50.7 % |
+| precision, macro (mean per symbol) | 57.9 % | 72.6 % |
 | recall vs Jedi, micro / macro | 100 % / 100 % | 100 % / 100 % |
-| true lines lost by the filters | n/a | 0 |
-| median latency, cold / warm | 0.6 ms | 14-22 ms / 11-14 ms |
+| Jedi truth lines (718): returned as code / typed as text / dropped by the filter / not returned | n/a | 718 / 0 / 0 / 0 |
+| median latency, cold / warm | 0.6-0.7 ms | 14.6-21.8 ms / 11.9-14.1 ms |
 
-Where the filter acted (23 symbols) precision went from 5.5 % to 37.8 % micro with no lost line; where it had nothing to
-remove (157 symbols) it is unchanged in kind (44.8 % to 56.6 %: only strings and comments left the code list). The
-first run lost 5 Jedi-proven lines (a function-local `from m import name` that was treated as a shadow of the module
-symbol); that case is fixed and covered by a test, and the figures above are from the re-run. Latency is the cost of
-re-reading and parsing the candidate files from disk (so results reflect edits made after indexing); parses are cached by
-content hash. Without `root`, or for files that do not parse, the previous chunk-regex path is used and the output says
-so in `syntax_analysis`.
+Where the filter acted (20 symbols) precision went from 5.0 % to 28.1 % micro; where it had nothing to remove (160
+symbols) it went from 44.7 % to 56.8 % (only strings and comments left the code list). Latency is the cost of
+re-reading and parsing the candidate files from disk (so results reflect edits made after indexing). Without `root`,
+or for files that do not parse, the previous chunk-regex path is used and the output says so in `syntax_analysis`.
+
+Three defects of earlier versions of this work were found by review or measurement and fixed:
+
+* The first run lost 5 Jedi-proven lines (a function-local `from m import name` treated as a shadow of the module
+  symbol); fixed and covered by a test.
+* An attribute rule dropped `x.name` when the receiver looked unrelated and the files declared no member `name`. It lost
+  no Jedi-proven line on these corpora, but a reproduced counter-example shows the hazard: with `a.py` defining
+  `target` and `b.py` containing `import a as mod`, `alias = mod`, `alias.target()`, the call was dropped although it
+  is a real reference (parameter receivers, returned modules and `importlib` results behave the same). The previous
+  lexical search kept all of them. Without type inference that cannot be told apart safely, so the rule was removed:
+  precision fell from 53.1 % to 50.7 % and recall stayed 100 %. `tests/test_pyrefs.py` pins the alias case.
+* The analysis cache judged freshness from size and mtime but reused the stored content hash: a same-size edit with a
+  restored mtime was served the old analysis against the new text (`bar()` shown as a call of `foo`). The hash of the bytes
+  actually read now decides; `test_a_same_size_edit_with_a_restored_mtime_is_not_served_a_stale_analysis`.
 
 ## 12. Warm vs per-request language server (`code.lsp_idle_s`)
 
 `python benchmarks\run_benchmarks.py --only lsp-warm` (`benchmarks/lsp_warm.py`). python-lsp-server 1.15.0 / Jedi 0.20.1,
 Python 3.12 on Windows. For two corpora (this repository and the installed `_pytest`), 12 hash-ordered symbols each with
 exactly one indexed Python definition (and at least 3 lexical matches) are resolved position-less through the index,
-once with `lsp_idle_s = 0` (the previous behaviour: a new server process for every request) and once with a warm session
-(`lsp_idle_s = 300`).
+once with `lsp_idle_s = 0` (a new server process for every request) and once with a warm session (`lsp_idle_s = 300`).
+Results are from the final code, which clears Jedi's parse cache on every request (see below).
 
 | | this repo (12 symbols) | `_pytest` (12 symbols) |
 | --- | --- | --- |
-| per-request median / p90 / max | 987 / 1,577 / 3,518 ms | 1,094 / 2,174 / 2,646 ms |
-| warm, first request | 832 ms | 968 ms |
-| warm, later requests median / p90 / max | 148 / 307 / 1,601 ms | 111 / 523 / 574 ms |
+| per-request median / p90 / max | 1,046 / 1,559 / 3,560 ms | 1,080 / 2,168 / 2,805 ms |
+| warm, first request | 844 ms | 993 ms |
+| warm, later requests median / p90 / max | 263 / 839 / 2,323 ms | 336 / 1,104 / 1,478 ms |
 | identical result sets, warm vs per-request | 12 / 12 | 12 / 12 |
 | processes started: per-request / warm | 12 / 1 | 12 / 1 |
-| server resident memory after the first request / after all 12 | 52.8 / 113.0 MB | 57.3 / 100.0 MB |
+| server resident memory after the first request / after all 12 | 52.4 / 93.8 MB | 56.9 / 86.6 MB |
 | server lines vs syntax analysis | 36 vs 68 (server missed 0 that the syntax analysis found; syntax returned 32 more) | 74 vs 89 (0 missed; 15 more) |
 
-Reading: the warm session removes the process start and Jedi project load (about 0.85 s); later requests still cost
-0.1-0.5 s because Jedi resolves references over the project on each call (this is not a cache of results). Memory is
-whatever Jedi holds for the corpus: it is bounded in lifetime (idle expiry, 30 min age, at most 2 sessions) and was
-measured at about 100-113 MB here, not capped in size. The "syntax lines the server does not return" are the string,
-comment and unresolved-receiver lines that Section 11 types separately; the server is stricter by design. Staleness
-is covered by tests (`tests/test_lsp_sessions.py` with a stand-in server; `tests/test_lsp.py` with the real server:
-edits, new files and deletions between requests are observed) and by a probe in which one initialised pylsp saw all five
-on-disk changes made between requests. Timing is one run on one machine.
+Reading: the warm session removes the process start and Jedi project load (about 0.8 s); later requests still cost
+0.25-1 s because Jedi resolves references over the project on each call (this is not a cache of results). Memory is
+bounded in lifetime (idle expiry, 30 min age, at most 2 sessions) and measured at about 87-94 MB here, not capped in
+size. The "syntax lines the server does not return" are the string, comment and unresolved-receiver lines that
+Section 11 types separately; the server is stricter by design.
+
+**Staleness, reproduced and fixed.** parso (Jedi's parser) keeps parse trees in memory keyed by file mtime, so a warm
+server answered from a stale tree after an edit that kept size and mtime (rsync -t, copy with preserved times): with `a.py`
+defining `target` and `b.py` calling it, rewriting `b.py` to the same length with the call turned into a comment (mtime
+restored) still returned `b.py:4` from the warm server while a per-request server correctly returned only `a.py:1`.
+The server wrapper now clears the parse cache at the start of every request, so each request reads what is on disk;
+`tests/test_lsp.py::test_a_warm_server_is_not_served_a_stale_tree_after_an_edit_that_keeps_size_and_mtime` fails
+without the clear and passes with it. Cost: an earlier run without the clear measured later-request medians of 148
+ms (this repo) and 111 ms (`_pytest`); they are 263 and 336 ms now, still about 3-4x faster than a process per request.
+Warm sessions remain opt-in (`code.lsp` is off by default; `lsp_idle_s` applies only when it is on). One boundary is
+shared with the cold path and the whole index: the indexer treats a file with unchanged size and mtime as unchanged,
+so search chunks and the index epoch do not see such an edit until `index --force`.
 
 ## 13. `code_find_references` for JavaScript/TypeScript: lexical vs tree-sitter syntax analysis, scored against the TypeScript checker
 
@@ -398,39 +420,115 @@ the gateway, none written for the benchmark: the JavaScript of the npm CLI that 
 `@npmcli/arborist` 64, `semver` 50) and the TypeScript sources of rxjs 7.8.1 (`src`, 251 files). 60 hash-ordered symbols
 per corpus (indexed JS/TS definition names of length >= 4 that the old lexical search matched on at least 3 lines), 240
 in total (180 JS, 60 TS), 31 of them names defined in more than one place. Ground truth is the TypeScript language
-service `findReferences` at **every definition of the name that the gateway's own index holds** (so a local variable
-that merely reuses the name is not part of the truth), scored per `(path, line)`. The checker works on plain
-JavaScript only through inference, so precision is a lower bound for JS; the figure to read is recall (does a filter drop
-a line the checker proves is a reference?).
+service `findReferences` at **every definition of the name that the gateway's own index holds**, scored per
+`(path, line)`. The checker works on plain JavaScript only through inference, so precision is a lower bound for JS; the
+figure to read is recall.
 
 | | lexical (before) | syntax analysis, code lines | + typed string/comment lines |
 | --- | --- | --- | --- |
-| lines returned (240 symbols) | 6,058 | 2,925 | 5,189 |
+| lines returned (240 symbols) | 6,058 | 2,929 | 5,193 |
 | precision, micro | 23.2 % | 47.6 % | 27.1 % |
-| precision, macro (mean per symbol) | 63.2 % | 79.4 % | 64.0 % |
-| recall vs the checker, micro / macro | 100 % / 100 % | 98.9 % / 99.1 % | 99.9 % / 99.9 % |
-| true lines lost by the filters | n/a | 0 | 0 |
+| precision, macro (mean per symbol) | 63.2 % | 79.2 % | 63.9 % |
+| recall vs the checker, micro / macro | 100 % / 100 % | 99.0 % / 99.2 % | 100.0 % / 100.0 % |
 | JS only (180 symbols): precision micro / recall micro | 19.2 % / 100 % | 36.4 % / 100 % | 23.5 % / 100 % |
-| TS only (60 symbols): precision micro / recall micro | 34.3 % / 100 % | 93.4 % / 97.3 % | 35.6 % / 99.8 % |
-| median latency per query | 0.3-0.6 ms | 3.7-22.8 ms per corpus (parse cache warm across the run) | |
+| TS only (60 symbols): precision micro / recall micro | 34.3 % / 100 % | 93.4 % / 97.5 % | 35.6 % / 100 % |
+| median latency per query | 0.3-0.6 ms | 4.0-21.6 ms per corpus (parse cache warm across the run) | |
 
-"Code lines" are `definition`, `import`, `call`, `reference`; strings, template/JSX text, regex literals and comments are
-typed and ranked last. The 1.0 % of checker-proven lines that only the last column returns are references inside string
-literals or comments (JSDoc `@param`, `keyof`-style string keys); they are still returned, typed `string`/`comment`.
-Where the syntax filter acted (67 symbols) precision rose from 10.8 % to 26.0 % micro with nothing lost. The first
-version lost 3 checker-proven lines (`const { target } = this` and `{ error, complete }` shorthand properties read the
-property as well as binding a local); both are now handled and pinned by tests (`tests/test_jsrefs.py`). Without a
-grammar, for a file with syntax errors, a lone `\r` line break or a file over 600 kB, the chunk-regex path is used and
-`syntax_analysis` reports `js_files_regex_fallback`. This is name-based scope analysis, not type inference: same-named
-members of different classes are not distinguished, and a property whose receiver is not `this`, an imported module
-or a `module.exports`/`exports` object is dropped only when no class/interface/object member of that name is declared in
-the candidate files.
+Where every checker-proven line went (1,408 truth lines): **1,394 returned as code, 14 returned but typed as
+string/comment (JSDoc `@param`, `keyof`-style string keys), 0 dropped by the filter, 0 not returned at all.** "0 proven
+lines lost" is the filter statement (a line present unfiltered and absent filtered); the 1.0 % between the code-only and
+all-lines recall is *classification* (the line is returned, typed `string`/`comment`), not omission. An earlier version
+had a genuine omission: `typeof TestScheduler.prototype.createTime` in rxjs returned `prototype` twice and never
+`createTime`, because tree-sitter-typescript's aliased `member_expression` inside a `type_query` answers
+`child_by_field_name("property")` with the wrong child; the analyzer now reads the field of each child, which makes
+all-lines recall 100.0 % (the old regex path had that line). Where the syntax filter acted (67 symbols) precision rose
+from 10.8 % to 25.9 % micro with nothing lost.
+
+Without a grammar, for a file with syntax errors, a lone `\r` line break or a file over 600 kB, the chunk-regex path
+is used and `syntax_analysis` reports `js_files_regex_fallback`. This is name-based scope analysis, not type inference:
+same-named members of different classes are not distinguished. Only object-literal keys and JSX attribute names (a
+purely syntactic property name; a shorthand `{ x }` also emits the variable read) are dropped when no class/interface/
+object member of that name is declared in the candidate files; **property accesses are never dropped**, for the reason
+shown in section 11. Earlier versions lost 3 checker-proven lines (`const { target } = this` and `{ error, complete }`
+shorthand properties read the property as well as binding a local); both are fixed and pinned by `tests/test_jsrefs.py`.
+
+## 14. Other measurements from the hardening pass
+
+Data: [`benchmarks/results/hardening-pass.json`](../benchmarks/results/hardening-pass.json) (conflicts, refs, js-refs,
+lsp-warm, packages-secondary, memory-http). One machine, one run.
+
+**Regex symbol extraction vs real parsers** (`benchmarks/treesitter_symbol_eval.py --lang L --corpus DIR`, tree-sitter
+grammars as oracle; for Java the JDK compiler tree API and for Go `go/parser`, run in containers on public source
+corpora). Recall is the share of oracle declarations the regex extractor finds, "extras" are names the extractor
+reports that the oracle does not. Before = `dfccc5f`.
+
+| Language | Recall before -> after | Extras before -> after | Note |
+|---|---|---|---|
+| Java | 0.474 -> 1.000 | -> 0 | 41,591 declarations; comments, strings, generics, annotations, constructors |
+| Go | 0.990 -> 1.000 | 390 -> 0 | 51,718 declarations |
+| Scala | 0.763 -> 0.998 | 147 -> 0 | |
+| Kotlin | 0.789 -> 0.996 | | oracle unreliable on `annotation class` |
+| Swift | 0.732 -> 1.000 | | |
+| Dart | 0.693 -> 0.963 | | |
+| C# | 0.859 -> 0.9996 | 241 -> 4 | |
+| C | 0.882 -> 1.000 | | thin oracle (51 declarations) |
+| C++ | 0.336 -> 0.494 | | thin oracle; gtest `TEST(...)` macros are a boundary |
+| Ruby | 0.990 -> 0.999 | 5,407 -> 10 | heredoc bodies masked; `class << x`, `{ def foo; end }`, `module ::Foo` remain |
+| Rust, PHP, Lua, Shell | 0.968, 1.000, 1.000, 0.985 | | measured, unchanged |
+
+The change is `code/lexmask.py` (comments, strings, heredocs masked before the patterns run), `code/jvm_members.py` and
+per-language pattern fixes in `code/symbols.py`; `tests/test_symbol_patterns.py` pins one small case per language. No new
+grammar dependency was added: where a grammar would be the only way to improve a language, that is recorded as a boundary.
+
+**Compact vs fill, with secondary evidence** (`--only packages-secondary`, `benchmarks/secondary_eval.py`). 18 tasks
+with the original primary-file labels plus hand-labelled secondary evidence: 28 callers, 20 tests, 20 docs files.
+"secondary" is the share of those files whose content is in the package.
+
+| Budget | fill: tokens / secondary | compact: tokens / secondary | primary (both) |
+|---|---|---|---|
+| 2,000 | 1,766 / 0.392 | 1,757 / 0.410 | 0.861 |
+| 4,000 | 3,576 / 0.638 | 3,365 / 0.574 | 0.917 |
+| 8,000 | 6,508 / 0.744 | 4,967 / 0.664 | 0.944 |
+
+At 4,000 and 8,000 tokens compact saves 6 % and 24 % of the tokens and loses 0.064 and 0.080 of the secondary files,
+so `fill` stays the default; compact is useful when tokens matter more than callers/tests/docs coverage. Labels were
+written by the implementer.
+
+**Real HTTP embedding provider** (`--only memory-http`, `CG_BENCH_OLLAMA_MODEL`). `OpenAICompatibleProvider` against a
+local Ollama on `http://127.0.0.1:11434/v1` serving real models on the 81-memory set (30 paraphrase targets):
+
+| Model | semantic recall@1 | recall@10 |
+|---|---|---|
+| nomic-embed-text | 0.700 | 0.967 |
+| all-minilm | 0.633 | 0.700 |
+
+(hashing: 0.00 on paraphrases.) Hybrid scoring is worse than pure semantic with both neural models (the lexical term
+dilutes it); changing the weighting is out of scope here. Only the two public model weights were downloaded; no
+project content left the machine.
+
+**Vector backends and an approximate index** (real all-minilm vectors over loopback; the harness
+`vector_index_eval.py` survives only on the side branch). Exact scan per query: Windows 45,582 vectors, Python 375 ms vs sqlite-vec 282 ms;
+10,000 vectors 73 vs 52 ms; WSL2 Linux 8,714 vectors 132 vs 15.6 ms. An inverted-file (IVF) index with 25 % of the
+cells probed reached recall@10 0.968 at 184 ms (45,582 vectors; 108 s to build) and 0.951 at 25 ms (10,000 vectors), but on
+Linux the exact sqlite-vec scan (15.6 ms) beat it (27.2 ms) and with hashing vectors recall was only 0.48-0.78. It needed
+four settings and about 400 lines for a latency win that exists only against the pure-Python backend at tens of
+thousands of vectors, so it was removed. The cheap part was kept: the pure-Python exact scan now uses `math.sumprod`
+(1.66x faster, identical top-10 and scores). Both backends still scan every eligible vector.
+
+**MCP SDK range.** The whole suite including the real stdio subprocess test passes on `mcp` 2.0.0, 2.0.1, 2.1.1, 2.2.0
+and 2.3.0 (a throwaway virtual environment per release). `mcp` 1.30.0 cannot run the suite (different client API), so 1.x
+is unsupported. `pyproject.toml` now declares `mcp>=2.0,<3` (it was `>=2.3`). Releases after 2.3.0 were not available.
+
+**Output tokens.** `CreateMessageResult` in mcp 2.3.0 has no usage field, so a server cannot observe model output tokens;
+this is a protocol boundary, not a missing feature.
 
 ## Known limits of these benchmarks
 
 * One machine, one run per figure; no confidence intervals. Differences of a few percent are noise.
 * The self corpus is a moving target (74-76 files across sections) and tasks were labelled by the implementer.
-* Hand-labelled retrieval sets are small (18 tasks, 27 queries, 30 memory facts).
+* Hand-labelled retrieval sets are small (18 tasks, 27 queries, 30 memory facts, 80 conflict pairs, 68 secondary files).
+* Reference oracles (Jedi, the TypeScript checker) are imperfect, so precision is a lower bound; the symbol oracles for
+  Kotlin, C and C++ are thin or unreliable; Linux numbers come from a WSL2 virtual machine.
 * No comparison against other tools or against an LLM actually answering with/without the package: answer quality is
   **not** measured, only package size, gold-file presence and budget compliance.
 * Estimated token counts only; no provider billing data was used.

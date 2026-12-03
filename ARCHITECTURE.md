@@ -42,7 +42,7 @@ MCP client (coordinator)
 | Project Memory | `memory/` | L0 working, L1 project, L2 historical, L3 raw sources (the indexed files themselves); versions, links, conflicts, tasks |
 | Semantic Search | `embeddings/` | `EmbeddingProvider` interface; default `HashingEmbedder`; exact cosine via Python or optional `sqlite-vec` |
 | Lexical Search | `retrieval/lexical.py`, `storage/migrations.py` | FTS5 `porter unicode61` with an extra identifier-split `terms` column |
-| Code Intelligence | `code/` | Python `ast`, optional tree-sitter JS/JSX/TS/TSX, regex fallback, lexical references with Python (`pyrefs`) and JS/TS (`jsrefs`) syntax analysis or optional warm local pylsp (Python), import graph, git diff awareness |
+| Code Intelligence | `code/` | Python `ast`, optional tree-sitter JS/JSX/TS/TSX, comment/string-masked regex symbols for other languages, lexical references with Python (`pyrefs`) and JS/TS (`jsrefs`) syntax analysis or optional warm local pylsp (Python), import graph, git diff awareness |
 | Context Assembly | `assembly/engine.py`, `assembly/profiles.py`, `assembly/render.py` | The core: gather → filter → allocate → place → verify on the rendered text |
 | Token Budget Manager | `tokens/counter.py` + budget logic in `assembly/engine.py` | per-category allocation with rollover, 10 % headroom, `over_budget` status instead of silent truncation |
 | Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact copies, copies differing only in line endings or outer whitespace, Python token-identical code, and previously delivered hashes; case, indentation and literal whitespace are significant, and similarity alone never discards anything |
@@ -61,7 +61,7 @@ src/context_gateway/
   embeddings/  base.py hashing.py providers.py service.py vectors.py
   assembly/    engine.py profiles.py dedup.py receipts.py render.py
   memory/      engine.py conflicts.py source.py types.py
-  code/        symbols.py tree_symbols.py pyrefs.py jsrefs.py deps.py git.py intel.py lsp.py pylsp_runner.py source.py
+  code/        symbols.py lexmask.py jvm_members.py tree_symbols.py pyrefs.py jsrefs.py deps.py git.py intel.py lsp.py pylsp_runner.py source.py
   security/    paths.py secrets.py untrusted.py
   storage/     db.py migrations.py scope.py backup.py
   tokens/      counter.py
@@ -94,9 +94,7 @@ Many projects live in the same file; **every row carries `project_id`**.
   backup-API transaction; a failure before that leaves the live database unchanged. `--remap ID=PATH` (opt-in,
   validated by `PathGuard.validate_root`, never inside the data directory) moves a project and deletes its
   file-derived rows (sources, chunks, `chunks_fts`, symbols, deps, chunk vectors, embedding cache) so nothing from the
-  old root is served before `index`; memories, tasks, state, receipts and analytics stay. `--reindex` (needs
-  `--remap`) then runs the normal incremental index for exactly those remapped projects after the restore has
-  committed; a failed rebuild is reported per project (exit 1) and the restore stays. Every restored project's
+  old root is served before `index`; memories, tasks, state, receipts and analytics stay. Every restored project's
   `data_version` is set above both the backup's and the live database's value. Missing roots that were not remapped
   are reported as `stale_roots`. Restore must be done with the server stopped.
 * Timestamps are REAL epoch seconds internally and ISO-8601 at API boundaries.
@@ -169,7 +167,8 @@ context assembly uses (`context_search` itself returns indexed sources only).
   An unavailable provider degrades to lexical-only with a warning (scenario 17).
 * **Vector backend**: both implementations share the scoped float32 `vectors` table and write path. The default
   caches decoded vectors in Python. `sqlite-vec` calls `vec_distance_cosine` in SQL after restricting project,
-  owner type, model, dimension and optional owner IDs, before top-k. No `vec0` tables or ANN index are created.
+  owner type, model, dimension and optional owner IDs, before top-k. Both scan every eligible vector (the Python
+  scan uses `math.sumprod`); no `vec0` tables or ANN index are created (an IVF index was measured and removed).
 * **Language intelligence**: `code/tree_symbols.py` walks packaged tree-sitter syntax trees for JS/JSX and TS/TSX.
   File scanning, exclusions, generated-file checks and size limits apply before parsing. Errors from syntax
   recovery are recorded on the source.
@@ -177,7 +176,8 @@ context assembly uses (`context_search` itself returns indexed sources only).
   protocol. `PylspAdapter` (`code.lsp: pylsp`, `lsp` extra) starts `code/pylsp_runner.py` with the
   gateway's interpreter in isolated mode (`-I`), a gateway-owned working directory and a scrubbed environment
   (`VIRTUAL_ENV`, `CONDA_PREFIX`, `PYTHON*` removed). The runner registers only pylsp's built-in Jedi
-  references/definition plugins, never imports third-party pylsp entry points, keeps parso trees in memory, and
+  references/definition plugins, never imports third-party pylsp entry points, keeps parso trees in memory (cleared on every `didOpen`, because parso
+  trusts file mtimes and would otherwise serve a stale tree after a same-mtime rewrite), and
   refuses to initialize if any other plugin is registered; the client sends `configurationSources: []`.
   `CodeIntel.find_references` validates the requested position against an indexed source, then keeps only returned
   locations that resolve under the project root and are indexed sources, applies `path_prefix`/`include_tests`,

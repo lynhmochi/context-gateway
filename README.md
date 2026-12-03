@@ -49,7 +49,7 @@ context-gateway stats                                  # index + usage statistic
 context-gateway doctor                                 # tokenizer, database, embedding provider, versions
 ```
 
-Other commands: `usage`, `project list|grants|grant|revoke`, `backup [dest]`, `restore FILE --yes [--remap ID=PATH [--reindex]]`,
+Other commands: `usage`, `project list|grants|grant|revoke`, `backup [dest]`, `restore FILE --yes [--remap ID=PATH]`,
 `serve`.
 Global flags: `--workspace DIR`, `--config FILE`, `--json`, `-v`. `context-gateway <command> --help` has the details.
 
@@ -162,11 +162,13 @@ typos fail loudly.
   (numbers in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). Use a neural provider for real paraphrase recall.
 * `sentence-transformers` (extra) ran locally with pretrained `all-MiniLM-L6-v2`: semantic recall@10 was 0.70
   on 30 paraphrases, versus 0.00 with hashing. Set `embedding.provider: sentence-transformers` and, for offline
-  inference, `embedding.model` to a local model directory. The OpenAI-compatible provider was tested against a
-  local fake HTTP server, not a live vendor endpoint.
+  inference, `embedding.model` to a local model directory. The OpenAI-compatible provider was exercised over loopback
+  against a local Ollama server (no vendor endpoint, no credentials): `nomic-embed-text` reached recall@10 0.967 and
+  `all-minilm` 0.70 on the same 30 paraphrases ([docs/BENCHMARKS.md](docs/BENCHMARKS.md) section 14). Two models on one
+  small corpus say little about others; measure your own model.
 * If a provider is unavailable the gateway falls back to lexical-only retrieval with an explicit warning and retries
   later; indexing never fails because of embeddings.
-* Default vector search uses brute-force Python cosine. With the `sqlite-vec` extra, set
+* Default vector search uses brute-force Python cosine (`math.sumprod`). With the `sqlite-vec` extra, set
   `embedding.vector_backend: sqlite-vec` for a native **exact scan**, not ANN. Both read the same vectors: no
   re-embedding or DB migration is needed. If SQLite cannot load the packaged extension, `doctor` reports the
   fallback to brute force.
@@ -185,10 +187,13 @@ caching.
 `code_find_references` is **lexical** by default: a word-boundary match over indexed chunks that cannot tell two
 same-named symbols apart. On top of that, Python files (stdlib parser) and, with the `tree-sitter` extra, JavaScript/
 TypeScript files are parsed: each match is typed (definition, import, call, reference, string, comment), strings and
-comments rank last, and parameters, keyword arguments, import-path components, shadowing locals and attributes/object
-keys of unrelated objects are dropped (counted in `filtered`; `include_unrelated: true` keeps them). Scored against
-Jedi (180 Python symbols) and the TypeScript checker (240 JS/TS symbols) the filter raised micro precision from 23 % to
-53 % (Python) and from 23 % to 48 % (JS/TS) with 0 proven references lost
+comments rank last, and parameters, keyword arguments, import-path components, shadowing locals and object-literal
+keys / JSX attribute names are dropped (counted in `filtered`; `include_unrelated: true` keeps them). Attribute accesses
+(`x.name`) are never dropped: without type inference an aliased module or a returned object cannot be told from an
+unrelated one. Scored against Jedi (180 Python symbols) and the TypeScript checker (240 JS/TS symbols) the typed
+code lines raised micro precision from 23 % to 51 % (Python) and from 23 % to 48 % (JS/TS); recall against Jedi
+stayed 100 % and against the TypeScript checker was 99.0 % for code lines and 100 % counting the 14 proven lines
+that are typed `string`/`comment` (no proven line is removed by the filter)
 ([docs/BENCHMARKS.md](docs/BENCHMARKS.md) sections 11 and 13). It is name-based scope analysis, not type inference:
 same-named members of different classes are still not distinguished, and a file that does not parse (or has no
 grammar, or is over 600 kB for JS/TS) goes through the chunk-regex path, which `syntax_analysis` reports. Other
@@ -203,17 +208,16 @@ one indexed Python definition is resolved from that definition (`position_source
 `lsp_fallback_reason`). Unlike the lexical result, the server's result contains semantic references only (no
 string/comment mentions).
 
-The server stays warm between requests (`code.lsp_idle_s`, default 120 s; `0` = one process per request as before).
-A session is keyed by project root and restarted when the indexed Python files change (count / newest
-`indexed_at` / total size), after 30 min, on failure (one retry), or when idle; at most 2 sessions exist, requests
-on a session are serialised, and each request sends the file's current text (`didOpen`/`didClose`) while Jedi
-re-checks mtimes of other files itself. On 24 symbols of two corpora (this repository and `_pytest`) the warm result
-was identical to the per-request result 24/24 times, median latency fell from 0.99-1.09 s to 0.11-0.15 s, and the
-server's resident memory was 53-57 MB after the first request and 100-113 MB after all of them
-([docs/BENCHMARKS.md](docs/BENCHMARKS.md) section 12). A rewrite that keeps the same mtime on a coarse-timestamp
-filesystem inside the idle window can be served stale until the next index change, idle expiry or restart. If the
-server is missing, fails, times out or the file is not Python, the result is lexical and `lsp_fallback_reason` says
-why.
+The server stays warm between requests (`code.lsp_idle_s`, default 120 s; `0` = one process per request). A session
+is keyed by project root and restarted when the indexed Python files change (count / newest `indexed_at` / total size),
+after 30 min, on failure (one retry), or when idle; at most 2 sessions exist and requests on a session are serialised.
+Every request starts from what is on disk: the gateway sends the file's current text and clears Jedi's in-memory parse
+cache first (it is keyed by mtime and was reproducibly stale after an edit that kept size and mtime). On 24 symbols of
+two corpora (this repository and `_pytest`) the warm result was identical to the per-request result 24/24 times,
+median latency fell from 1.05-1.08 s to 0.26-0.34 s, and the server's resident memory was 52-57 MB after the first
+request and 87-94 MB after all of them ([docs/BENCHMARKS.md](docs/BENCHMARKS.md) section 12). Results are not cached
+across requests. If the server is missing, fails, times out or the file is not Python, the result is lexical and
+`lsp_fallback_reason` says why.
 
 Trust boundary: the gateway starts the server itself (`<its python> -I -m context_gateway.code.pylsp_runner`, from
 its own data directory); no command, plugin, virtualenv, or linter/formatter config from the repository is used. Only
@@ -233,37 +237,46 @@ versioned migrations; `context-gateway backup` / `restore` (restore with the ser
 
 ## What is not implemented / known weaknesses
 
-* References are lexical unless the optional local language server is enabled, and that covers Python only, needs a
-  position, and spawns one server per request (no persistent server or cross-request cache). Python symbols use
-  `ast`; JS/TS can use the optional tree-sitter grammars. Without them, and for other supported code languages,
-  extraction uses regex.
-* Both vector backends still scan candidate vectors. Default hashing has no synonym knowledge; the local MiniLM
-  result above is one model and one small corpus, not evidence about other models or HTTP providers.
-* Conflict detection between memories is a lexical heuristic: it can miss paraphrased contradictions and flag benign
-  differences. Opposite numeric bounds in otherwise identical rules can now be flagged.
-* Dedup drops only certain copies: same bytes, line endings/outer whitespace, or an identical token stream for
-  `language="python"` or a brace language (javascript, typescript, java, go, rust, c, cpp, csharp, kotlin) where only
-  spacing, indentation and blank lines differ (case, numbers, literals, comments and every line break are compared
-  exactly; anything the lexer is unsure about, such as JSX or nested templates, is kept). Prose, markdown, YAML and
-  languages without a lexer are compared as plain text, so reformatted prose is kept and flagged: whitespace can carry
-  meaning there and no collapsing rule was found that is safe. Benchmark: Python 7.6k-9.4k more tokens than the old
-  folding rule; JavaScript 98 % of 3,255 layout-only variants dropped with 0 false drops against an independent parser
-  (acorn) on 150 real files, but only JavaScript has that parser check.
-* Condensation is extractive, not LLM-written. The default `fill` strategy uses most of the budget (benchmark mean
-  0.90-0.99 of usable). The opt-in `compact` strategy stops when evidence runs out or repeats (8k: 6,509 -> 4,700
-  mean tokens; 4k: 3,556 -> 3,342) with unchanged file-level gold recall, but that benchmark cannot show whether the
-  left-out secondary context (callers, docs, tests) mattered, so `fill` stays the default. Neither strategy proves the
-  task has enough evidence; `assembly.min_relevance` is a plain score floor.
-* stdio transport only; no authentication (the server trusts its local client). Tested only with `mcp` 2.3.x.
-* The query cache is per process (a measured cross-process cache could save only 36 ms of a 1.14 s one-shot CLI
-  search, so none exists); the file watcher's index-run count for a burst depends on timing (a 200-file burst took
-  1 run; a single write is searchable after about 0.45 s at the 0.3 s debounce); the suite also passes on Linux
-  (container, non-root) including the symlink-escape test, while Windows covers junctions only because creating
-  symlinks needs a privilege; macOS was not run. A backup restored on another machine keeps its recorded roots and
-  reports missing ones as `stale_roots`; moving a project needs an explicit `--remap ID=PATH`, which clears its file index until you run
-  `index` (memories are kept) or pass `--reindex` to rebuild exactly the remapped projects in the same command.
-  Nothing is relocated or guessed automatically.
-* Model output tokens cannot be observed by an MCP server; only client-reported figures are accepted.
+Each item says what was checked in the last hardening pass and why the remainder stays
+(details and numbers: [PROJECT_STATE.md](PROJECT_STATE.md) ledger, [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+
+* **References and symbols.** Only Python (stdlib `ast`) and, with the `tree-sitter` extra, JavaScript/TypeScript get
+  syntax-level reference classification; every other supported language stays lexical (word match), and symbol
+  extraction for those languages is regex over comment/string-masked source (checked against real parsers for ten
+  languages; remaining misses include C++ macro-declared tests, Ruby `class << x`, Kotlin/Dart corner cases). No
+  type inference: same-named members of different classes are not distinguished. The optional language server is
+  Python-only because the gateway starts only a server it ships and can sandbox (other servers need toolchains it does
+  not install, and a repository-selected server would widen the trust boundary). With it, a bare symbol with one
+  indexed definition needs no position, and a warm session is opt-in; an ambiguous name still falls back to lexical.
+* **Vector search** still scans every eligible vector (exact). An approximate index was built and measured, then
+  removed: it only beat the exact scan against the pure-Python backend at tens of thousands of vectors, lost to
+  sqlite-vec on Linux, and its recall depended on the embedding. Default hashing has no synonym knowledge. Real models
+  were measured over loopback only (two models, 81 memories); no vendor endpoint was tested.
+* **Memory conflicts** are a lexical heuristic: it misses paraphrased contradictions and flags some benign scope
+  differences (5 of 34 benign pairs on the implementer's 80-pair fixture; precision 0.88, recall 0.80). Every finding
+  blocks `on_conflict="reject"`; there is no confidence tier. Not natural-language contradiction detection.
+* **Dedup** drops only identical bytes, line-ending/outer-whitespace variants and, for `language="python"`, an identical
+  token stream. Reformatted code in other languages, reformatted prose, and any case, number, literal or indentation
+  variant are kept and flagged `similar_but_different`. A layout-insensitive rule for brace languages was built (98 % of
+  3,255 same-AST JavaScript variants dropped, 0 AST-changing drops) and removed, because layout is observable at run
+  time (`Function.prototype.toString`, C# `CallerArgumentExpression`/`CallerLineNumber`, C `#x` and `__LINE__`, Rust
+  `line!`) and the observer can live outside the chunk. The token cost of that safety stays.
+* **Condensation** is extractive, not LLM-written. `fill` (default) uses most of the budget; opt-in `compact` saves 6 % /
+  24 % of tokens at 4k / 8k but returns 0.064 / 0.080 fewer of the labelled caller/test/doc files (18 tasks,
+  hand-labelled), so `fill` stays the default. Neither proves the task has enough evidence; `assembly.min_relevance` is a
+  plain score floor.
+* **Transport and SDK.** stdio only, no authentication (the server trusts its local client). The suite, including the
+  real stdio subprocess test, passes on `mcp` 2.0.0, 2.0.1, 2.1.1, 2.2.0 and 2.3.0 (declared range `>=2.0,<3`); 1.x is
+  unsupported and releases after 2.3.0 were not available to test.
+* **Operations.** The query cache is per process (a cross-process cache could save only 36 ms of a 1.14 s one-shot CLI
+  search, so none exists). The watcher is event-driven (watchdog) with a 0.3 s debounce: a single write is searchable after about
+  0.45 s and a 200-file burst took one index run. Windows covers junctions only (creating symlinks needs a privilege);
+  the suite also passes on Linux in a non-root container; macOS was not run. A file rewritten with the same size and
+  mtime is not re-indexed until `index --force`. A backup restored on another machine keeps its recorded roots and
+  reports missing ones as `stale_roots`; moving a project needs an explicit `--remap ID=PATH`, which clears its file
+  index until you run `index` (memories are kept). Nothing is relocated or guessed automatically.
+* **Output tokens** cannot be observed by an MCP server (`CreateMessageResult` has no usage field); only
+  client-reported figures are accepted.
 
 ## Development
 
