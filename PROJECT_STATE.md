@@ -81,6 +81,41 @@ Tools implemented: **26 / 26** (all names enumerated in SPEC §4; asserted by `t
 - stdio transport only, no authentication (trust boundary = the local process). `restore` requires the server stopped; on another machine it keeps recorded roots and reports missing ones as `stale_roots`; `restore --remap ID=PATH` is the explicit, validated way to move a project (its file index is cleared and must be rebuilt with `index`). Junction-escape protection is tested on Windows only. Watcher run counts are timing-dependent (polling).
 - Benchmarks: single machine, single run, small hand-labelled sets, moving "self" corpus; answer quality is not measured.
 
+## Weakness ledger (README "What is not implemented / known weaknesses")
+Loop: pick a member, implement with focused tests, measure on a corpus, update this table, re-read, repeat. Base: GitHub main `dfccc5f`; baseline suite 135 passed, 1 skipped. Dispositions: **IMPROVED** (bounded, measured), **VERIFIED** (already correct, checked), **RULED OUT** (measured, not worth it), **EXTERNAL** (needs authority/platform unavailable here), **BOUNDARY** (inherent / local-first). Each row ends with its acceptance criterion; the final column is filled in as work lands.
+
+| # | Member | Target | Acceptance criterion | Result |
+|---|---|---|---|---|
+| 1a | References lexical by default | IMPROVED | Python lexical refs classify tokens: precision vs Jedi ground truth on >=30 symbols rises, recall not lower | open |
+| 1b | LSP covers Python only | EXTERNAL/RULED OUT | other-language servers are absent here and repository-selected binaries must not be run; no adapter ships without a runnable server | open |
+| 1c | LSP needs a position | IMPROVED | `symbol` only resolves a unique definition from the index; ambiguity falls back with a reason | open |
+| 1d | One server per request, no cache | IMPROVED | warm per-project server, invalidated on file change, idle-expiring, closed on shutdown; measured request latency vs cold; stale-result test | open |
+| 1e | Python symbols use `ast` | VERIFIED | stdlib extraction never raises (existing benchmark) | open |
+| 1f | JS/TS tree-sitter optional | VERIFIED | grammars present -> structural; absent -> regex fallback (existing tests) | open |
+| 1g | Other languages regex | IMPROVED/RULED OUT per language | optional grammar per language only where a real-file corpus shows structural > regex symbol recall; else regex stays with evidence | open |
+| 2a | Vector backends scan every vector | IMPROVED | opt-in non-full-scan index: recall@10 >= 0.9 vs exact, project/owner/model isolation, invalidation, bounded memory; crossover N measured; default unchanged unless it wins | open |
+| 2b | Hashing lacks synonyms | BOUNDARY | stays; neural providers are the answer (2c/2d) | open |
+| 2c | One model / small corpus | IMPROVED | >=2 local models on the paraphrase set + a code-query set, or documented why not | open |
+| 2d | HTTP provider unverified | IMPROVED | real loopback HTTP server serving a real local model through `OpenAICompatibleProvider`; key isolates endpoints | open |
+| 3a | Misses paraphrased contradictions | BOUNDARY | not claimed solvable; labelled fixture reports recall honestly | open |
+| 3b | Flags benign differences | IMPROVED | adversarial labelled fixture (benign vs conflicting, formatting vs content): FP count lower, TP count not lower | open |
+| 3c | Opposite numeric bounds | VERIFIED | existing tests still pass | open |
+| 4a/4e | Only certain copies; case/indent/literal significant | VERIFIED | must never drop numeric/case/literal/indent variants (adversarial tests) | open |
+| 4c | Other languages kept | IMPROVED | brace-language token-stream equality for horizontal whitespace outside literals/comments; newlines stay significant | open |
+| 4b | Reformatted prose kept | IMPROVED/RULED OUT | only if a rule drops zero adversarial variants; else kept with evidence | open |
+| 4d | Token cost of conservative rule | IMPROVED | re-measure dedup benchmark; extra tokens vs old rule shrink without false drops | open |
+| 5a | Extractive, not LLM-written | BOUNDARY | LLM summarisation needs a model; gateway stays local and deterministic | open |
+| 5b | `fill` uses most of the budget | VERIFIED | benchmark numbers re-measured, default unchanged | open |
+| 5c | Compact measured on primary files only | IMPROVED | secondary labels (tests/callers/docs) added; fill vs compact secondary recall reported; default changes only if compact is not worse | open |
+| 5d | No sufficiency proof | BOUNDARY | `min_relevance` stays a score floor; not claimed solved | open |
+| 6a | stdio only, no auth | BOUNDARY | trust boundary is the local process; no network transport added | open |
+| 6b | Only mcp 2.3 tested | IMPROVED | stdio + server tests pass on every supported 2.x release; range declared accordingly; 1.x fallback result recorded | open |
+| 7a | Cache per process | IMPROVED/RULED OUT | measure cold CLI vs warm; cross-process cache added only if it beats cold by a clear margin | open |
+| 7b | Watcher timing-dependent | IMPROVED | injectable clock: coalescing, debounce, overflow, busy-retry tested deterministically | open |
+| 7c | Junction coverage Windows-only | IMPROVED/EXTERNAL | POSIX symlink escape tested on Linux (container) if feasible | open |
+| 7d | Restore needs explicit remap + reindex | IMPROVED | `restore --remap ID=PATH --reindex` rebuilds the remapped file index; still no auto-guessing | open |
+| 8 | Model output tokens unobservable | BOUNDARY | verified in the SDK types: no usage field reaches a server | open |
+
 ## How to run
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests -p no:cacheprovider        # full suite; optional integration tests skip without their extras/model
