@@ -4,7 +4,8 @@ Compact, living status of the Context Gateway MCP Server. Requirements: [docs/SP
 
 ## Objective
 Token-aware context management/retrieval MCP server for coordinator/subagent architectures (8 engines, 4 memory
-levels, 28 MCP tools). It manages **context only**, never agent lifecycle.
+levels, **26 MCP tools**: SPEC §4 enumerates 26 names; the task brief said "28", which is a miscount - no padding tools were added).
+It manages **context only**, never agent lifecycle.
 
 ## Architecture decisions (rationale)
 | Decision | Why |
@@ -33,6 +34,13 @@ levels, 28 MCP tools). It manages **context only**, never agent lifecycle.
 | Dedup (`assembly/dedup.py`): exact hash, normalized hash, near-duplicate (3-shingle Jaccard >= 0.88) collapsed ONLY if the critical signature (numbers + negations/modals) is identical; Jaccard >= 0.5 with a different signature is reported `similar_but_different` and both are kept | Never merge text that disagrees on a number/prohibition |
 | Receipts (`context_receipts`, `receipt_items`, `retrieval_log`, migration 3): each package records item ids, hashes, sources, token estimates; `previous_context_ids` accept package ids or item ids and suppress re-delivery; `context_diff` compares a package with the current index or another package | Scenarios 10, 12 |
 | Package text carries a SECURITY NOTE and every retrieved item sits in `<untrusted-data>` blocks; closing tags inside content are neutralised | Retrieved content is data, never instructions |
+| Memory (`memory/`, migration 4): tables `memories` (+`memory_versions`, `memory_links`, `memory_conflicts`, `tasks`, FTS `memories_fts`). L0 session / L1 project / L2 historical / L3 reference; ids `mem_*`; never physically deleted (archive / supersede only); every substantive edit writes a version row; optimistic concurrency via `expected_version` | Lifecycle + versioning (SPEC 3.1) |
+| Memory retrieval = a second `RetrievalEngine` source (`MemorySource`), opt-in through `kinds=["memory"]` so ordinary code search is never polluted; `memory_search` is the main route. Ranking adds a quality factor: epistemic status x confidence x importance x freshness (half-life), x0.5 if not active; stale memories are flagged | Explainable ranking |
+| Decisions/constraints/architecture memories are *protected*: substantive edits need `change_reason`, archive needs a reason; assembly never condenses them (`no_condense`), always carries accepted decisions with importance >= 0.8 (`MemoryAssemblyProvider`), and warns if one is only referenced/omitted | Standing decisions must survive budgeting |
+| Conflict detection (`memory/conflicts.py`) is a conservative lexical HEURISTIC: same topic (shared content terms) AND a concrete signal (negation flip, different numbers, antonym, different "use X" choice, reversal). It only flags (both stay active), `on_conflict=reject` refuses to store, resolve = supersede the loser, dismissed pairs are not re-flagged. Assembly warns when two included memories have an open conflict | Scenario 11; honest about being heuristic |
+| Rejected decisions become an L2 `lesson` (not a standing constraint); `supersedes=` marks the old decision superseded and links it | Avoids treating "we rejected X" as an instruction |
+| Memory secrets policy (`security.memory_secret_policy`: redact (default) / reject / allow) also applies to metadata, tasks and `project_update_state` | No credentials in persistent memory |
+| Tasks (`tasks` table, `project_update_state(task=...)`): a task that reaches `completed` auto-creates ONE L2 `task` memory (`source_type=task`, `source_id=task_id`) | Task history is searchable memory |
 
 ## Phase status
 | Phase | Status |
@@ -40,22 +48,24 @@ levels, 28 MCP tools). It manages **context only**, never agent lifecycle.
 | 1 Foundation (config, storage, projects, indexing, minimal server + CLI) | **done, verified** (see tests) |
 | 2 Retrieval + code intelligence | **done, verified** (47 tests total pass) |
 | 3 Context management (assembly, budgets, dedup, receipts) | **done, verified** (66 tests total pass) |
-| 4 Persistent memory | not started |
+| 4 Persistent memory | **done, verified** (86 tests total pass; `tests/test_memory.py` 19 tests + CLI memory test) |
 | 5 Analytics | not started |
 | 6 Hardening, docs, integration tests, benchmarks | not started |
 
-Tools implemented: 15 / 28 (project: `project_register`, `project_get_state`; context: `context_search`, `context_retrieve`, `context_assemble`, `context_diff`, `context_explain`, `context_deduplicate`; code: `code_search`, `code_symbol_lookup`, `code_find_references`, `code_related_files`, `code_repository_map`; tokens: `token_estimate`, `token_budget_check`). Scenarios with tests: 1, 2, 3, 4, 5, 8, 9, 10, 12, 13, 15, 16, 17, 18 (+ ProjectScope/path guard/cross-project grant tests). CLI: `init`, `index`, `search`, `assemble`, `serve`, `doctor`, `stats`.
+Tools implemented: 25 / 26 (project: `project_register`, `project_get_state`, `project_update_state`, `project_record_decision`, `project_task_history`; memory: `memory_search`, `memory_get`, `memory_create`, `memory_update`, `memory_archive`, `memory_link`, `memory_conflicts`; context: `context_search`, `context_retrieve`, `context_assemble`, `context_diff`, `context_explain`, `context_deduplicate`; code: `code_search`, `code_symbol_lookup`, `code_find_references`, `code_related_files`, `code_repository_map`; tokens: `token_estimate`, `token_budget_check`). Missing: `token_usage_report` (Phase 5). Scenarios with tests: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 (all 18 exist; final run counts in Phase 6). CLI: `init`, `index`, `search`, `assemble`, `serve`, `memory list|inspect|add`, `doctor`, `stats`.
 
 ## Known issues / tech debt
 - Default embedder cannot match synonyms (by design; scenario 4 synonym behaviour is tested with a fake concept embedder, the real hashing embedder is tested for morphology only). `sentence-transformers` provider is written but NOT verified against the real library; `sqlite-vec` backend and tree-sitter are not implemented (config keys exist only where noted in docs).
 - Reference finding is text-based (word boundary), not type-aware; LSP is an interface (`NullLspAdapter`) only.
 - Tested against `mcp` 2.3.0 only.
 - Condensed item text is extractive (signatures/first lines), not LLM-written. Per-source cap (default 3 chunks) means a huge budget does not pad the package with filler; token sizes are heuristic (+-25%) unless tiktoken's encoding is cached.
-- `context_deduplicate` accepts item ids for indexed chunks only; memory ids join in Phase 4.
+- `context_deduplicate` accepts item ids for indexed chunks and `mem_*` memories. `context_retrieve` is chunk-only (memories: `memory_get`).
+- Conflict detection is heuristic (lexical); it can miss paraphrased contradictions and flag benign number differences. Memory in `context_search` is opt-in (`kinds=["memory"]`).
+- `memories_fts` is global and filtered by `project_id` (like `chunks_fts`); FTS IDF is shared across projects (scores only).
 
 ## How to run
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests -q          # full suite
+.\.venv\Scripts\python.exe -m pytest tests -p no:cacheprovider        # full suite (pyproject already adds -q; a second -q hides the summary)
 .\.venv\Scripts\python.exe -m pytest tests\test_indexing.py -q
 .\.venv\Scripts\python.exe -m context_gateway.cli --help
 ```

@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
+from ..errors import InvalidInput
 from ..indexing.indexer import IndexReport
 from ..services import Services
-from .common import PID
+from .common import PID, parse_when
 from .runtime import gateway_tool
+
+
+class TaskPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task_id: str | None = Field(default=None, max_length=80, description="Existing task id to update; omit to create a task.")
+    title: str | None = Field(default=None, max_length=200)
+    status: Literal["planned", "in_progress", "completed", "failed", "abandoned"] | None = None
+    summary: str | None = Field(default=None, max_length=20_000)
+    outcome: str | None = Field(default=None, max_length=10_000)
+    memory_ids: list[str] | None = Field(default=None, max_length=100, description="Memories created/used by the task.")
+    files: list[str] | None = Field(default=None, max_length=100, description="Project-relative paths touched.")
+    agent: str | None = Field(default=None, max_length=80)
 
 
 def report_summary(r: IndexReport) -> dict[str, Any]:
@@ -66,5 +79,92 @@ def register(server: Any, svc: Services) -> None:
     def project_get_state(project_id: PID) -> dict[str, Any]:
         info = svc.projects.get(project_id)
         out: dict[str, Any] = {**info, **svc.projects.get_state(project_id), "index": svc.index_status(project_id)}
+        scope = svc.scope(project_id)
+        out["memory"] = svc.memory.counts(scope)
+        out["recent_tasks"] = svc.memory.recent_tasks(scope, 5)
         out["token_counting"] = svc.tokens.describe()
         return out
+
+    @gateway_tool(
+        server,
+        svc,
+        "project_update_state",
+        "Update the project state document (shallow merge; a null value deletes a key; replace=true overwrites it) "
+        "and/or log a task. Pass expected_version (from project_get_state) for optimistic concurrency. A completed task "
+        "with a summary/outcome is also stored as a level-2 historical memory. Secrets in the payload are handled "
+        "per the memory secret policy.",
+    )
+    def project_update_state(
+        project_id: PID,
+        state: Annotated[dict[str, Any] | None, Field(description="Keys to merge into the state document.")] = None,
+        task: Annotated[TaskPatch | None, Field(description="Create or update a task history entry.")] = None,
+        expected_version: Annotated[int | None, Field(ge=0, description="Fails with VERSION_CONFLICT if state_version differs.")] = None,
+        replace: Annotated[bool, Field(description="Replace the whole state instead of merging.")] = False,
+    ) -> dict[str, Any]:
+        if state is None and task is None:
+            raise InvalidInput("provide state and/or task")
+        out: dict[str, Any] = {"project_id": project_id}
+        warnings: list[str] = []
+        if state is not None:
+            clean, found = svc.memory.sanitize_payload(state)
+            if found:
+                warnings.append(f"{found} apparent secret(s) in the state patch were handled per policy ({svc.settings.security.memory_secret_policy})")
+            out.update(svc.projects.update_state(project_id, clean, expected_version=expected_version, replace=replace))
+        else:
+            out.update(svc.projects.get_state(project_id))
+        if task is not None:
+            out["task"] = svc.memory.upsert_task(
+                svc.scope(project_id), task_id=task.task_id, title=task.title, status=task.status, summary=task.summary,
+                outcome=task.outcome, memory_ids=task.memory_ids, files=task.files, agent=task.agent,
+            )
+        if warnings:
+            out["warnings"] = warnings
+        return out
+
+    @gateway_tool(
+        server,
+        svc,
+        "project_record_decision",
+        "Record an architectural/project decision as a protected level-1 memory with rationale, alternatives and "
+        "consequences. It is checked against existing decisions: a possible contradiction is flagged (or refused with "
+        "on_conflict='reject') and never overwrites anything; pass supersedes=<memory_id> to replace an earlier "
+        "decision deliberately (history is kept). Accepted decisions are automatically included in assembled context.",
+    )
+    def project_record_decision(
+        project_id: PID,
+        title: Annotated[str, Field(min_length=1, max_length=200)],
+        decision: Annotated[str, Field(min_length=1, max_length=20_000, description="What was decided, stated plainly.")],
+        rationale: Annotated[str | None, Field(max_length=20_000)] = None,
+        alternatives: Annotated[list[str] | None, Field(max_length=20, description="Options considered and why not.")] = None,
+        consequences: Annotated[str | None, Field(max_length=10_000)] = None,
+        status: Annotated[Literal["proposed", "accepted", "rejected"], Field(description="Lifecycle of the decision.")] = "accepted",
+        supersedes: Annotated[str | None, Field(max_length=80, description="Memory id of the decision this replaces.")] = None,
+        tags: Annotated[list[str] | None, Field(max_length=20)] = None,
+        decided_by: Annotated[str | None, Field(max_length=80, description="'user' for decisions the user made.")] = None,
+        epistemic_status: Literal["verified", "user_provided", "inferred", "hypothesis"] | None = None,
+        on_conflict: Annotated[Literal["flag", "reject", "ignore"], Field(description="Behaviour on a detected contradiction.")] = "flag",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        out = svc.memory.record_decision(
+            svc.scope(project_id), title=title, decision=decision, rationale=rationale, alternatives=alternatives,
+            consequences=consequences, status=status, supersedes=supersedes, tags=tags, decided_by=decided_by,
+            epistemic_status=epistemic_status, on_conflict=on_conflict, metadata=metadata,
+        )
+        return {"project_id": project_id, **out}
+
+    @gateway_tool(
+        server,
+        svc,
+        "project_task_history",
+        "List logged tasks (newest first): title, status, summary/outcome, files touched and linked memory ids. "
+        "Filter by status, text, or time. Use it to learn what previous agents already did.",
+    )
+    def project_task_history(
+        project_id: PID,
+        status: Annotated[Literal["planned", "in_progress", "completed", "failed", "abandoned"] | None, Field(description="Only this status.")] = None,
+        query: Annotated[str | None, Field(max_length=200, description="Substring match on title/summary/outcome.")] = None,
+        since: Annotated[str | None, Field(description="ISO date/time; only tasks updated after it.")] = None,
+        limit: Annotated[int, Field(ge=1, le=200)] = 20,
+    ) -> dict[str, Any]:
+        out = svc.memory.task_history(svc.scope(project_id), limit=limit, status=status, query=query, since=parse_when(since))
+        return {"project_id": project_id, **out}

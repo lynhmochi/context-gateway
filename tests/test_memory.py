@@ -1,0 +1,409 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from mcp import Client
+
+from context_gateway.assembly.engine import AssembleRequest
+from context_gateway.errors import (
+    AccessDenied,
+    ConflictDetected,
+    InvalidInput,
+    NotFound,
+    ProtectedMemory,
+    SecretRejected,
+    VersionConflict,
+)
+from context_gateway.retrieval.types import Filters
+from context_gateway.server.app import build_server
+from context_gateway.services import Services
+
+from .conftest import make_repo, make_settings
+
+AWS = "AKIAIOSFODNN7EXAMPLE"
+
+
+def mem_search(svc: Services, pid: str, query: str, **kw):
+    return svc.search(pid, query, filters=Filters(kinds={"memory"}, **kw))
+
+
+def ids(resp) -> list[str]:
+    return [c.item_id for c in resp.items]
+
+
+@pytest.fixture
+def scope(svc: Services, project: str):
+    return svc.scope(project)
+
+
+# ------------------------------------------------------------------------------------------ scenario 6
+def test_scenario_06_create_and_retrieve_persistent_memories(svc: Services, project: str, scope):
+    a = svc.memory.create(scope, title="Session signing", content="Sessions are signed with HMAC-SHA256 and expire after 30 minutes.",
+                          level=1, kind="architecture", tags=["auth", "sessions"], author="agent-1")["memory"]
+    b = svc.memory.create(scope, title="Retry lesson", content="Payment retries need exponential backoff; fixed delays caused thundering herds.",
+                          level=2, kind="lesson", epistemic_status="verified")["memory"]
+    assert a["memory_id"].startswith("mem_") and a["version"] == 1 and a["status"] == "active"
+    assert a["protected"] is True and b["protected"] is False  # architecture is protected by default, lessons are not
+
+    got = svc.memory.get(scope, a["memory_id"])
+    assert got["content"].startswith("Sessions are signed") and got["tags"] == ["auth", "sessions"]
+
+    hits = mem_search(svc, project, "how are sessions signed")
+    assert ids(hits)[0] == a["memory_id"]
+    top = hits.items[0]
+    assert top.kind == "memory" and top.extra["level"] == 1 and top.extra["memory_kind"] == "architecture"
+    assert "L1 architecture" in " ".join(top.reasons)
+
+    assert ids(mem_search(svc, project, "exponential backoff", levels=[2])) == [b["memory_id"]]
+    assert mem_search(svc, project, "exponential backoff", levels=[1]).items == []
+    assert ids(mem_search(svc, project, "sessions", tags=["auth"])) == [a["memory_id"]]
+    assert mem_search(svc, project, "sessions", memory_kinds=["lesson"]).items == []
+    # memories never appear in ordinary code/doc searches
+    assert all(c.kind != "memory" for c in svc.search(project, "sessions signed HMAC").items)
+
+
+def test_exact_duplicate_returns_existing_memory(svc: Services, scope):
+    one = svc.memory.create(scope, title="Cache policy", content="Cache entries live for five minutes.")
+    two = svc.memory.create(scope, title="Cache policy", content="Cache entries live for five minutes.")
+    assert two["deduplicated"] is True and two["memory"]["memory_id"] == one["memory"]["memory_id"]
+    assert svc.memory.counts(scope)["active"] == 1
+    three = svc.memory.create(scope, title="Cache policy", content="Cache entries live for five minutes.", dedupe=False)
+    assert three["created"] and svc.memory.counts(scope)["active"] == 2
+
+
+def test_validation_errors(svc: Services, scope):
+    with pytest.raises(InvalidInput):
+        svc.memory.create(scope, title="x", content="y", kind="nonsense")
+    with pytest.raises(InvalidInput):
+        svc.memory.create(scope, title="x", content="y", level=7)
+    with pytest.raises(InvalidInput):
+        svc.memory.create(scope, title="", content="y")
+    with pytest.raises(InvalidInput):
+        svc.memory.create(scope, title="x", content="  ")
+    with pytest.raises(NotFound):
+        svc.memory.get(scope, "mem_missing")
+
+
+# ------------------------------------------------------------------------------------------ scenario 7
+def test_scenario_07_restart_preserves_memories(tmp_path: Path, repo: Path):
+    s1 = Services(make_settings(tmp_path), tmp_path)
+    s1.projects.register(str(repo), project_id="proj-a")
+    s1.index("proj-a")
+    sc = s1.scope("proj-a")
+    made = s1.memory.create(sc, title="Storage choice", content="We store session data in SQLite with WAL journaling.",
+                            kind="decision", level=1, author="user")["memory"]
+    s1.memory.update(sc, made["memory_id"], content="We store session data in SQLite with WAL journaling and nightly backups.",
+                     change_reason="added backups")
+    s1.memory.upsert_task(sc, title="Add backups", status="completed", summary="Nightly backup job added.")
+    s1.close()
+
+    s2 = Services(make_settings(tmp_path), tmp_path)  # new process state, same database file
+    try:
+        sc2 = s2.scope("proj-a")
+        got = s2.memory.get(sc2, made["memory_id"], include_history=True)
+        assert got["version"] == 2 and "nightly backups" in got["content"]
+        assert [h["version"] for h in got["history"]] == [1, 2]
+        assert ids(mem_search(s2, "proj-a", "SQLite WAL backups"))[0] == made["memory_id"]  # FTS + vectors survive too
+        assert s2.memory.task_history(sc2)["tasks"][0]["title"] == "Add backups"
+        assert s2.memory.counts(sc2)["active"] == 2  # the decision and the auto-created task history memory
+    finally:
+        s2.close()
+
+
+# ------------------------------------------------------------------------------------------ versioning / protection
+def test_update_versions_history_and_optimistic_concurrency(svc: Services, scope):
+    m = svc.memory.create(scope, title="Build tool", content="Builds use make.", kind="convention")["memory"]
+    ref = m["memory_id"]
+    u = svc.memory.update(scope, ref, content="Builds use make and ninja.", metadata={"owner": "infra"}, expected_version=1)
+    assert u["memory"]["version"] == 2 and u["memory"]["metadata"] == {"owner": "infra"}
+    with pytest.raises(VersionConflict):
+        svc.memory.update(scope, ref, content="stale write", expected_version=1)
+    svc.memory.update(scope, ref, metadata={"owner": None})
+    assert svc.memory.get(scope, ref)["metadata"] == {}
+    old = svc.memory.get(scope, ref, version=1)
+    assert old["content"] == "Builds use make." and old["viewing_version"] == 1
+    # the search index follows the update
+    assert ids(mem_search(svc, scope.project_id, "ninja")) == [ref]
+    assert mem_search(svc, scope.project_id, "make ninja").items[0].content_hash == svc.memory.load_candidates(scope, [ref])[0].content_hash
+
+
+def test_protected_memories_need_a_reason_and_are_never_deleted(svc: Services, scope):
+    ref = svc.memory.record_decision(scope, title="Use SQLite", decision="Use SQLite for storage.")["memory"]["memory_id"]
+    with pytest.raises(ProtectedMemory):
+        svc.memory.update(scope, ref, content="Use Postgres for storage.")
+    with pytest.raises(ProtectedMemory):
+        svc.memory.archive(scope, ref)
+    svc.memory.update(scope, ref, tags=["storage"])  # non-substantive edits are fine
+    svc.memory.archive(scope, ref, reason="obsolete after migration")
+    assert svc.memory.get(scope, ref)["status"] == "archived"
+    assert svc.memory.list(scope)["total"] == 0 and svc.memory.list(scope, status="archived")["total"] == 1
+    svc.memory.archive(scope, ref, restore=True)
+    assert svc.memory.get(scope, ref)["status"] == "active"
+
+
+def test_archive_excludes_from_search_but_keeps_history(svc: Services, project: str, scope):
+    ref = svc.memory.create(scope, title="Temp finding", content="The flaky test fails on Tuesdays.", level=2, kind="finding")["memory"]["memory_id"]
+    assert ids(mem_search(svc, project, "flaky test"))
+    svc.memory.archive(scope, ref, reason="fixed")
+    assert mem_search(svc, project, "flaky test").items == []
+    archived = mem_search(svc, project, "flaky test", include_archived=True)
+    assert ids(archived) == [ref] and archived.items[0].extra["status"] == "archived"
+    with pytest.raises(InvalidInput):
+        svc.memory.update(scope, ref, content="edit while archived")
+
+
+def test_links_and_supersede_relation(svc: Services, scope):
+    a = svc.memory.create(scope, title="Old API", content="The public API is versioned in the URL path.", kind="interface")["memory"]["memory_id"]
+    b = svc.memory.create(scope, title="Rate limit", content="API clients are limited to 100 requests per minute.", kind="constraint")["memory"]["memory_id"]
+    svc.memory.link(scope, b, a, "depends_on", note="limit applies per API version")
+    links = svc.memory.get(scope, a)["links"]
+    assert svc.memory.get(scope, a)["links"]["incoming"][0]["memory_id"] == b
+    svc.memory.link(scope, b, a, "depends_on", remove=True)
+    assert svc.memory.get(scope, a)["links"]["incoming"] == []
+    with pytest.raises(InvalidInput):
+        svc.memory.link(scope, a, a, "related_to")
+    with pytest.raises(InvalidInput):
+        svc.memory.link(scope, a, b, "likes")
+    with pytest.raises(NotFound):
+        svc.memory.link(scope, a, "mem_nope", "related_to")
+
+
+# ------------------------------------------------------------------------------------------ secrets
+def test_secrets_are_redacted_by_default(svc: Services, scope):
+    m = svc.memory.create(scope, title="Deploy notes", content=f"Use key {AWS} to deploy.", metadata={"note": f"also {AWS}"})
+    text = svc.memory.get(scope, m["memory"]["memory_id"])
+    assert AWS not in text["content"] and AWS not in str(text["metadata"]) and "REDACTED" in text["content"].upper()
+    assert any("secret" in w.lower() for w in m["warnings"]) or text.get("secrets_redacted_or_present")
+
+
+def test_secret_policy_reject(tmp_path: Path, repo: Path):
+    s = Services(make_settings(tmp_path, security={"memory_secret_policy": "reject"}), tmp_path)
+    try:
+        s.projects.register(str(repo), project_id="p")
+        sc = s.scope("p")
+        with pytest.raises(SecretRejected):
+            s.memory.create(sc, title="t", content=f"token {AWS}")
+        assert s.memory.counts(sc)["active"] == 0
+        with pytest.raises(SecretRejected):
+            s.memory.upsert_task(sc, title="Rotate", summary=f"old key {AWS}")
+    finally:
+        s.close()
+
+
+# ------------------------------------------------------------------------------------------ scenario 11
+def test_scenario_11_conflicting_architectural_decisions_are_detected(svc: Services, project: str, scope):
+    first = svc.memory.record_decision(
+        scope, title="Primary datastore", decision="We will use PostgreSQL as the primary datastore for sessions.",
+        rationale="Mature and relational.",
+    )
+    assert first["conflicts"] == []
+    a = first["memory"]["memory_id"]
+
+    second = svc.memory.record_decision(
+        scope, title="Datastore change", decision="We will not use PostgreSQL as the primary datastore; use SQLite for sessions instead.",
+    )
+    b = second["memory"]["memory_id"]
+    assert len(second["conflicts"]) == 1 and {second["conflicts"][0]["memory_a"], second["conflicts"][0]["memory_b"]} == {a, b}
+    assert any("conflict" in w.lower() for w in second["warnings"])
+    # nothing is overwritten: both decisions are intact and active
+    assert svc.memory.get(scope, a)["status"] == "active" and "PostgreSQL" in svc.memory.get(scope, a)["content"]
+    assert svc.memory.get(scope, b)["status"] == "active"
+    assert svc.memory.counts(scope)["open_conflicts"] == 1
+    assert len(svc.memory.get(scope, a)["open_conflicts"]) == 1
+
+    # assembly shows both and warns the coordinator instead of silently picking one
+    res = svc.assemble(project, AssembleRequest(task="which datastore do we use for sessions", budget=3000))
+    assert a in res.text and b in res.text
+    assert any("CONFLICT" in w and a in w and b in w for w in res.warnings)
+
+    # explicit resolution: keep one, the other is superseded (history preserved)
+    cid = svc.memory.list_conflicts(scope)[0]["conflict_id"]
+    out = svc.memory.resolve_conflict(scope, cid, action="resolve", resolution="SQLite chosen by the user", keep=b, by="user")
+    assert out["status"] == "resolved"
+    assert svc.memory.get(scope, a)["status"] == "superseded" and svc.memory.get(scope, b)["status"] == "active"
+    assert svc.memory.counts(scope)["open_conflicts"] == 0
+    res2 = svc.assemble(project, AssembleRequest(task="which datastore do we use for sessions", budget=3000))
+    assert a not in res2.text and not any("CONFLICT" in w for w in res2.warnings)
+
+
+def test_conflict_reject_mode_and_supersedes(svc: Services, scope):
+    old = svc.memory.record_decision(scope, title="Cache layer", decision="Use Redis as the cache layer.")["memory"]["memory_id"]
+    with pytest.raises(ConflictDetected) as ei:
+        svc.memory.record_decision(scope, title="No Redis", decision="Do not use Redis as the cache layer; use in-process caching.", on_conflict="reject")
+    assert ei.value.details["conflicts"]
+    assert svc.memory.counts(scope)["active_decisions"] == 1  # nothing stored
+    new = svc.memory.record_decision(
+        scope, title="In-process cache", decision="Do not use Redis as the cache layer; use in-process caching.", supersedes=old,
+    )
+    assert new["conflicts"] == [] or all(c["status"] != "open" for c in new["conflicts"])
+    assert svc.memory.get(scope, old)["status"] == "superseded"
+    assert svc.memory.get(scope, new["memory"]["memory_id"])["status"] == "active"
+    assert svc.memory.counts(scope)["open_conflicts"] == 0
+
+
+def test_dismissed_conflicts_stay_dismissed_and_unrelated_memories_do_not_conflict(svc: Services, scope):
+    svc.memory.create(scope, title="Timeout", content="HTTP requests time out after 30 seconds.", kind="constraint")
+    flagged = svc.memory.create(scope, title="Timeout v2", content="HTTP requests time out after 60 seconds.", kind="constraint")
+    assert len(flagged["conflicts"]) == 1
+    svc.memory.resolve_conflict(scope, flagged["conflicts"][0]["conflict_id"], action="dismiss", resolution="different services")
+    again = svc.memory.update(scope, flagged["memory"]["memory_id"], content="HTTP requests time out after 60 seconds for uploads.",
+                              change_reason="clarify scope")
+    assert again["conflicts"] == [] and svc.memory.counts(scope)["open_conflicts"] == 0
+    unrelated = svc.memory.create(scope, title="Logo colour", content="The brand logo uses a teal gradient on dark backgrounds.", kind="convention")
+    assert unrelated["conflicts"] == []
+    dry = svc.memory.check_conflicts(scope, "Timeout", "HTTP requests time out after 5 seconds.")
+    assert dry and svc.memory.counts(scope)["active"] == 3  # dry run wrote nothing
+
+
+# ------------------------------------------------------------------------------------------ scenario 14
+def test_scenario_14_no_cross_project_memory_leakage(svc: Services, project: str, tmp_path: Path):
+    other_root = make_repo(tmp_path / "other-repo")
+    svc.projects.register(str(other_root), project_id="proj-b")
+    svc.index("proj-b")
+    sa, sb = svc.scope(project), svc.scope("proj-b")
+    secret = svc.memory.record_decision(sa, title="Zebra protocol", decision="Quasar gateway handshakes use the zebra protocol.")["memory"]["memory_id"]
+    own = svc.memory.create(sb, title="B note", content="Project B logs to stdout.")["memory"]["memory_id"]
+
+    with pytest.raises(NotFound):
+        svc.memory.get(sb, secret)
+    with pytest.raises(NotFound):
+        svc.memory.update(sb, secret, content="hijack", change_reason="x")
+    with pytest.raises(NotFound):
+        svc.memory.archive(sb, secret, reason="x")
+    with pytest.raises(NotFound):
+        svc.memory.link(sb, own, secret, "related_to")
+    assert mem_search(svc, "proj-b", "zebra protocol quasar").items == []
+    assert svc.memory.list(sb, query="zebra")["total"] == 0 and svc.memory.counts(sb)["active"] == 1
+    assert svc.memory.load_candidates(sb, [secret]) == [] and svc.memory.task_history(sb)["total"] == 0
+    assert svc.receipts.lookup(sb, [secret]) == {}
+    leak = svc.assemble("proj-b", AssembleRequest(task="zebra protocol quasar gateway", budget=3000))
+    assert secret not in leak.text and "handshakes" not in leak.text and secret not in leak.receipt["item_ids"]
+    # near-identical text in both projects stays separate, and conflicts are per project
+    svc.memory.record_decision(sb, title="Zebra", decision="Quasar gateway handshakes do not use the zebra protocol.")
+    assert svc.memory.counts(sa)["open_conflicts"] == 0 and svc.memory.counts(sb)["open_conflicts"] == 0
+    # cross-project reads need an explicit grant
+    with pytest.raises(AccessDenied):
+        svc.search("proj-b", "zebra", filters=Filters(kinds={"memory"}), include_projects=[project])
+    svc.projects.grant(project, "proj-b")
+    hits = svc.search("proj-b", "zebra protocol", filters=Filters(kinds={"memory"}), include_projects=[project])
+    assert any(c.extra.get("project_id") == project for c in hits.items)
+
+
+# ------------------------------------------------------------------------------------------ assembly integration
+def test_assembly_includes_decisions_uncondensed_and_marks_receipts(svc: Services, project: str, scope):
+    d = svc.memory.record_decision(
+        scope, title="Password hashing", decision="Passwords must be hashed with PBKDF2 using at least 100000 iterations.",
+        rationale="Compliance requirement.", decided_by="user",
+    )["memory"]["memory_id"]
+    svc.memory.create(scope, title="Billing retries lesson", content="Retries should back off exponentially.", level=2, kind="lesson")
+    res = svc.assemble(project, AssembleRequest(task="add a new login endpoint", budget=2500))
+    assert d in res.text and "100000 iterations" in res.text  # standing decision rides along, in full
+    assert d in res.receipt["item_ids"]
+    info = svc.receipts.lookup(scope, [d])[d].provenance()
+    assert info["source_type"] == "memory" and "project memory written by" in info["origin"] and info["memory_level"].startswith("L1")
+    # incremental delivery: the same decision is not re-sent
+    again = svc.assemble(project, AssembleRequest(task="add a new login endpoint", budget=2500, previous_context_ids=[res.package_id]))
+    assert d not in again.text or "already" in again.text.lower()
+    # tiny budget: decision is never condensed; it is either whole or reported
+    tight = svc.assemble(project, AssembleRequest(task="add a new login endpoint", budget=500))
+    if d in tight.text:
+        assert "100000 iterations" in tight.text
+    else:
+        assert any(d in w for w in tight.warnings) or any(o.get("item_id") == d for o in tight.omitted)
+
+
+def test_stale_memory_is_flagged_and_verification_resets_it(tmp_path: Path, repo: Path):
+    s = Services(make_settings(tmp_path, memory={"stale_after_days": {"0": 1, "1": 1, "2": 1, "3": 1}}), tmp_path)
+    try:
+        s.projects.register(str(repo), project_id="p")
+        sc = s.scope("p")
+        ref = s.memory.create(sc, title="Deploy target", content="Production runs on the blue cluster.", kind="fact")["memory"]["memory_id"]
+        s.db.execute("UPDATE memories SET updated_at = updated_at - 3*86400 WHERE ref = ?", (ref,))
+        assert s.memory.get(sc, ref)["stale"] is True
+        hit = mem_search(s, "p", "blue cluster").items[0]
+        assert hit.extra["stale"] is True and "stale" in " ".join(hit.reasons).lower()
+        s.memory.update(sc, ref, verify=True)
+        got = s.memory.get(sc, ref)
+        assert got["stale"] is False and got["last_verified_at"] is not None and got["version"] == 2
+    finally:
+        s.close()
+
+
+def test_epistemic_status_and_hypotheses_rank_below_verified(svc: Services, project: str, scope):
+    v = svc.memory.create(scope, title="Cache TTL", content="The cache time to live is five minutes in production.", epistemic_status="verified", kind="fact")["memory"]["memory_id"]
+    h = svc.memory.create(scope, title="Cache TTL guess", content="The cache time to live is perhaps five minutes in production.", epistemic_status="hypothesis", kind="hypothesis")["memory"]["memory_id"]
+    order = ids(mem_search(svc, project, "cache time to live production"))
+    assert order.index(v) < order.index(h)
+    only = mem_search(svc, project, "cache time to live", epistemic=["hypothesis"])
+    assert ids(only) == [h]
+
+
+# ------------------------------------------------------------------------------------------ tasks and state
+def test_task_history_and_auto_memory(svc: Services, project: str, scope):
+    t = svc.memory.upsert_task(scope, title="Fix login bug", status="in_progress", agent="agent-2", files=["app/auth.py"])
+    assert t["status"] == "in_progress" and "history_memory_id" not in t
+    done = svc.memory.upsert_task(scope, task_id=t["task_id"], status="completed", summary="Login failed on unknown users; now raises AuthError.", outcome="tests pass")
+    assert done["status"] == "completed" and done["files"] == ["app/auth.py"] and done["history_memory_id"].startswith("mem_")
+    again = svc.memory.upsert_task(scope, task_id=t["task_id"], summary="Updated summary")
+    assert "history_memory_id" not in again  # no duplicate history memory
+    hist = svc.memory.task_history(scope, status="completed", query="login")
+    assert hist["total"] == 1 and hist["tasks"][0]["task_id"] == t["task_id"]
+    m = svc.memory.get(scope, done["history_memory_id"])
+    assert m["level"] == 2 and m["kind"] == "task" and m["source_type"] == "task" and m["source_id"] == t["task_id"]
+    with pytest.raises(InvalidInput):
+        svc.memory.upsert_task(scope, title="x", status="bogus")
+    with pytest.raises(InvalidInput):
+        svc.memory.upsert_task(scope, task_id="task_unknown")
+
+
+# ------------------------------------------------------------------------------------------ MCP surface
+async def call(c: Client, name: str, args: dict) -> dict:
+    r = await c.call_tool(name, args)
+    assert not r.is_error, r.content
+    return r.structured_content
+
+
+async def test_memory_tools_over_mcp(svc: Services, project: str):
+    async with Client(build_server(svc)) as c:
+        names = {t.name for t in (await c.list_tools()).tools}
+        assert {"memory_search", "memory_get", "memory_create", "memory_update", "memory_archive", "memory_link",
+                "memory_conflicts", "project_update_state", "project_record_decision", "project_task_history"} <= names
+        created = await call(c, "memory_create", {"project_id": project, "title": "Token format", "kind": "interface",
+                                                  "content": "Session tokens are 64 hex characters.", "tags": ["auth"]})
+        ref = created["memory"]["memory_id"]
+        got = await call(c, "memory_get", {"project_id": project, "memory_id": ref})
+        assert "untrusted" in got["memory"]["content"].lower() and "64 hex characters" in got["memory"]["content"]
+        found = await call(c, "memory_search", {"project_id": project, "query": "session token format", "stage": "chunk"})
+        assert found["count"] == 1 and found["results"][0]["item_id"] == ref and "untrusted" in found["results"][0]["content"].lower()
+        upd = await call(c, "memory_update", {"project_id": project, "memory_id": ref, "content": "Session tokens are 64 hex characters (SHA-256 HMAC).", "expected_version": 1})
+        assert upd["memory"]["version"] == 2
+        r = await c.call_tool("memory_update", {"project_id": project, "memory_id": ref, "content": "x", "expected_version": 1})
+        assert r.is_error and "VERSION_CONFLICT" in r.content[0].text
+
+        dec = await call(c, "project_record_decision", {"project_id": project, "title": "Database", "decision": "Use SQLite for persistence.", "rationale": "Zero ops.", "decided_by": "user"})
+        assert dec["memory"]["kind"] == "decision" and dec["memory"]["protected"] and dec["memory"]["epistemic_status"] == "user_provided"
+        clash = await call(c, "project_record_decision", {"project_id": project, "title": "Database v2", "decision": "Do not use SQLite for persistence; use PostgreSQL."})
+        assert len(clash["conflicts"]) == 1
+        conf = await call(c, "memory_conflicts", {"project_id": project})
+        assert conf["count"] == 1
+        chk = await call(c, "memory_conflicts", {"project_id": project, "action": "check", "title": "DB", "content": "Never use SQLite for persistence."})
+        assert chk["count"] >= 1 and chk["stored"] is False
+        fixed = await call(c, "memory_conflicts", {"project_id": project, "action": "resolve", "conflict_id": conf["conflicts"][0]["conflict_id"], "keep": dec["memory"]["memory_id"], "resolution": "user decision"})
+        assert fixed["status"] == "resolved"
+
+        await call(c, "memory_link", {"project_id": project, "from_id": ref, "to_id": dec["memory"]["memory_id"], "relation": "supports"})
+        arch = await call(c, "memory_archive", {"project_id": project, "memory_id": ref, "reason": "obsolete"})
+        assert arch["memory"]["status"] == "archived"
+
+        st = await call(c, "project_update_state", {"project_id": project, "state": {"phase": "beta", "api_key": AWS},
+                                                    "task": {"title": "Ship beta", "status": "completed", "summary": "Beta shipped."}})
+        assert st["state"]["phase"] == "beta" and AWS not in str(st) and st["task"]["status"] == "completed"
+        bad = await c.call_tool("project_update_state", {"project_id": project, "state": {"x": 1}, "expected_version": 99})
+        assert bad.is_error and "VERSION_CONFLICT" in bad.content[0].text
+        hist = await call(c, "project_task_history", {"project_id": project})
+        assert hist["total"] == 1
+        state = await call(c, "project_get_state", {"project_id": project})
+        assert state["memory"]["active_decisions"] >= 1 and state["recent_tasks"][0]["title"] == "Ship beta"
+        missing = await c.call_tool("memory_get", {"project_id": project, "memory_id": "mem_nope"})
+        assert missing.is_error and "NOT_FOUND" in missing.content[0].text

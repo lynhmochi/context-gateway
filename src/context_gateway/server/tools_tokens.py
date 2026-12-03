@@ -11,7 +11,6 @@ from ..assembly.profiles import CONTENT_CATEGORIES, resolve_profile
 from ..assembly.receipts import RANK
 from ..errors import InvalidInput
 from ..models import BudgetCheckOut, DedupOut, TokenEstimateOut
-from ..retrieval.chunk_source import ChunkSource
 from ..services import Services
 from ..util import sha256_text
 from .runtime import gateway_tool
@@ -157,7 +156,7 @@ def register(server: Any, svc: Services) -> None:
     def context_deduplicate(
         project_id: Annotated[str, Field(min_length=1, max_length=64)],
         items: Annotated[list[TextItem] | None, Field(max_length=_MAX_ITEMS, description="Raw texts (id optional).")] = None,
-        item_ids: Annotated[list[str] | None, Field(max_length=_MAX_ITEMS, description="Indexed chunk ids to include in the check.")] = None,
+        item_ids: Annotated[list[str] | None, Field(max_length=_MAX_ITEMS, description="Indexed chunk ids and/or memory ids to include in the check.")] = None,
         previous_context_ids: Annotated[list[str] | None, Field(max_length=500, description="package_ids / item ids already delivered.")] = None,
         near_duplicate_threshold: Annotated[float, Field(ge=0.5, le=1.0, description="Shingle similarity for near-duplicates.")] = 0.88,
     ) -> DedupOut:
@@ -170,7 +169,7 @@ def register(server: Any, svc: Services) -> None:
             entries.append((it.id or f"text_{n}", it.text, sha256_text(it.text), False))
         if item_ids:
             wanted = list(dict.fromkeys(item_ids))
-            loaded = {c.item_id: c for c in ChunkSource.load(scope, wanted)}
+            loaded = {c.item_id: c for c in svc.load_items(scope, wanted)}
             for i in wanted:
                 c = loaded.get(i)
                 if c is None:

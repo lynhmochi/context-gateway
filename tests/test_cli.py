@@ -53,3 +53,19 @@ def test_index_without_project_is_a_clear_error(tmp_path: Path, monkeypatch, cap
     monkeypatch.setenv("CG_TOKENS__TIKTOKEN_MODE", "off")
     code = main(["index"])
     assert code == 2 and "context-gateway init" in capsys.readouterr().err
+
+
+def test_memory_list_inspect_add(cli_ws: Path, capsys):
+    assert run(capsys, "init")[0] == 0
+    code, out = run(capsys, "--json", "memory", "add", "Cache decision", "Use an in-process LRU cache for sessions.", "--kind", "decision", "--tag", "cache")
+    added = json.loads(out)
+    ref = added["memory"]["memory_id"]
+    assert code == 0 and added["created"] and added["memory"]["protected"]
+    code, out = run(capsys, "memory", "list")
+    assert code == 0 and out.startswith("1 memories (active)") and ref in out and "PROTECTED" in out
+    code, out = run(capsys, "memory", "list", "--query", "no-such-thing-xyz")
+    assert code == 0 and out.startswith("0 memories")
+    code, out = run(capsys, "memory", "inspect", ref)
+    assert code == 0 and "in-process LRU cache" in out and "history v1" in out and "tags: cache" in out
+    code, out = run(capsys, "memory", "inspect", "mem_missing")
+    assert code != 0

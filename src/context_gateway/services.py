@@ -17,9 +17,12 @@ from .embeddings.service import EmbeddingService
 from .errors import AccessDenied
 from .indexing.indexer import IndexReport, Indexer
 from .log import get_logger
+from .memory.engine import MemoryEngine
+from .memory.source import MemoryAssemblyProvider, MemoryResolver, MemorySource
 from .projects import ProjectRegistry
+from .retrieval.chunk_source import ChunkSource
 from .retrieval.engine import RetrievalEngine
-from .retrieval.types import Filters, SearchResponse
+from .retrieval.types import Candidate, Filters, SearchResponse
 from .security.paths import PathGuard
 from .security.secrets import SecretScanner
 from .storage.db import Database
@@ -58,6 +61,11 @@ class Services:
         self.lsp: LspAdapter = lsp or NullLspAdapter()
         self.receipts = ReceiptStore()
         self.assembly = AssemblyEngine(settings, self.retrieval, self.tokens, self.receipts, self.intel)
+        self.memory = MemoryEngine(settings, self.tokens, self.secrets, self.embeddings)
+        self.retrieval.add_source(MemorySource(settings.memory, self.embeddings))
+        self.receipts.add_resolver(MemoryResolver(settings.memory))
+        self.assembly.add_provider(MemoryAssemblyProvider(settings.memory))
+        self.assembly.memory = self.memory
 
     def scope(self, project_id: str) -> ProjectScope:
         return self.projects.scope(project_id)
@@ -84,6 +92,14 @@ class Services:
                 log.info("embedding backfill: %d chunks", filled)
         except Exception as exc:  # embeddings are an enhancement; never fail an index run because of them
             msg = f"embedding backfill failed: {exc}"
+            log.warning(msg)
+            report.warnings.append(msg)
+        try:  # after the chunk backfill, which prunes vectors of other model keys
+            filled_mem = self.memory.backfill_embeddings(scope)
+            if filled_mem:
+                log.info("embedding backfill: %d memories", filled_mem)
+        except Exception as exc:
+            msg = f"memory embedding backfill failed: {exc}"
             log.warning(msg)
             report.warnings.append(msg)
         return report
@@ -124,6 +140,15 @@ class Services:
 
     def assemble(self, project_id: str, request: AssembleRequest) -> AssembleResult:
         return self.assembly.assemble(self.scope(project_id), request)
+
+    def load_items(self, scope: ProjectScope, item_ids: list[str]) -> list[Candidate]:
+        """Current state of gateway items by id: file chunks and project memories."""
+        ids = list(dict.fromkeys(item_ids))
+        mem_ids = [i for i in ids if i.startswith("mem_")]
+        out = ChunkSource.load(scope, [i for i in ids if i not in mem_ids])
+        if mem_ids:
+            out.extend(self.memory.load_candidates(scope, mem_ids))
+        return out
 
     def close(self) -> None:
         self.db.close()

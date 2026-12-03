@@ -31,6 +31,9 @@ def summarize(content: str, kind: str, symbols: str = "") -> str:
     lines = [ln.rstrip() for ln in content.splitlines() if ln.strip()]
     if not lines:
         return ""
+    if kind == "memory":
+        text = " ".join(ln.strip() for ln in lines[:4])
+        return text if len(text) <= _MAX_SUMMARY_CHARS else text[: _MAX_SUMMARY_CHARS - 1] + "…"
     picked: list[str] = []
     if kind == "doc":
         picked = [ln.strip() for ln in lines if _HEADING.match(ln)][:4]
@@ -66,7 +69,7 @@ def base_item(c: Candidate) -> dict[str, Any]:
         d["symbols"] = c.symbols.split()[:8]
     if c.title:
         d["title"] = c.title
-    d.update(c.extra)
+    d.update({k: v for k, v in c.extra.items() if not k.startswith("_")})
     return d
 
 
@@ -105,7 +108,7 @@ def render(
                 item["representation"] = "index"
                 item["token_estimate"] = 20
                 item["full_chunk_tokens"] = c.token_count
-                item["omitted"] = "response token budget reached; request this item_id via context_retrieve"
+                item["omitted"] = "response token budget reached; request this item_id via context_retrieve (memories: memory_get)"
                 omitted.append(c.item_id)
                 out.append(item)
                 used += 20

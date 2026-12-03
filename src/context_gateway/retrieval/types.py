@@ -19,6 +19,7 @@ class Filters:
     levels: list[int] | None = None
     tags: list[str] | None = None
     memory_kinds: list[str] | None = None
+    epistemic: list[str] | None = None
     include_archived: bool = False
 
     def key(self) -> tuple[Any, ...]:
@@ -31,6 +32,7 @@ class Filters:
             tuple(self.levels or ()),
             tuple(self.tags or ()),
             tuple(self.memory_kinds or ()),
+            tuple(self.epistemic or ()),
             self.include_archived,
         )
 
@@ -68,6 +70,8 @@ class Candidate:
 
     @property
     def location(self) -> str:
+        if self.extra.get("location"):
+            return str(self.extra["location"])
         if self.path:
             if self.start_line is not None:
                 return f"{self.path}:{self.start_line}-{self.end_line}"

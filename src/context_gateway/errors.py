@@ -57,6 +57,10 @@ class VersionConflict(GatewayError):
     code = "VERSION_CONFLICT"
 
 
+class ConflictDetected(GatewayError):
+    code = "CONFLICT_DETECTED"
+
+
 class SecretRejected(GatewayError):
     code = "SECRET_DETECTED"
 

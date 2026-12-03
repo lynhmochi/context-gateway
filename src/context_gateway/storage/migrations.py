@@ -196,10 +196,112 @@ CREATE TABLE retrieval_log (
 CREATE INDEX idx_retrieval_log_item ON retrieval_log(project_id, item_id, ts);
 """
 
+M4_MEMORY = """
+CREATE TABLE memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ref TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  level INTEGER NOT NULL DEFAULT 1,
+  kind TEXT NOT NULL DEFAULT 'note',
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  epistemic_status TEXT NOT NULL DEFAULT 'inferred',
+  confidence REAL NOT NULL DEFAULT 0.7,
+  importance REAL NOT NULL DEFAULT 0.5,
+  protected INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  version INTEGER NOT NULL DEFAULT 1,
+  source_type TEXT,
+  source_uri TEXT,
+  source_id TEXT,
+  parent_ref TEXT,
+  author TEXT,
+  content_hash TEXT NOT NULL,
+  normalized_hash TEXT NOT NULL,
+  token_count INTEGER NOT NULL DEFAULT 0,
+  secret_count INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  last_verified_at REAL,
+  archived_at REAL,
+  UNIQUE (project_id, ref)
+);
+CREATE INDEX idx_memories_project ON memories(project_id, status, level, kind);
+CREATE INDEX idx_memories_norm ON memories(project_id, normalized_hash);
+CREATE TABLE memory_versions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  ref TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  level INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  epistemic_status TEXT NOT NULL,
+  confidence REAL NOT NULL,
+  importance REAL NOT NULL,
+  status TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  change_reason TEXT,
+  changed_by TEXT,
+  created_at REAL NOT NULL
+);
+CREATE INDEX idx_memory_versions ON memory_versions(project_id, ref, version);
+CREATE TABLE memory_links (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  from_ref TEXT NOT NULL,
+  to_ref TEXT NOT NULL,
+  relation TEXT NOT NULL,
+  note TEXT,
+  created_at REAL NOT NULL,
+  UNIQUE (project_id, from_ref, to_ref, relation)
+);
+CREATE INDEX idx_memory_links_to ON memory_links(project_id, to_ref);
+CREATE TABLE memory_conflicts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  ref_a TEXT NOT NULL,
+  ref_b TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  signals_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'open',
+  resolution TEXT,
+  created_at REAL NOT NULL,
+  resolved_at REAL,
+  UNIQUE (project_id, ref_a, ref_b)
+);
+CREATE INDEX idx_memory_conflicts ON memory_conflicts(project_id, status);
+CREATE VIRTUAL TABLE memories_fts USING fts5(title, content, tags, terms, tokenize='unicode61 remove_diacritics 2');
+CREATE TABLE tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ref TEXT NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'planned',
+  summary TEXT,
+  outcome TEXT,
+  memory_refs_json TEXT NOT NULL DEFAULT '[]',
+  files_json TEXT NOT NULL DEFAULT '[]',
+  agent TEXT,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  completed_at REAL,
+  UNIQUE (project_id, ref)
+);
+CREATE INDEX idx_tasks_project ON tasks(project_id, updated_at);
+"""
+
 MIGRATIONS: list[Migration] = [
     Migration(1, "core: projects, sources, chunks, fts, symbols, deps, index_runs", M1_CORE),
     Migration(2, "vectors and embedding cache", M2_VECTORS),
     Migration(3, "context receipts, receipt items, retrieval log", M3_RECEIPTS),
+    Migration(4, "memories, versions, links, conflicts, tasks", M4_MEMORY),
 ]
 
 

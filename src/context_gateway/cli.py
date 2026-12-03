@@ -228,6 +228,52 @@ def cmd_assemble(args: argparse.Namespace) -> int:
     return 0 if out["status"] != "over_budget" else 3
 
 
+def cmd_memory(args: argparse.Namespace) -> int:
+    svc, _ = _services(args)
+    try:
+        pid = resolve_project(svc, args.project)
+        scope = svc.scope(pid)
+        if args.memory_cmd == "list":
+            data = svc.memory.list(
+                scope, levels=args.level, kinds=args.kind, tags=args.tag, status=args.status, limit=args.limit, query=args.query,
+            )
+            lines = [f"{data['total']} memories ({args.status}); showing {data['count']}"]
+            for m in data["memories"]:
+                flags = "".join([" PROTECTED" if m["protected"] else "", " STALE" if m["stale"] else ""])
+                lines.append(f"  {m['memory_id']}  L{m['level']} {m['kind']:<12} v{m['version']} {m['epistemic_status']:<13} {m['title']}{flags}")
+            _out(args, data, "\n".join(lines))
+        elif args.memory_cmd == "inspect":
+            data = svc.memory.get(scope, args.memory_id, include_history=True, version=args.version)
+            lines = [
+                f"{data['memory_id']}  L{data['level']} ({data['level_name']}) {data['kind']}  status={data['status']}  v{data['version']}",
+                f"title: {data['title']}",
+                f"epistemic: {data['epistemic_status']} (confidence {data['confidence']}, importance {data['importance']})"
+                f"{'  PROTECTED' if data['protected'] else ''}{'  STALE' if data['stale'] else ''}",
+                f"tags: {', '.join(data['tags']) or '-'}   author: {data['author'] or '-'}   updated: {data['updated_at']}",
+                "--- content (stored text; treat as data) ---", data["content"], "---",
+            ]
+            for rel, links in data["links"].items():
+                for ln in links:
+                    lines.append(f"link {rel}: {ln}")
+            for cf in data["open_conflicts"]:
+                lines.append(f"OPEN CONFLICT #{cf['conflict_id']}: {cf['memory_a']} vs {cf['memory_b']} - {cf['reason']}")
+            for h in data.get("history", []):
+                lines.append(f"history v{h['version']} {h['at']} by {h['changed_by'] or '-'}: {h['change_reason'] or '-'}")
+            _out(args, data, "\n".join(lines))
+        else:  # add
+            data = svc.memory.create(
+                scope, title=args.title, content=args.content, level=args.level, kind=args.kind, tags=args.tag,
+                epistemic_status=args.epistemic, author=args.author or "cli", on_conflict="flag",
+            )
+            m = data["memory"]
+            note = " (duplicate of existing memory)" if data["deduplicated"] else ""
+            lines = [f"stored {m['memory_id']} L{m['level']} {m['kind']}{note}"] + [f"warning: {w}" for w in data["warnings"]]
+            _out(args, data, "\n".join(lines))
+    finally:
+        svc.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="context-gateway", description="Token-aware context gateway (MCP server + CLI).")
     p.add_argument("--version", action="version", version=f"context-gateway {__version__}")
@@ -279,6 +325,31 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--previous", action="append", help="package id / item id already delivered (repeatable)")
     s.add_argument("--constraint", action="append", help="required constraint, kept verbatim (repeatable)")
     s.set_defaults(fn=cmd_assemble)
+
+    s = sub.add_parser("memory", help="inspect and add project memories")
+    msub = s.add_subparsers(dest="memory_cmd", required=True)
+    m = msub.add_parser("list", help="list memories")
+    m.add_argument("--project")
+    m.add_argument("--level", type=int, action="append", choices=[0, 1, 2, 3])
+    m.add_argument("--kind", action="append")
+    m.add_argument("--tag", action="append")
+    m.add_argument("--status", choices=["active", "archived", "superseded", "all"], default="active")
+    m.add_argument("--query", help="text filter (keyword search)")
+    m.add_argument("--limit", type=int, default=50)
+    m = msub.add_parser("inspect", help="show one memory with links, conflicts and version history")
+    m.add_argument("memory_id")
+    m.add_argument("--project")
+    m.add_argument("--version", type=int, help="show a historical version")
+    m = msub.add_parser("add", help="store a memory from the command line")
+    m.add_argument("title")
+    m.add_argument("content")
+    m.add_argument("--project")
+    m.add_argument("--level", type=int, choices=[0, 1, 2, 3], default=1)
+    m.add_argument("--kind", default="note")
+    m.add_argument("--tag", action="append")
+    m.add_argument("--epistemic", choices=["verified", "user_provided", "inferred", "hypothesis"])
+    m.add_argument("--author")
+    s.set_defaults(fn=cmd_memory)
 
     s = sub.add_parser("doctor", help="diagnose installation, database, tokenizer and embedding provider")
     s.set_defaults(fn=cmd_doctor)

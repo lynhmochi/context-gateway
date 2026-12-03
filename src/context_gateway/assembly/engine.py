@@ -192,6 +192,7 @@ class AssemblyEngine:
         self.receipts = receipts
         self.intel = intel
         self.providers: list[ContextProvider] = []
+        self.memory: Any = None  # MemoryEngine, wired by Services; used for conflict warnings
 
     def add_provider(self, provider: ContextProvider) -> None:
         self.providers.append(provider)
@@ -321,6 +322,8 @@ class AssemblyEngine:
         for rep in _REPS:
             if RANK[rep] <= slot.prev_rank:
                 continue
+            if rep == "condensed" and slot.cand.extra.get("no_condense"):
+                continue
             if rep == "reference" and state.refs >= self.settings.assembly.max_references:
                 continue
             if slot.cost(rep) <= room:
@@ -333,6 +336,8 @@ class AssemblyEngine:
         before = slot.current_cost
         for nxt in _REPS[_REPS.index(cur) + 1:]:
             if RANK[nxt] <= slot.prev_rank:
+                continue
+            if nxt == "condensed" and slot.cand.extra.get("no_condense"):
                 continue
             if nxt == "reference" and state.refs >= self.settings.assembly.max_references:
                 continue
@@ -456,6 +461,8 @@ class AssemblyEngine:
                     self._try_place(s, leftover, state)
                 elif s.rep != "full":
                     for rep in _REPS[: _REPS.index(s.rep)]:
+                        if rep == "condensed" and s.cand.extra.get("no_condense"):
+                            continue
                         if RANK[rep] > s.prev_rank and s.cost(rep) - s.current_cost <= leftover:
                             state.set_rep(s, rep)
                             break
@@ -537,6 +544,20 @@ class AssemblyEngine:
         }
         if not self.has_memory:
             notes.append("no memory source registered; package contains indexed project sources only")
+        else:
+            mem_slots = [s for s in state.placed if s.cand.kind == "memory"]
+            if self.memory is not None and len(mem_slots) > 1:
+                for cf in self.memory.open_conflicts_among(scope, [s.cand.item_id for s in mem_slots]):
+                    warnings.append(
+                        f"CONFLICT between included memories {cf['memory_a']} and {cf['memory_b']}: {cf['reason']}. "
+                        "Both are shown; ask the coordinator/user which applies before acting on either."
+                    )
+            lost = [s for s in kept if s.cand.extra.get("no_condense") and (s.rep is None or s.rep == "reference")]
+            if lost:
+                warnings.append(
+                    f"{len(lost)} decision/constraint memory(ies) could not be included in full within the budget "
+                    f"({', '.join(s.cand.item_id for s in lost[:5])}); raise the budget or fetch them with memory_get"
+                )
         if not state.placed:
             if dedup["removed"]:
                 notes.append("everything relevant was already supplied (see 'deduplicated'); nothing new to send")

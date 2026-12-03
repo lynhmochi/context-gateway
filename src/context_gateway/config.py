@@ -119,6 +119,22 @@ class AssemblySettings(_Section):
     verify_sources: bool = True
 
 
+class MemorySettings(_Section):
+    # freshness half-lives (days) per memory level; memories are never deleted for age, only down-weighted
+    half_life_days: dict[int, float] = Field(default_factory=lambda: {0: 3.0, 1: 120.0, 2: 365.0, 3: 365.0})
+    stale_after_days: dict[int, float] = Field(default_factory=lambda: {0: 14.0, 1: 365.0, 2: 1095.0, 3: 1095.0})
+    protected_kinds: list[str] = Field(default_factory=lambda: ["decision", "architecture", "constraint"])
+    protected_min_level: int = Field(1, ge=0, le=3)
+    max_content_chars: int = Field(20_000, ge=200)
+    conflict_detection: bool = True
+    conflict_topic_overlap: float = Field(0.3, ge=0.05, le=1.0)  # content-word Jaccard for "same topic"
+    conflict_kinds: list[str] = Field(
+        default_factory=lambda: ["decision", "constraint", "architecture", "convention", "interface", "dependency"]
+    )
+    always_include_importance: float = Field(0.8, ge=0.0, le=1.0)  # decision/constraint memories at/above this ride along in assemblies
+    auto_task_memory: bool = True  # completed tasks with a summary become L2 "task" memories
+
+
 class LoggingSettings(_Section):
     level: str = "INFO"
     json_format: bool = True
@@ -133,6 +149,7 @@ class Settings(_Section):
     security: SecuritySettings = Field(default_factory=SecuritySettings)
     analytics: AnalyticsSettings = Field(default_factory=AnalyticsSettings)
     assembly: AssemblySettings = Field(default_factory=AssemblySettings)
+    memory: MemorySettings = Field(default_factory=MemorySettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
 
     def data_dir(self, base: Path | None = None) -> Path:

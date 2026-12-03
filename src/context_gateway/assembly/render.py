@@ -38,6 +38,10 @@ def _flags(status: str, c: Candidate) -> str:
         out += " · GENERATED (not original source)"
     if c.extra.get("epistemic_status"):
         out += f" · {c.extra['epistemic_status']}"
+    if c.extra.get("stale"):
+        out += " · STALE (verify before relying on it)"
+    if c.extra.get("status") in ("archived", "superseded"):
+        out += f" · {str(c.extra['status']).upper()}"
     return out
 
 

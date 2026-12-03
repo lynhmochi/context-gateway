@@ -205,7 +205,8 @@ class RetrievalEngine:
             c.lex_norm = c.lexical / max_lex if c.lexical > 0 else 0.0
             c.sem_norm = clamp((c.semantic - prov.min_score) / span) if c.semantic > 0 else 0.0
             ts = c.last_modified
-            c.recency = 0.5 ** (max(0.0, now() - ts) / 86400 / half) if ts else 0.5
+            half_c = float(c.extra.get("_half_life_days") or half)
+            c.recency = 0.5 ** (max(0.0, now() - ts) / 86400 / half_c) if ts else 0.5
 
             hay_words = {stem(w) for w in words(c.content)} if terms else set()
             path_words = {stem(w) for w in words((c.path or c.title or "").replace("/", " ").replace(".", " "))}
@@ -240,4 +241,13 @@ class RetrievalEngine:
             age = _age_text(c.last_modified)
             if age and c.recency > 0.8:
                 reasons.append(age)
+            if c.kind == "memory":
+                q = float(c.extra.get("_quality", 1.0))
+                c.score = clamp(c.score * q)
+                label = f"L{c.extra.get('level', '?')} {c.extra.get('memory_kind', 'memory')} memory ({c.extra.get('epistemic_status', '?')})"
+                if c.extra.get("status", "active") != "active":
+                    label += f", {c.extra['status']}"
+                reasons.append(label)
+                if c.extra.get("stale"):
+                    reasons.append("stale: not updated or verified for a long time; confirm before relying on it")
             c.reasons = reasons or ["weak match"]
