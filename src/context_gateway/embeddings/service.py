@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -14,7 +15,7 @@ from ..storage.scope import ProjectScope
 from ..util import now
 from .base import EmbeddingProvider, pack
 from .providers import build_provider
-from .vectors import BruteForceBackend, VectorBackend
+from .vectors import BruteForceBackend, SqliteVecBackend, VectorBackend
 
 log = get_logger("embeddings")
 _COOLDOWN_S = 30.0  # after a provider failure, do not retry (and wait on timeouts) for this long
@@ -40,14 +41,17 @@ class EmbeddingService:
         self.settings = settings
         self.db = db
         self.provider = provider or build_provider(settings.embedding)
-        self.backend = backend or BruteForceBackend()
         self.backend_note: str | None = None
-        if backend is None and settings.embedding.vector_backend != "bruteforce":
-            self.backend_note = (
-                f"vector_backend={settings.embedding.vector_backend!r} is not implemented in this version; "
-                "using brute-force cosine (the VectorBackend interface is where an ANN backend would plug in)"
-            )
-            log.warning(self.backend_note)
+        if backend is None and settings.embedding.vector_backend == "sqlite-vec":
+            try:
+                db.load_sqlite_vec()
+            except (ImportError, OSError, sqlite3.Error) as exc:
+                self.backend_note = (f"sqlite-vec unavailable ({exc}); using brute-force cosine. Install the "
+                                     "sqlite-vec extra and use Python with SQLite extension loading enabled.")
+                log.warning(self.backend_note)
+            else:
+                backend = SqliteVecBackend()
+        self.backend = backend or BruteForceBackend()
         self._failed_until = 0.0
         self._last_error: str | None = None
 

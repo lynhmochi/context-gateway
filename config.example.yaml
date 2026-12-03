@@ -21,7 +21,7 @@ embedding:
   timeout_s: 10.0
   cache_enabled: true
   min_score: null                   # override the provider's default semantic score floor
-  vector_backend: bruteforce        # sqlite-vec is accepted but NOT implemented: it warns and falls back to bruteforce
+  vector_backend: bruteforce        # sqlite-vec: native exact cosine scan; requires the sqlite-vec extra
 
 tokens:
   encoding: cl100k_base

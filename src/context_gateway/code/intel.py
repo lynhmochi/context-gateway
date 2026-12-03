@@ -1,7 +1,7 @@
 """Code intelligence over the index: symbol lookup, references, related files, repository map.
 
-Honest scope: everything here is derived from the gateway's own index (stdlib `ast` for Python, regex extraction
-for other languages) plus text matching. Reference finding is TEXT-BASED, not semantic: it cannot distinguish two
+Honest scope: everything here is derived from the gateway's own index (AST, tree-sitter or regex extraction)
+plus text matching. Reference finding is TEXT-BASED, not semantic: it cannot distinguish two
 unrelated symbols that share a name. An LSP adapter (see code/lsp.py) is the intended upgrade path."""
 
 from __future__ import annotations
@@ -134,7 +134,7 @@ class CodeIntel:
         return {
             "query": name, "results": results, "total_matches": total, "returned": len(results),
             "truncated": total > len(results),
-            "note": "" if results else "no symbol matched; symbols are extracted per language (python via ast, others via regex)",
+            "note": "" if results else "no indexed declaration matched; extraction coverage depends on the language and installed grammars",
         }
 
     # ------------------------------------------------------------------ references

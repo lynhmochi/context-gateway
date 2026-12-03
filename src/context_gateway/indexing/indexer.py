@@ -300,7 +300,7 @@ class Indexer:
         if cfg.skip_generated and language in CODE_LANGUAGES and _GENERATED.search("\n".join(text.split("\n", 6)[:6])):
             return self._mark_skipped(scope, entry, row, "generated_file", raw_hash, report)
 
-        ex: Extraction = extract(language, text)
+        ex: Extraction = extract(language, text, path=entry.rel)
         indexed_text, redacted_count = text, 0
         if self.settings.security.redact_secrets:
             red = self.secrets.redact(text)

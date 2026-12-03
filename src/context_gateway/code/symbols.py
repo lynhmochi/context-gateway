@@ -1,5 +1,4 @@
-"""Symbol and import extraction. Python uses the stdlib `ast`; other languages use conservative regex extractors.
-tree-sitter is not implemented (regex is the fallback for every non-Python language); LSP is an interface only."""
+"""Symbol and import extraction: Python AST, optional JS/TS tree-sitter grammars, and regex fallback."""
 
 from __future__ import annotations
 
@@ -401,7 +400,7 @@ def _extract_imports_regex(text: str, language: str) -> list[ImportDraft]:
     return out
 
 
-def extract(language: str | None, text: str) -> Extraction:
+def extract(language: str | None, text: str, *, path: str = "") -> Extraction:
     """Best-available extraction for a file. Never raises: failures are reported via Extraction.parse_error."""
     if language is None:
         return Extraction()
@@ -411,7 +410,20 @@ def extract(language: str | None, text: str) -> Extraction:
         if language == "markdown":
             return _extract_markdown(text)
         if language in CODE_LANGUAGES:
+            error = None
+            if language in ("javascript", "typescript"):
+                from .tree_symbols import extract_tree
+
+                dialect = "tsx" if language == "typescript" and path.lower().endswith(".tsx") else language
+                try:
+                    tree = extract_tree(dialect, text)
+                except (ImportError, OSError, ValueError, TypeError) as exc:
+                    error = f"tree-sitter unavailable: {exc}; used regex"
+                else:
+                    if tree is not None:
+                        return tree
             ex = _extract_regex(text, language)
+            ex.parse_error = error
             ex.imports = _extract_imports_regex(text, language)
             return ex
     except Exception as exc:  # extractor bugs must not break indexing of the file

@@ -47,7 +47,7 @@ def register(server: Any, svc: Services) -> None:
         "code_symbol_lookup",
         "Find functions/classes/methods/types by name (exact, prefix, contains, then split-identifier fuzzy). Returns "
         "location, signature, doc line and optionally the body (token-capped, wrapped as untrusted data). Symbols come "
-        "from stdlib ast (Python) or regex extraction (other languages).",
+        "from Python ast, optional JavaScript/TypeScript tree-sitter grammars, or regex fallback.",
     )
     def code_symbol_lookup(
         project_id: PID,

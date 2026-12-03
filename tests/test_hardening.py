@@ -179,14 +179,49 @@ def test_oversized_and_binary_files_are_skipped_not_indexed(tmp_path: Path):
         svc.close()
 
 
-def test_unimplemented_vector_backend_is_reported_not_silent(tmp_path: Path, repo: Path):
+def test_unavailable_vector_extension_is_reported_not_silent(tmp_path: Path, monkeypatch):
+    def unavailable(self):
+        raise sqlite3.NotSupportedError("extension loading disabled")
+
+    monkeypatch.setattr(Database, "load_sqlite_vec", unavailable)
     svc = Services(make_settings(tmp_path, embedding={"vector_backend": "sqlite-vec"}), tmp_path)
     try:
         st = svc.embeddings.status()
-        assert st["vector_backend"] == "bruteforce" and "not implemented" in st["backend_note"]
+        assert st["vector_backend"] == "bruteforce" and "extension loading disabled" in st["backend_note"]
         from context_gateway.doctor import run_doctor
 
         assert any(c["name"] == "vector-backend" and c["status"] == "warn" for c in run_doctor(svc))
+    finally:
+        svc.close()
+
+
+def test_sqlite_vec_reads_portable_vectors_and_filters_before_top_k(tmp_path: Path, repo: Path):
+    pytest.importorskip("sqlite_vec")
+    from context_gateway.embeddings.base import pack
+    from context_gateway.embeddings.vectors import BruteForceBackend
+
+    svc = Services(make_settings(tmp_path, embedding={"vector_backend": "sqlite-vec"}), tmp_path)
+    try:
+        assert svc.embeddings.status()["vector_backend"] == "sqlite-vec"
+        svc.projects.register(str(repo), project_id="p")
+        svc.projects.register(str(tmp_path), project_id="other")
+        sc, other = svc.scope("p"), svc.scope("other")
+        native, python = svc.embeddings.backend, BruteForceBackend()
+        for scope, kind, model, oid, values in [
+            (sc, "chunk", "m", 1, [1, 0]), (sc, "chunk", "m", 2, [-1, 0]), (sc, "chunk", "m", 3, [0, 0]),
+            (sc, "chunk", "m", 4, [1, 0, 0]), (other, "chunk", "m", 5, [1, 0]),
+            (sc, "memory", "m", 6, [1, 0]), (sc, "chunk", "old-model", 7, [1, 0]),
+        ]:
+            python.upsert(scope, kind, model, [(oid, "hash", pack(values), len(values))])
+        for allowed, limit, expected in [(None, 10, [1, 3, 2]), ({2, 3}, 1, [3]), (set(), 1, [])]:
+            args = (sc, "chunk", "m", [1., 0.], limit, allowed)
+            assert native.search(*args) == python.search(*args)
+            assert [i for i, _ in native.search(*args)] == expected
+        native.delete(sc, "chunk", [1])
+        assert native.count(sc, "chunk", "m") == 3
+        assert native.search(sc, "chunk", "m", [1., 0.], 1) == [(3, 0.0)]
+        svc.index("p")
+        assert svc.search("p", "login password hashing", mode="semantic").items
     finally:
         svc.close()
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from context_gateway.code.symbols import detect_language, extract
 from context_gateway.config import load_settings
 from context_gateway.indexing.chunker import build_terms, chunk_text
@@ -21,9 +23,10 @@ def test_python_extraction_and_syntax_error_fallback():
     assert bad.parse_error and "Ok" in names(bad)  # falls back to regex extraction
 
 
-def test_regex_extractors_other_languages():
+def test_regex_extractors_other_languages(monkeypatch):
+    monkeypatch.setattr("context_gateway.code.tree_symbols._grammar", lambda dialect: None)
     ts = extract("typescript", "import { a } from './a';\nexport interface Foo { x: number }\nexport class Bar {\n  baz(): void {}\n}\nexport const run = async (x: number) => x;\n")
-    assert {"Foo", "Bar", "run"} <= set(names(ts)) and ts.imports[0].target == "./a"
+    assert ts.extractor == "regex-typescript" and {"Foo", "Bar", "run"} <= set(names(ts)) and ts.imports[0].target == "./a"
     go = extract("go", 'package main\nimport "fmt"\ntype S struct{}\nfunc (s *S) Run() {}\nfunc main() {}\n')
     assert {"S", "main"} <= {s.name for s in go.symbols} and "Run" in {s.name for s in go.symbols}
     rs = extract("rust", "use std::fmt;\npub struct P;\nimpl P {\n    pub fn new() -> Self { P }\n}\npub fn go() {}\n")
@@ -37,6 +40,25 @@ def test_regex_extractors_other_languages():
 def test_language_detection():
     assert detect_language("a/b.py") == "python" and detect_language("x.tsx") == "typescript"
     assert detect_language("Makefile") != "python"
+
+
+@pytest.mark.parametrize(("lang", "path", "expression", "grammar"), [
+    ("javascript", "card.jsx", "<p>{v}</p>", "javascript"),
+    ("typescript", "card.ts", "<number>v", "typescript"),
+    ("typescript", "card.tsx", "<p>{v}</p>", "tsx"),
+])
+def test_tree_sitter_declarations_and_imports(lang, path, expression, grammar):
+    pytest.importorskip("tree_sitter")
+    pytest.importorskip("tree_sitter_javascript" if lang == "javascript" else "tree_sitter_typescript")
+    source = ("/*\nfunction ghost() {}\n*/\nimport {\n v\n} from './values';\nrequire();\n"
+              """const note = "require('phantom')";\n"""
+              f"export class Card {{ render(\n) {{ return {expression} }} }}\n")
+    result = extract(lang, source, path=path)
+    assert result.extractor == "tree-sitter-" + grammar and result.parse_error is None
+    assert names(result) == {"Card": "class", "Card.render": "method"}
+    method = result.symbols[1]
+    assert (method.start_line, method.end_line, method.parent) == (9, 10, "Card")
+    assert [(i.target, i.line) for i in result.imports] == [("./values", 4)]
 
 
 def test_chunker_respects_symbol_boundaries_and_line_numbers():

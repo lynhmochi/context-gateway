@@ -1,9 +1,9 @@
-"""Vector search backends. The default is exact brute-force cosine over the stored vectors (pure Python, cached
-per project and invalidated by the project's data_version). The interface lets an ANN/sqlite-vec backend slot in."""
+"""Exact vector search over a shared, portable float32 store: Python or optional native SQLite cosine."""
 
 from __future__ import annotations
 
 import heapq
+import json
 from abc import ABC, abstractmethod
 from array import array
 from operator import mul
@@ -38,12 +38,7 @@ class VectorBackend(ABC):
     def count(self, scope: ProjectScope, owner_type: str, model_key: str) -> int: ...
 
 
-class BruteForceBackend(VectorBackend):
-    name = "bruteforce"
-
-    def __init__(self) -> None:
-        self._cache: dict[tuple[str, str, str], tuple[int, list[int], list[array]]] = {}
-
+class _StoredVectors(VectorBackend):
     def upsert(self, scope: ProjectScope, owner_type: str, model_key: str, rows: list[tuple[int, str, bytes, int]]) -> None:
         scope.executemany(
             "INSERT OR REPLACE INTO vectors (project_id, owner_type, owner_id, model_key, dim, vec, content_hash) "
@@ -56,6 +51,22 @@ class BruteForceBackend(VectorBackend):
             "DELETE FROM vectors WHERE project_id = :project_id AND owner_type = :t AND owner_id = :oid",
             [{"t": owner_type, "oid": oid} for oid in owner_ids],
         )
+
+    def count(self, scope: ProjectScope, owner_type: str, model_key: str) -> int:
+        return int(
+            scope.scalar(
+                "SELECT COUNT(*) FROM vectors WHERE project_id = :project_id AND owner_type = :t AND model_key = :mk",
+                {"t": owner_type, "mk": model_key},
+                default=0,
+            )
+        )
+
+
+class BruteForceBackend(_StoredVectors):
+    name = "bruteforce"
+
+    def __init__(self) -> None:
+        self._cache: dict[tuple[str, str, str], tuple[int, list[int], list[array]]] = {}
 
     def _load(self, scope: ProjectScope, owner_type: str, model_key: str) -> tuple[list[int], list[array]]:
         key = (scope.project_id, owner_type, model_key)
@@ -93,14 +104,27 @@ class BruteForceBackend(VectorBackend):
         best = heapq.nlargest(top_k, scored)
         return [(oid, float(s)) for s, oid in best]
 
-    def count(self, scope: ProjectScope, owner_type: str, model_key: str) -> int:
-        return int(
-            scope.scalar(
-                "SELECT COUNT(*) FROM vectors WHERE project_id = :project_id AND owner_type = :t AND model_key = :mk",
-                {"t": owner_type, "mk": model_key},
-                default=0,
-            )
+
+class SqliteVecBackend(_StoredVectors):
+    name = "sqlite-vec"
+
+    def search(
+        self, scope: ProjectScope, owner_type: str, model_key: str, query: list[float], top_k: int,
+        allowed: set[int] | None = None,
+    ) -> list[tuple[int, float]]:
+        if not query or top_k <= 0 or (allowed is not None and not allowed):
+            return []
+        # A single JSON parameter also works for allowlists larger than SQLite's host-parameter limit.
+        subset = " AND owner_id IN (SELECT value FROM json_each(:ids))" if allowed is not None else ""
+        # sqlite-vec yields NULL for a zero vector; the normalized dot product in the Python backend is zero.
+        rows = scope.query(
+            "SELECT owner_id, COALESCE(1.0 - vec_distance_cosine(vec, :q), 0.0) AS score FROM vectors "
+            "WHERE project_id = :project_id AND owner_type = :t AND model_key = :mk AND dim = :dim"
+            + subset + " ORDER BY score DESC, owner_id DESC LIMIT :k",
+            {"q": pack(query), "t": owner_type, "mk": model_key, "dim": len(query), "k": top_k,
+             "ids": json.dumps(list(allowed)) if allowed is not None else None},
         )
+        return [(int(r["owner_id"]), float(r["score"])) for r in rows]
 
 
-__all__ = ["BruteForceBackend", "VectorBackend", "pack"]
+__all__ = ["BruteForceBackend", "SqliteVecBackend", "VectorBackend", "pack"]

@@ -89,6 +89,19 @@ class Database:
         problems = [r[0] for r in rows if r[0] != "ok"]
         return problems
 
+    def load_sqlite_vec(self) -> None:
+        """Enable only the packaged extension, on this connection, before serving requests."""
+        import sqlite_vec
+
+        with self._lock:
+            if not hasattr(self._conn, "enable_load_extension"):
+                raise sqlite3.NotSupportedError("Python SQLite was built without loadable extensions")
+            self._conn.enable_load_extension(True)
+            try:
+                sqlite_vec.load(self._conn)
+            finally:
+                self._conn.enable_load_extension(False)
+
     def backup_to(self, dest: str | Path) -> Path:
         """Consistent online backup (SQLite backup API); safe while other connections write."""
         dest = Path(dest)
