@@ -18,6 +18,7 @@ from .embeddings.base import EmbeddingProvider
 from .embeddings.service import EmbeddingService
 from .errors import AccessDenied
 from .indexing.indexer import IndexReport, Indexer
+from .indexing.watcher import WatcherManager
 from .log import get_logger
 from .memory.engine import MemoryEngine
 from .memory.source import MemoryAssemblyProvider, MemoryResolver, MemorySource
@@ -70,11 +71,13 @@ class Services:
         self.assembly.memory = self.memory
         self.usage = UsageRecorder(settings, self.db, self.tokens, self.projects.scope)
         self.usage.prune()
+        self.watchers = WatcherManager(self)
 
     def on_tool_call(self, name: str, kwargs: dict[str, Any], ok: bool, err: str | None, seconds: float,
                      result: Any = None) -> None:
         """Hook invoked by the MCP tool wrapper after every call."""
         self.usage.record_tool_call(name, kwargs, ok, err, seconds, result)
+
     def scope(self, project_id: str) -> ProjectScope:
         return self.projects.scope(project_id)
 
@@ -177,4 +180,5 @@ class Services:
         return out
 
     def close(self) -> None:
+        self.watchers.stop_all()
         self.db.close()

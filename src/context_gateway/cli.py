@@ -128,15 +128,69 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from .server.app import build_server
 
     svc, settings = _services(args, quiet=False)
+    if args.watch:
+        settings.indexing.watch = True
     if args.register_cwd:
         info, _ = svc.projects.register(str(svc.base_dir), project_id=args.project_id)
         if args.index:
             svc.index(info["project_id"])
+    svc.watchers.start_all()
     server = build_server(svc)
     try:
         server.run("stdio")
     finally:
         svc.close()
+    return 0
+
+
+def cmd_project(args: argparse.Namespace) -> int:
+    svc, _ = _services(args)
+    try:
+        if args.project_cmd == "list":
+            projects = svc.projects.list()
+            lines = [f"{len(projects)} project(s)"] + [f"  {p['project_id']}  {p['root_path']}" for p in projects]
+            _out(args, {"projects": projects}, "\n".join(lines))
+        elif args.project_cmd == "grants":
+            grants = svc.projects.grants()
+            lines = [f"{len(grants)} grant(s)"] + [f"  {g['grantee']} may read {g['grantor']} ({g['scope']})" for g in grants]
+            _out(args, {"grants": grants}, "\n".join(lines))
+        elif args.project_cmd == "grant":
+            svc.projects.grant(args.owner, args.reader)
+            _out(args, {"granted": True, "owner": args.owner, "reader": args.reader},
+                 f"'{args.reader}' may now read '{args.owner}' (one direction only; revoke with `project revoke`)")
+        else:
+            removed = svc.projects.revoke(args.owner, args.reader)
+            _out(args, {"revoked": removed, "owner": args.owner, "reader": args.reader},
+                 f"revoked '{args.reader}' -> '{args.owner}'" if removed else "no such grant")
+    finally:
+        svc.close()
+    return 0
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    from .storage.backup import create_backup
+
+    svc, _ = _services(args)
+    try:
+        info = create_backup(svc.db, Path(args.dest) if args.dest else None, svc.data_dir / "backups")
+    finally:
+        svc.close()
+    _out(args, info, f"backup written: {info['path']} ({info['bytes']} bytes, schema v{info['schema_version']}, "
+                     f"{info['projects']} project(s); integrity verified)")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    from .storage.backup import restore_backup
+
+    base = Path(args.workspace).resolve() if args.workspace else Path.cwd()
+    settings = load_settings(args.config, base=base)
+    configure_logging("WARNING", settings.logging.json_format)
+    if not args.yes:
+        raise InvalidInput("restore replaces the current database", hint="re-run with --yes to confirm (the current database is saved first)")
+    info = restore_backup(settings.db_path(base), Path(args.file), settings.data_dir(base) / "backups")
+    _out(args, info, f"restored {info['path']} -> {info['restored_to']} ({info['projects']} project(s), schema v{info['schema_version']}"
+                     f"{', migrated' if info['migrations_applied'] else ''}); previous database saved at {info['safety_copy'] or '-'}")
     return 0
 
 
@@ -314,6 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--register-cwd", action="store_true", help="auto-register the workspace directory as a project")
     s.add_argument("--project-id")
     s.add_argument("--index", action="store_true", help="with --register-cwd: index on start")
+    s.add_argument("--watch", action="store_true", help="keep the index fresh by watching project directories (watchdog)")
     s.set_defaults(fn=cmd_serve)
 
     s = sub.add_parser("search", help="search the project (hybrid keyword + semantic)")
@@ -364,6 +419,27 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--epistemic", choices=["verified", "user_provided", "inferred", "hypothesis"])
     m.add_argument("--author")
     s.set_defaults(fn=cmd_memory)
+
+    s = sub.add_parser("project", help="list projects and manage explicit cross-project read grants")
+    psub = s.add_subparsers(dest="project_cmd", required=True)
+    psub.add_parser("list", help="registered projects")
+    psub.add_parser("grants", help="existing cross-project read grants")
+    g = psub.add_parser("grant", help="allow READER to read OWNER's context (explicit, one direction, off by default)")
+    g.add_argument("owner")
+    g.add_argument("reader")
+    g = psub.add_parser("revoke", help="withdraw a read grant")
+    g.add_argument("owner")
+    g.add_argument("reader")
+    s.set_defaults(fn=cmd_project)
+
+    s = sub.add_parser("backup", help="write a verified, consistent copy of the database (safe while the server runs)")
+    s.add_argument("dest", nargs="?", help="file or directory (default: .context-gateway/backups/gateway-<time>.db)")
+    s.set_defaults(fn=cmd_backup)
+
+    s = sub.add_parser("restore", help="replace the database with a backup (stop the server first)")
+    s.add_argument("file")
+    s.add_argument("--yes", action="store_true", help="confirm the overwrite; the current database is saved first")
+    s.set_defaults(fn=cmd_restore)
 
     s = sub.add_parser("doctor", help="diagnose installation, database, tokenizer and embedding provider")
     s.set_defaults(fn=cmd_doctor)

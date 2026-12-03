@@ -129,7 +129,7 @@ def scan(root: Path, rules: IgnoreRules, max_files: int) -> ScanResult:
         for e in entries:
             rel = f"{rel_dir}/{e.name}" if rel_dir else e.name
             try:
-                if e.is_symlink():
+                if e.is_symlink() or e.is_junction():  # junctions (Windows) are not symlinks but also escape the root
                     res.skipped["symlink"] += 1
                     continue
                 if e.is_dir(follow_symlinks=False):
@@ -157,13 +157,18 @@ def scan(root: Path, rules: IgnoreRules, max_files: int) -> ScanResult:
     return res
 
 
+def _is_link(p: Path) -> bool:
+    return p.is_symlink() or p.is_junction()
+
+
 def iter_changed_candidates(root: Path, rules: IgnoreRules, rels: list[str]) -> Iterator[tuple[str, FileEntry | None]]:
     """For watcher-driven updates: yield (rel, FileEntry|None). None means missing/excluded now."""
     for rel in rels:
         p = root / rel
         parts = rel.split("/")
         blocked = any(rules.dir_skip_reason("/".join(parts[: i + 1]), parts[i]) for i in range(len(parts) - 1))
-        if blocked or rules.file_skip_reason(rel, parts[-1]) or not p.is_file() or p.is_symlink():
+        linked = any(_is_link(root.joinpath(*parts[: i + 1])) for i in range(len(parts)))
+        if blocked or linked or rules.file_skip_reason(rel, parts[-1]) or not p.is_file():
             yield rel, None
             continue
         try:

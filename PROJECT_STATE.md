@@ -52,24 +52,40 @@ It manages **context only**, never agent lifecycle.
 | 3 Context management (assembly, budgets, dedup, receipts) | **done, verified** (66 tests total pass) |
 | 4 Persistent memory | **done, verified** (86 tests total pass; `tests/test_memory.py` 19 tests + CLI memory test) |
 | 5 Analytics | **done, verified** (97 tests total pass; `tests/test_analytics.py` 10 tests, `test_all_spec_tools_are_registered`) |
-| 6 Hardening, docs, integration tests, benchmarks | not started |
+| 6 Hardening, docs, integration tests, benchmarks | **done, verified** (113 tests pass incl. 3 real-stdio integration tests; `tests/test_hardening.py` 12 tests; meta-test `test_all_eighteen_required_scenarios_have_tests`; benchmarks run, see `docs/BENCHMARKS.md`) |
 
-Tools implemented: **26 / 26** (all names enumerated in SPEC §4; asserted by `tests/test_server.py::test_all_spec_tools_are_registered`): project: `project_register`, `project_get_state`, `project_update_state`, `project_record_decision`, `project_task_history`; memory: `memory_search`, `memory_get`, `memory_create`, `memory_update`, `memory_archive`, `memory_link`, `memory_conflicts`; context: `context_search`, `context_retrieve`, `context_assemble`, `context_diff`, `context_explain`, `context_deduplicate`; code: `code_search`, `code_symbol_lookup`, `code_find_references`, `code_related_files`, `code_repository_map`; tokens: `token_estimate`, `token_budget_check`, `token_usage_report`. Scenarios with tests: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18 (all 18 exist; final run counts in Phase 6). CLI: `init`, `index`, `search`, `assemble`, `serve`, `memory list|inspect|add`, `doctor`, `stats`, `usage`.
+Phase 6 added: SQLite-API backup/restore (`storage/backup.py`, CLI `backup`/`restore`, restore verifies the file and keeps a `pre-restore-*.db` copy), polling file watcher (`indexing/watcher.py`, `serve --watch`), CLI `project list|grants|grant|revoke`, 4 MCP **resources** (`context-gateway://projects`, `.../project/{id}/state`, `.../decisions` (no memory bodies), `.../repository-map`), Windows junction/reparse-point escape fix in the scanner, removal of dead config keys/extras, compact `omitted` list (max 10 entries) in text-mode `context_assemble`, `mcp>=2.3` pin, `config.example.yaml` (loaded by a test), `.env.example`, `ARCHITECTURE.md`, `CONTRIBUTING.md`, README, `benchmarks/`, and an embedding-backfill query fix found by benchmarking (correlated `NOT EXISTS` -> `NOT IN`; no-op backfill 0.36 s -> ~0.04 s on a 8.7k-chunk index).
+
+Tools implemented: **26 / 26** (all names enumerated in SPEC §4; asserted by `tests/test_server.py::test_all_spec_tools_are_registered` and, over a real stdio subprocess, by `tests/test_stdio_integration.py`) plus 4 resources: project: `project_register`, `project_get_state`, `project_update_state`, `project_record_decision`, `project_task_history`; memory: `memory_search`, `memory_get`, `memory_create`, `memory_update`, `memory_archive`, `memory_link`, `memory_conflicts`; context: `context_search`, `context_retrieve`, `context_assemble`, `context_diff`, `context_explain`, `context_deduplicate`; code: `code_search`, `code_symbol_lookup`, `code_find_references`, `code_related_files`, `code_repository_map`; tokens: `token_estimate`, `token_budget_check`, `token_usage_report`. Scenarios 1-18 all have tests and pass. CLI: `init`, `index`, `serve [--watch] [--register-cwd]`, `search`, `assemble`, `memory list|inspect|add`, `project list|grants|grant|revoke`, `backup`, `restore`, `doctor`, `stats`, `usage`.
 
 ## Known issues / tech debt
-- Default embedder cannot match synonyms (by design; scenario 4 synonym behaviour is tested with a fake concept embedder, the real hashing embedder is tested for morphology only). `sentence-transformers` provider is written but NOT verified against the real library; `sqlite-vec` backend and tree-sitter are not implemented (config keys exist only where noted in docs).
-- Reference finding is text-based (word boundary), not type-aware; LSP is an interface (`NullLspAdapter`) only.
-- Tested against `mcp` 2.3.0 only.
-- Condensed item text is extractive (signatures/first lines), not LLM-written. Per-source cap (default 3 chunks) means a huge budget does not pad the package with filler; token sizes are heuristic (+-25%) unless tiktoken's encoding is cached.
+- Default embedder cannot match synonyms (by design). Measured: memory paraphrase recall@10 is 0.23 (lexical/hybrid) and 0.0 (semantic) vs 1.0 for keyword-overlap queries (`docs/BENCHMARKS.md` §6). `sentence-transformers` provider is written but NOT verified against the real library; the OpenAI-compatible provider is tested only against a fake HTTP server. `sqlite-vec` and tree-sitter are NOT implemented (`vector_backend=sqlite-vec` warns and falls back to brute force); LSP is an interface (`NullLspAdapter`) only.
+- Brute-force vector scan costs ~150 ms per semantic query at 8.7k chunks (hybrid p50 ~192 ms on the stdlib corpus).
+- Reference finding is text-based (word boundary), not type-aware.
+- Tested against `mcp` 2.3.0 only (the 1.x fallback import in `server/runtime.py` is untested). VS Code / GitHub Copilot host UIs were not run; only the stdio launch they use is verified by tests.
+- Token counts are ESTIMATES. The default chars/4 heuristic per-chunk error is about -33% to +36% vs tiktoken (400 stdlib chunks); package-level it overshot the *requested* budget by up to 1.074x on dense code (stdlib) and 1.035x on the self corpus, while always within budget by the gateway's own counter. For a hard guarantee use `tokens.tiktoken_mode=auto` (every package was within budget with it). tiktoken is only used if its encoding is cached (downloads only in `auto`).
+- Packages fill the budget (~88% utilisation): at 4000/8000 tokens a package is larger than the gold files alone (213% / 379% of the labelled files' size). Savings are "vs whole repo / whole files drawn from", not vs an agent that already knows the right file.
+- Near-duplicate detection wrongly dropped 3/20 one-number-changed variants in the benchmark (the critical-signature guard is not perfect); drops are listed so a coordinator can restore.
+- Condensed item text is extractive (signatures/first lines), not LLM-written.
 - `context_deduplicate` accepts item ids for indexed chunks and `mem_*` memories. `context_retrieve` is chunk-only (memories: `memory_get`).
 - Conflict detection is heuristic (lexical); it can miss paraphrased contradictions and flag benign number differences. Memory in `context_search` is opt-in (`kinds=["memory"]`).
-- `memories_fts` is global and filtered by `project_id` (like `chunks_fts`); FTS IDF is shared across projects (scores only).
-- Analytics: cache hits cover the query-result cache of context/memory/code search, not retrieval inside `context_assemble`; the query cache is per process, so separate CLI invocations never hit it. `tool_call` response tokens estimate the structured result once (the MCP SDK may also send it as text content; to be measured in Phase 6). Savings baselines assume an agent would otherwise read the whole selected files / whole index - an assumption, not a measurement.
+- `chunks_fts` / `memories_fts` are global and filtered by `project_id`; FTS IDF is shared across projects (scores only).
+- Analytics: cache hits cover the query-result cache of context/memory/code search, not retrieval inside `context_assemble`; the query cache is per process (separate CLI runs never hit it). Savings baselines assume an agent would otherwise read the whole selected files / whole index - an assumption, not a measurement. Model output tokens are unobservable (client-reported only).
+- Wire cost: the MCP SDK sends structured content AND an identical JSON text block (measured: text 1.0-1.3x structured chars), so a host forwarding both pays ~2x; the `context_assemble` envelope is ~1.46x the package text and is not counted in the package budget.
+- stdio transport only, no authentication (trust boundary = the local process). `restore` requires the server stopped; restoring on another machine keeps old `root_path` values. Junction-escape protection is tested on Windows only. Watcher run counts are timing-dependent (polling).
+- Benchmarks: single machine, single run, small hand-labelled sets, moving "self" corpus; answer quality is not measured.
 
 ## How to run
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests -p no:cacheprovider        # full suite (pyproject already adds -q; a second -q hides the summary)
-.\.venv\Scripts\python.exe -m pytest tests\test_indexing.py -q
+.\.venv\Scripts\python.exe -m pytest tests -p no:cacheprovider        # full suite, 113 tests (pyproject already adds -q; a second -q hides the summary)
+.\.venv\Scripts\python.exe -m pytest tests\test_stdio_integration.py   # real stdio MCP end-to-end (slow marker)
 .\.venv\Scripts\python.exe -m context_gateway.cli --help
+$env:TIKTOKEN_CACHE_DIR="$PWD\logs\tiktoken-cache"; .\.venv\Scripts\python.exe benchmarks\run_benchmarks.py [--only indexing,latency,packages,compliance,dedup,memory,wire]
 ```
 Install deps: `python -m uv pip install --python .venv\Scripts\python.exe -e ".[dev]"`.
+
+## Next steps
+1. Benchmark a real neural embedder (sentence-transformers / OpenAI-compatible) and verify those providers for real.
+2. Implement the `sqlite-vec` / ANN backend to cut the ~150 ms brute-force scan; tree-sitter extra; an LSP adapter.
+3. Consider a "stop when relevant content is covered" packaging mode (utilisation < budget) and a `structured-only` output to avoid the 2x wire duplication where the host allows it.
+4. Verify against the 1.x MCP SDK and real VS Code / Copilot hosts; add an auth story if a network transport is ever added.

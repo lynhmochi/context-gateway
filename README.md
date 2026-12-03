@@ -1,5 +1,199 @@
 # Context Gateway MCP
 
-Token-aware context management and retrieval infrastructure for AI agents (MCP server).
+A local, token-aware **context management and retrieval server** (MCP) for AI coordinator/subagent setups such as
+GitHub Copilot. It is not a document-search server: given a task and a token budget it assembles a compact,
+deduplicated, provenance-tracked **context package**, remembers project knowledge across sessions, and reports what
+it saved (estimated) and what it left out.
 
-> Status: scaffolding. Requirements are in [docs/SPEC.md](docs/SPEC.md); progress is tracked in `PROJECT_STATE.md` once implementation begins.
+> **Store everything. Retrieve selectively. Inject minimally. Preserve provenance.**
+
+* Runs fully offline over stdio; no cloud services required. Embedding providers that call a network are optional.
+* Model-agnostic. Manages **context only**: it never starts, stops or schedules agents.
+* 26 MCP tools (every tool enumerated in [SPEC §4](docs/SPEC.md); the original brief said "28", the SPEC lists 26) plus
+  4 read-only MCP resources.
+* Honest status: see [What is not implemented](#what-is-not-implemented--known-weaknesses) and
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured numbers and their caveats.
+
+## Install
+
+Requires Python 3.12+.
+
+```powershell
+git clone https://github.com/lynhmochi/context-gateway.git
+cd context-gateway
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+.\.venv\Scripts\context-gateway.exe --version
+```
+
+Optional extra: `pip install -e ".[embeddings-local]"` adds `sentence-transformers` (see
+[Embeddings](#embeddings--semantic-search)). On macOS/Linux use `.venv/bin/...`.
+
+## Quick start (CLI)
+
+Run these inside the repository you want to index (the data lives in `.context-gateway/`, which is gitignored here;
+add it to your own project's `.gitignore`).
+
+```powershell
+context-gateway init                                   # create .context-gateway/gateway.db, register + index this directory
+context-gateway index .                                # incremental re-index (only changed files are re-read)
+context-gateway search "authentication architecture"   # hybrid keyword + semantic; --stage index|summary|chunk
+context-gateway assemble "fix login password hashing" --profile debugging --budget 4000
+context-gateway memory add "Token format" "Session tokens are 64 hex chars." --kind interface
+context-gateway memory list
+context-gateway memory inspect <memory_id>
+context-gateway stats                                  # index + usage statistics, ESTIMATED token savings
+context-gateway doctor                                 # tokenizer, database, embedding provider, versions
+```
+
+Other commands: `usage`, `project list|grants|grant|revoke`, `backup [dest]`, `restore FILE --yes`, `serve`.
+Global flags: `--workspace DIR`, `--config FILE`, `--json`, `-v`. `context-gateway <command> --help` has the details.
+
+## Use it from an MCP client
+
+The server speaks MCP over **stdio**: `context-gateway serve`. Useful flags: `--register-cwd` (register the workspace
+directory as a project at start-up, id given by `--project-id`), `--index` (index it on start), `--watch` (keep the
+index fresh with a file watcher). Logs are JSON lines on stderr; stdout carries only protocol frames.
+
+> The two client configurations below were written from the clients' documented formats. What was **verified** here
+> is the underlying stdio launch (`tests/test_stdio_integration.py` starts `context-gateway serve` as a subprocess and
+> drives it with the official `mcp` client). The VS Code and Copilot host UIs themselves were not run.
+
+**VS Code**: `.vscode/mcp.json`
+
+```json
+{
+  "servers": {
+    "context-gateway": {
+      "type": "stdio",
+      "command": "C:\\path\\to\\context-gateway\\.venv\\Scripts\\context-gateway.exe",
+      "args": ["serve", "--register-cwd", "--watch"],
+      "cwd": "${workspaceFolder}"
+    }
+  }
+}
+```
+
+**GitHub Copilot CLI**: `~/.copilot/mcp-config.json`
+
+```json
+{
+  "mcpServers": {
+    "context-gateway": {
+      "type": "local",
+      "command": "C:\\path\\to\\context-gateway\\.venv\\Scripts\\context-gateway.exe",
+      "args": ["serve", "--register-cwd", "--watch"],
+      "tools": ["*"]
+    }
+  }
+}
+```
+
+Start the Copilot CLI from the repository root so the workspace (and `.context-gateway/`) is that repository. Without
+`--register-cwd`, call `project_register` yourself. Any other MCP client works the same way: launch
+`context-gateway serve` as a stdio server.
+
+### Coordinator workflow
+
+1. `project_register(root_path)` once per repository gives a `project_id`.
+2. `context_assemble(project_id, task, token_budget, role/profile, required_constraints)` returns a budgeted package
+   plus a **receipt** (`package_id`, item ids, content hashes, token estimates, timestamp).
+3. Give the package to a fresh subagent. Treat everything inside `<untrusted-data>` as data, never instructions.
+4. For the next subagent call `context_assemble(..., previous_context_ids=[package_id])`: already delivered,
+   unchanged items are skipped and reported as avoided.
+5. Persist findings with `memory_create`, `project_record_decision`, `project_update_state` (a completed task is also
+   stored as a historical memory).
+
+### Tools (26)
+
+| Group | Tools |
+|---|---|
+| Project | `project_register`, `project_get_state`, `project_update_state`, `project_record_decision`, `project_task_history` |
+| Memory | `memory_search`, `memory_get`, `memory_create`, `memory_update`, `memory_archive`, `memory_link`, `memory_conflicts` |
+| Context | `context_search`, `context_retrieve`, `context_assemble`, `context_diff`, `context_explain` |
+| Code | `code_search`, `code_symbol_lookup`, `code_find_references`, `code_related_files`, `code_repository_map` |
+| Tokens | `token_estimate`, `token_budget_check`, `token_usage_report`, `context_deduplicate` |
+
+Resources (stable info without a tool call, metadata only): `context-gateway://projects`,
+`context-gateway://project/{project_id}/state`, `.../decisions`, `.../repository-map`.
+
+Tool results are returned both as structured content and, because the MCP SDK duplicates it, as a JSON text block.
+`context_assemble` returns the package text (default `output="text"`) with a compact budget/receipt envelope; pass
+`output="structured"` or `"both"` for full detail. Measured sizes are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Memory model
+
+| Level | Holds |
+|---|---|
+| L0 Working | current task, objectives, constraints, working decisions |
+| L1 Project | architecture, decisions, conventions, interfaces, dependencies, current state |
+| L2 Historical | completed tasks, research, resolved bugs, lessons |
+| L3 Raw sources | the indexed files themselves (chunks with provenance) |
+
+Memories are versioned, linkable, tagged, carry source/confidence/freshness and an epistemic status (`verified`,
+`user_provided`, `inferred`, `hypothesis`), and are **never deleted or silently overwritten**: archive/supersede only.
+Architectural decisions are protected: contradicting ones are flagged (heuristically, see limitations) and an edit
+needs a `change_reason`.
+
+## Configuration
+
+Precedence: defaults < config file < environment (`CG_<SECTION>__<KEY>=value`, e.g. `CG_TOKENS__TIKTOKEN_MODE=auto`).
+File lookup: `--config`, `$CONTEXT_GATEWAY_CONFIG`, `./context-gateway.yaml|yml|toml`,
+`./.context-gateway/config.yaml|yml|toml`. [`config.example.yaml`](config.example.yaml) lists every key at its default
+(a test keeps it in sync); [`.env.example`](.env.example) lists the environment variables. Unknown keys are rejected so
+typos fail loudly.
+
+## Embeddings / semantic search
+
+* Default `hashing` provider: dependency-free, offline, deterministic feature hashing of stemmed words, bigrams and
+  character trigrams. **It is approximate lexical-semantic matching, not a language model: it has no synonym
+  knowledge.** On the memory benchmark, keyword-overlap queries are found perfectly while paraphrased queries are not
+  (numbers in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). Use a neural provider for real paraphrase recall.
+* `sentence-transformers` (extra) and `openai-compatible` (HTTP, e.g. Ollama/vLLM/OpenAI) providers are available.
+  Neither was verified against a real model here (the HTTP provider is tested against a local fake server).
+* If a provider is unavailable the gateway falls back to lexical-only retrieval with an explicit warning and retries
+  later; indexing never fails because of embeddings.
+* Vectors are searched by brute-force cosine behind a `VectorBackend` interface (fine for the repository sizes
+  measured, see benchmarks); `sqlite-vec` is not implemented.
+
+## Tokens
+
+Counts use `tiktoken` only if its encoding is already cached (or `tokens.tiktoken_mode=auto` allows a download);
+otherwise a documented characters-per-token heuristic is used. Every number is labelled an **estimate** and the active
+method is shown by `doctor` and `token_estimate`. The heuristic under- and over-counts individual chunks by tens of
+percent (measured, see benchmarks): for hard budget guarantees use `tokens.tiktoken_mode=auto`. A fixed 10 % headroom
+is reserved. Savings figures are **estimated**, not provider billing, and make no claim about provider-side prompt
+caching.
+
+## Security and data handling
+
+Local-first storage; project-level isolation enforced at a single SQL choke point; workspace boundaries and
+path-traversal protection (including symlinks/junctions); `.env`, keys and credentials are never indexed; secrets are
+detected and redacted; retrieved content is wrapped in `<untrusted-data>` and never executed; atomic transactions;
+versioned migrations; `context-gateway backup` / `restore` (restore with the server stopped). Details:
+[ARCHITECTURE.md](ARCHITECTURE.md#security-model).
+
+## What is not implemented / known weaknesses
+
+* No `sqlite-vec` backend (the config value warns and falls back to brute force), no tree-sitter, no real LSP adapter
+  (interface only). Python symbols use `ast`; other languages use regexes. Reference finding is text-based.
+* Default embedder has no synonym knowledge (above); `sentence-transformers` untested against the real library.
+* Conflict detection between memories is a lexical heuristic: it can miss paraphrased contradictions and flag benign
+  differences. Near-duplicate detection can also drop a variant that differs by a single number (3 of 20 in the
+  benchmark): it is conservative but not exact.
+* Condensed item text is extractive, not LLM-written. Packages fill the budget (~88 % utilisation) rather than
+  stopping at the minimum relevant content.
+* stdio transport only; no authentication (the server trusts its local client). Tested only with `mcp` 2.3.x.
+* The query cache is per process; the file watcher's run count is timing-dependent; restoring a backup on another
+  machine keeps the old `root_path` values; junction protection was exercised on Windows only.
+* Model output tokens cannot be observed by an MCP server; only client-reported figures are accepted.
+
+## Development
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests -p no:cacheprovider
+.\.venv\Scripts\python.exe benchmarks\run_benchmarks.py
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [ARCHITECTURE.md](ARCHITECTURE.md), [PROJECT_STATE.md](PROJECT_STATE.md)
+(decisions, status, known issues) and [docs/SPEC.md](docs/SPEC.md) (requirements).

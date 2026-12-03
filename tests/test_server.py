@@ -52,6 +52,26 @@ async def test_register_and_state_over_mcp(server, repo: Path):
         assert state["token_counting"]["label"].startswith("ESTIMATE")
 
 
+async def test_stable_project_info_is_exposed_as_resources(server, repo: Path):
+    async with Client(server) as c:
+        await call(c, "project_register", {"root_path": str(repo), "project_id": "demo"})
+        await call(c, "project_record_decision", {"project_id": "demo", "title": "Use SQLite", "decision": "Persist everything in SQLite."})
+        static = {str(r.uri) for r in (await c.list_resources()).resources}
+        templates = {t.uri_template for t in (await c.list_resource_templates()).resource_templates}
+        assert static == {"context-gateway://projects"}
+        assert len(templates) == 3 and all(t.startswith("context-gateway://project/{project_id}/") for t in templates)
+        projects = json.loads((await c.read_resource("context-gateway://projects")).contents[0].text)
+        assert [p["project_id"] for p in projects["projects"]] == ["demo"]
+        state = json.loads((await c.read_resource("context-gateway://project/demo/state")).contents[0].text)
+        assert state["memory"]["active_decisions"] == 1 and state["index"]["files_by_status"]["indexed"] >= 7
+        decisions = json.loads((await c.read_resource("context-gateway://project/demo/decisions")).contents[0].text)
+        assert decisions["total"] == 1 and "Persist everything" not in json.dumps(decisions)  # metadata only, no content
+        rmap = json.loads((await c.read_resource("context-gateway://project/demo/repository-map")).contents[0].text)
+        assert rmap["project_id"] == "demo"
+        with pytest.raises(Exception, match="PROJECT_NOT_FOUND"):
+            await c.read_resource("context-gateway://project/missing/state")
+
+
 async def test_errors_are_clean_tool_errors(server, repo: Path):
     async with Client(server) as c:
         r = await c.call_tool("project_get_state", {"project_id": "missing"})

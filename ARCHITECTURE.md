@@ -1,0 +1,167 @@
+# Architecture
+
+Context Gateway is a local MCP server that sits between an AI coordinator (or any MCP client) and the information
+sources of a project: source code, notes, decisions and task history. Its job is to **store everything, retrieve
+selectively, inject minimally and preserve provenance**. It manages *context only*; spawning and terminating agents
+stays with the host orchestrator.
+
+Requirements: [docs/SPEC.md](docs/SPEC.md). Rationale for individual decisions: [PROJECT_STATE.md](PROJECT_STATE.md).
+Measured behaviour: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+```
+MCP client (coordinator)
+        │  stdio JSON-RPC            CLI (`context-gateway ...`)
+        ▼                                   │
+ server/  (tools + resources, error mapping, analytics hook)
+        │                                   │
+        └───────────────► services.py  ◄────┘      composition root (dependency injection)
+                               │
+   ┌───────────┬───────────────┼────────────────┬────────────────┐
+   ▼           ▼               ▼                ▼                ▼
+ indexing/   retrieval/      assembly/        memory/          analytics/
+ scanner     lexical (FTS5)  engine           lifecycle        usage events
+ chunker     semantic        profiles         versions         savings (estimated)
+ indexer     hybrid + stages dedup            links, conflicts
+ watcher     query cache     receipts         tasks, decisions
+   │           │               │                │
+   ▼           ▼               ▼                ▼
+ code/       embeddings/     tokens/          security/
+ symbols     provider iface  counter          paths, secrets, untrusted wrapping
+ deps, git   hashing (def.)  (tiktoken|est.)
+ intel, lsp  vectors
+                               │
+                               ▼
+                 storage/  (SQLite WAL, migrations, ProjectScope, backup)
+```
+
+## Engines (SPEC §1) and where they live
+
+| SPEC engine | Module(s) | Notes |
+|---|---|---|
+| Context Retrieval | `retrieval/` | FTS5 bm25 + cosine + recency + metadata, optional rerank; progressive stages `index` → `summary` → `chunk` → full source (`context_retrieve`) |
+| Project Memory | `memory/` | L0 working, L1 project, L2 historical, L3 raw sources (the indexed files themselves); versions, links, conflicts, tasks |
+| Semantic Search | `embeddings/` | `EmbeddingProvider` interface; default `HashingEmbedder`; `VectorBackend` interface; default brute-force cosine |
+| Lexical Search | `retrieval/lexical.py`, `storage/migrations.py` | FTS5 `porter unicode61` with an extra identifier-split `terms` column |
+| Code Intelligence | `code/` | stdlib `ast` for Python, regex extractors for other languages, text-based references, import graph, git diff awareness, `NullLspAdapter` |
+| Context Assembly | `assembly/engine.py`, `assembly/profiles.py`, `assembly/render.py` | The core: gather → filter → allocate → place → verify on the rendered text |
+| Token Budget Manager | `tokens/counter.py` + budget logic in `assembly/engine.py` | per-category allocation with rollover, 10 % headroom, `over_budget` status instead of silent truncation |
+| Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact → normalised → near-duplicate (guarded by a critical-signature check) → previously delivered |
+| Provenance | chunk/memory rows + `context_receipts`, `receipt_items`, `retrieval_log` | source type, path/URI, content hash, timestamps, epistemic status, retrieval history |
+| Usage Analytics | `analytics/usage.py` | `usage_events` recorder; ESTIMATED savings; CLI `stats` / `usage`, tool `token_usage_report` |
+
+## Source layout
+
+```
+src/context_gateway/
+  cli.py  config.py  doctor.py  errors.py  log.py  models.py  projects.py  services.py  util.py
+  server/      app.py (build_server) runtime.py (gateway_tool / gateway_resource) resources.py
+               tools_project|context|memory|code|assembly|tokens.py     ← one module per tool group
+  indexing/    scanner.py chunker.py indexer.py watcher.py
+  retrieval/   engine.py lexical.py stages.py chunk_source.py types.py
+  embeddings/  base.py hashing.py providers.py service.py vectors.py
+  assembly/    engine.py profiles.py dedup.py receipts.py render.py
+  memory/      engine.py conflicts.py source.py types.py
+  code/        symbols.py deps.py git.py intel.py lsp.py source.py
+  security/    paths.py secrets.py untrusted.py
+  storage/     db.py migrations.py scope.py backup.py
+  tokens/      counter.py
+  analytics/   usage.py
+```
+
+`services.py::Services` wires everything from a `Settings` object and is the only place that knows the concrete
+classes; engines receive their collaborators through the constructor. Tools and CLI commands are thin adapters over
+`Services`.
+
+## Storage
+
+One SQLite database per workspace (`<workspace>/.context-gateway/gateway.db`, WAL, `busy_timeout`, foreign keys on).
+Many projects live in the same file; **every row carries `project_id`**.
+
+* **Single enforcement point.** All project-scoped SQL goes through `storage/scope.py::ProjectScope`. The SQL text
+  must reference `:project_id` and the caller cannot supply that parameter, so a query that forgets the filter is
+  rejected rather than leaking. Cross-project reads need an explicit directional grant (`project grant`, CLI-only).
+* **Migrations** (`storage/migrations.py`, versions 1–5, `schema_migrations`): `projects`, `project_grants`,
+  `sources`, `chunks`, `chunks_fts`, `symbols`, `deps`, `index_runs`, `vectors`, `embedding_cache`,
+  `context_receipts`, `receipt_items`, `retrieval_log`, `memories`, `memory_versions`, `memory_links`,
+  `memory_conflicts`, `memories_fts`, `tasks`, `usage_events`. A copy of the database is made before a migration is
+  applied (`storage.backup_before_migration`).
+* **Atomicity.** Each indexed file, each memory write (row + version + FTS) and each state update is one
+  transaction. An interrupted index run leaves a `running` row with a heartbeat; the next run detects the dead PID
+  (Windows: `OpenProcess`, never `os.kill(pid, 0)`) and resumes incrementally.
+* **Backup/restore** (`storage/backup.py`): online backup through SQLite's backup API; restore verifies the file
+  (`integrity_check`, schema version) first and keeps a `pre-restore-*.db` safety copy. Restore must be done with the
+  server stopped.
+* Timestamps are REAL epoch seconds internally and ISO-8601 at API boundaries.
+
+## Data flow
+
+### Indexing
+`scanner` (gitignore + config exclusions + generated/dependency dirs + sensitive-file patterns + path/junction
+containment) → `indexer` (hash/mtime skip; per-file transaction) → `chunker` (symbol-aware, ≤ 2400 chars) + `code/symbols`
++ `code/deps` → secrets redacted → FTS rows → embeddings (inline; a provider failure never fails the run, `backfill`
+repairs later). Files that disappeared are removed from the index. `watcher.py` (optional, `serve --watch`) debounces
+filesystem events into the same incremental run.
+
+### Retrieval
+`RetrievalEngine.search` → lexical candidates (FTS5 bm25, OR of quoted terms + prefixes) + semantic candidates
+(cosine, verified by `shares_features` for the hashing embedder) → weighted merge with recency and metadata →
+optional rerank → stage shaping. Every result carries `retrieval_reason`, `score`, `token_estimate`,
+`last_modified`. Progressive retrieval: stages 1–3 are `context_search(stage=index|summary|chunk)`; stage 4 (whole
+file) is only available through `context_retrieve(full_source=true)`, token-capped. Results are cached per process, keyed by the DB `data_version`, so any write invalidates them.
+
+### Context assembly (`context_assemble`)
+1. **Gather** candidates from hybrid retrieval, accepted decisions/constraints (`MemoryAssemblyProvider`) and an
+   optional repository map.
+2. **Filter**: already supplied (`previous_context_ids`; a package id or item ids) → exact/normalised/near duplicates →
+   per-source cap → minimum relevance.
+3. **Allocate** the usable budget (`budget − 10 % headroom`) to categories per profile, with rollover.
+4. **Place** each item as `full` → `condensed` (extractive) → `reference` (pointer only) until it fits.
+5. **Verify** on the *rendered* package text with the token counter and downgrade until `used ≤ usable`.
+6. **Receipt**: package id, item ids, hashes, token estimates, timestamp, what was omitted and why.
+
+Required material (task instruction, required constraints, protected decisions) is never truncated: if it alone does
+not fit, the status is `over_budget` and a warning says so.
+
+### Memory
+`memory_create/update/archive/link` → secret policy → conflict check (heuristic, flags but never overwrites; protected
+kinds need a `change_reason`) → version row → FTS. Nothing is physically deleted; archive and `supersedes` keep
+history. Memory is searched with `memory_search`; the retrieval engine also treats memory as a second source, which
+context assembly uses (`context_search` itself returns indexed sources only).
+
+## MCP surface
+
+* **26 tools** (SPEC §4 enumerates 26 names, not the 28 in the original brief) registered by `server/tools_*.py`
+  through `gateway_tool`, which runs the synchronous engine code in a worker thread, converts `GatewayError` to a
+  clean `ToolError("[CODE] message Hint: …")`, and records a `tool_call` analytics event.
+* **4 resources** (`server/resources.py`): `context-gateway://projects` and
+  `context-gateway://project/{project_id}/state|decisions|repository-map`. Metadata only, no file or memory bodies.
+* Every tool has strict Pydantic input validation, bounded limits and typed output.
+* stdout is reserved for the protocol; logs are JSON lines on stderr (a test checks every stdout line parses).
+
+## Security model
+
+| Concern | Mechanism |
+|---|---|
+| Path traversal / workspace escape | `security/paths.py` resolves and checks containment for every file access; the scanner also rejects symlinks and Windows junctions that resolve outside the root |
+| Sensitive files | `.env`, keys, certificates, credential files are never read or indexed (`indexing.sensitive_patterns`) |
+| Secrets in content | detected and redacted at index time and in memory/state writes (`security.memory_secret_policy`: redact / reject / allow); extra regexes configurable |
+| Untrusted retrieved text | wrapped in `<untrusted-data>` blocks with a security note; closing tags inside content are neutralised; the gateway never executes anything it retrieves |
+| Project isolation | `ProjectScope` + explicit grants (see Storage) |
+| Registered roots | `security.allowed_roots` (empty = any existing directory) |
+| Integrity | transactions, optimistic concurrency (`expected_version`), versioned migrations, backup/restore |
+
+## Extension points
+
+* **Embeddings**: implement `EmbeddingProvider` (`embeddings/base.py`) and register it in `embeddings/providers.py`.
+  Built in: `hashing` (default), `sentence-transformers` (optional extra), `openai-compatible` (HTTP), `none`.
+  An unavailable provider degrades to lexical-only with a warning (scenario 17).
+* **Vector backend**: `VectorBackend` interface in `embeddings/vectors.py`. Only brute force is implemented.
+* **Language intelligence**: add a regex extractor in `code/symbols.py`; `code/lsp.py` defines the adapter
+  interface (no real adapter is bundled).
+* **Profiles**: override or add task profiles in `assembly.profiles` (config).
+
+## Not implemented (deliberately honest)
+
+`sqlite-vec` backend (the config value warns and falls back to brute force), tree-sitter parsing, any real LSP
+adapter, type-aware reference resolution, neural conflict detection, LLM-written summaries (condensed text is
+extractive), HTTP/SSE transports (stdio only), authentication (the server trusts its local client).

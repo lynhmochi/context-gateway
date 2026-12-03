@@ -98,8 +98,6 @@ class SecuritySettings(_Section):
     memory_secret_policy: Literal["redact", "reject", "allow"] = "redact"
     extra_secret_patterns: list[str] = Field(default_factory=list)
     wrap_untrusted: bool = True
-    detect_injection: bool = True
-    max_input_chars: int = 200_000
 
 
 class AnalyticsSettings(_Section):

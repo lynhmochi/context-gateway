@@ -101,6 +101,7 @@ class Database:
             with self._lock:
                 self._conn.backup(target)
             target.commit()
+            target.execute("PRAGMA journal_mode=DELETE")  # the copy inherits WAL mode; keep a backup a single self-contained file
         finally:
             target.close()
         os.replace(tmp, dest)

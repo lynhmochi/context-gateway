@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import time
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -14,17 +15,22 @@ from ..services import Services
 
 try:  # mcp >= 2.0 renamed FastMCP to MCPServer
     from mcp.server.mcpserver import MCPServer as _Server
-    from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 except ImportError:  # pragma: no cover - mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server  # type: ignore[assignment]
-    from mcp.server.fastmcp.exceptions import ToolError  # type: ignore[no-redef]
+    from mcp.server.fastmcp.exceptions import ResourceError, ToolError  # type: ignore[no-redef]
 
 log = get_logger("server")
 F = TypeVar("F", bound=Callable[..., Any])
 
 
 def make_server(name: str, instructions: str) -> Any:
-    return _Server(name, instructions=instructions)
+    from .. import __version__
+
+    try:
+        return _Server(name, instructions=instructions, version=__version__)
+    except TypeError:  # pragma: no cover - mcp 1.x has no version parameter
+        return _Server(name, instructions=instructions)
 
 
 def gateway_tool(server: Any, svc: Services, name: str, description: str) -> Callable[[F], F]:
@@ -57,6 +63,30 @@ def gateway_tool(server: Any, svc: Services, name: str, description: str) -> Cal
                         log.debug("analytics hook failed", exc_info=True)
 
         server.tool(name=name, description=description)(wrapper)
+        return fn
+
+    return deco
+
+
+def gateway_resource(server: Any, svc: Services, uri: str, name: str, description: str) -> Callable[[F], F]:
+    """Register a synchronous function returning a JSON-serialisable value as a read-only MCP resource
+    (static URI, or a template when the URI has {params})."""
+
+    def deco(fn: F) -> F:
+        @functools.wraps(fn)
+        async def wrapper(*args: Any, **kwargs: Any) -> str:
+            try:
+                data = await asyncio.to_thread(fn, *args, **kwargs)
+            except GatewayError as exc:
+                raise ResourceError(str(exc)) from exc
+            except ResourceError:
+                raise
+            except Exception as exc:
+                log.exception("resource %s failed", uri)
+                raise ResourceError(f"[INTERNAL] {type(exc).__name__}: {exc}") from exc
+            return json.dumps(data, ensure_ascii=False, default=str)
+
+        server.resource(uri, name=name, description=description, mime_type="application/json")(wrapper)
         return fn
 
     return deco

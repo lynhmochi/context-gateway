@@ -1,0 +1,195 @@
+# Benchmarks
+
+Everything below was **measured by `benchmarks/run_benchmarks.py`** on one machine, in one run, and is stored with the
+machine description in [`benchmarks/results/latest.json`](../benchmarks/results/latest.json). Nothing here is
+hard-coded or projected. Re-run it yourself; numbers will differ on your hardware and the "self" corpus changes as this
+repository changes.
+
+**Token figures are ESTIMATES.** They are not provider billing numbers, and nothing here makes any claim about a
+provider's prompt-caching behaviour. "Tokens avoided" means "tokens the gateway did not put in a package compared to a
+stated baseline", counted with the gateway's counter (chars/4 heuristic) and, where stated, cross-checked with an
+independent tiktoken `cl100k_base` count.
+
+## Reproduce
+
+```powershell
+# optional: lets the independent tiktoken counter work offline after the first download
+$env:TIKTOKEN_CACHE_DIR = "$PWD\logs\tiktoken-cache"
+python benchmarks\run_benchmarks.py                        # everything, ~5 min
+python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing latency packages compliance dedup memory wire
+```
+
+Corpora are copied into `logs/bench/` (gitignored); nothing outside that directory is modified. `--only` merges the
+sections it runs into the existing JSON. Do not run other work while it runs: it skews the latency figures.
+
+## Machine and method
+
+| | |
+|---|---|
+| OS / CPU | Windows-11-10.0.26300, Intel64 Family 6 Model 140, 8 logical CPUs, 15.8 GB RAM |
+| Software | Python 3.12.16, SQLite 3.54.1, gateway 0.1.0, mcp 2.3.0, tiktoken 0.14.0 |
+| Embedder | default `hashing-v1-512` (feature hashing, no model, offline) |
+| Vector backend | brute-force cosine over stored vectors |
+| Runs | one run per figure (latency figures are percentiles over the stated sample); no warm-up beyond what is stated |
+
+Corpora:
+
+* **self**: this repository (`src/`, docs, config; 74-76 files, about 0.5 MB, about 132-136k estimated tokens). It grew
+  while the benchmarks ran because docs were being written, so different sections saw 74, 75 or 76 files.
+* **stdlib**: the Python 3.12 standard library, excluding tests/`site-packages`/`idlelib`/etc.: 536 files seen, 532 indexed,
+  9.77 MB, 8,714 chunks, 17,872 symbols, about 2.44M estimated tokens. A realistic "large-ish repo" stand-in.
+
+Hand-labelled ground truth (written before running, in the script): 18 tasks over the self corpus, each with the source
+file(s) a human would open; 27 queries over the stdlib corpus with the module expected in the results; 30 memory
+facts, each with a keyword-overlap query and a paraphrase query (`benchmarks/memory_qa.json`).
+
+## 1. Indexing
+
+| Corpus | Cold index | of which embedding | DB size | Re-index, nothing changed | 1 file changed | 25 files changed | Path mode, 1 file |
+|---|---|---|---|---|---|---|---|
+| self (76 files, 474 chunks, 787 symbols) | 1.01 s (75.2 files/s, 0.54 MB/s) | 0.32 s | 6.86 MB | 0.009 s | 0.058 s | 0.325 s | 0.072 s |
+| stdlib (532 files, 8,714 chunks, 17,872 symbols) | 17.51 s (30.4 files/s, 0.56 MB/s) | 6.72 s | 118.13 MB | 0.085 s | 0.107 s | 1.405 s | 0.073 s |
+
+Incremental indexing is content-hash based: an unchanged tree costs a stat + hash pass, a single change costs about
+0.1 s even on the stdlib corpus.
+
+*Found and fixed while benchmarking:* the embedding backfill that runs after every index used a correlated
+`NOT EXISTS` over the vectors table, which cost about 0.36 s on the stdlib corpus even when nothing needed embedding
+(1-file path-mode index 0.41 s). Rewriting it as `NOT IN (SELECT owner_id ...)` brought the same operation to 0.07 s.
+The table above is the post-fix measurement.
+
+## 2. Query latency (stdlib corpus, in-process, 30 queries, first sight)
+
+| Mode | p50 | p95 | max | hit@5 (27 labelled queries) |
+|---|---|---|---|---|
+| lexical (FTS5/BM25) | 25.27 ms | 38.22 ms | 47.94 ms | 25/27 |
+| semantic (hashing embedder) | 168.48 ms | 178.17 ms | n/a | 23/27 |
+| hybrid | 191.83 ms | 228.87 ms | 265.34 ms | 23/27 |
+| hybrid, repeated query (cache warm) | 0.18 ms | 0.61 ms | n/a | n/a |
+| `assemble`, 4000-token budget (n=10) | 294.41 ms | 331.69 ms | n/a | n/a |
+
+Semantic cost is dominated by the brute-force scan over 8,714 stored vectors (about 150 ms). This is the known cost of
+the default backend; `sqlite-vec` / ANN is **not** implemented. The cache is per process and keyed on project data
+version, so it is invalidated by any index/memory write.
+
+Over real stdio (MCP round trip, self corpus): `token_estimate` p50 1.4 ms (p95 1.73 ms); `context_search` first sight
+p50 43.93 ms (p95 59.94 ms); the same search repeated (cache hit) p50 2.11 ms (p95 2.95 ms).
+
+## 3. Context packages: size vs. the whole repository (self corpus)
+
+18 labelled tasks, `profile=coding`. "% of whole files the package drew from" compares the package with the full size of
+every file it drew content from. "Gold file as content" counts tasks where the labelled file appears in the package as
+content (not just a reference).
+
+| Budget | Mean package tokens (tiktoken) | % of full repo (about 132k est.) | % of the whole files it drew from | Gold file as content | Gold file in `context_search` top 5 | Within budget |
+|---|---|---|---|---|---|---|
+| 2,000 | 1,767 (1,819) | 1.34% | 11.2% | 17/18 | 16/18 | 18/18 |
+| 4,000 | 3,539 (3,574) | 2.68% | 16.9% | 17/18 | 16/18 | 18/18 |
+| 8,000 | 6,164 (6,122) | 4.67% | 24.4% | 17/18 | 16/18 | 18/18 |
+
+Reading this honestly:
+
+* The gold file is present as content in 17/18 tasks at every budget (recall 0.944). A bigger budget did **not** improve
+  recall; it added more material.
+* A package is **10-25% of the size of the whole files it draws from**, and **1.3-4.7% of the whole repository** (all
+  estimated). Compared with "send the gold files whole" (mean 3,418 tokens) the package is 107% / 213% / 379% of that: at
+  2,000 tokens it is the same order as opening the right files; at larger budgets it is *bigger*, because it fills the
+  budget (about 88% utilisation) rather than stopping when the relevant content is covered. If you want minimal packages,
+  pass a smaller `token_budget`.
+* The saving claim that this supports is "much smaller than shipping the repository or whole files"; it does not support
+  "smaller than a human who already knows which file to open".
+
+## 4. Budget compliance (the `token_budget` guarantee)
+
+Sweep of 8 budgets (200-32,000) x 18 tasks on self (144 packages) and the stdlib corpus (80 packages).
+
+| Corpus / counter mode | Within the budget by the gateway's own counter | Independent tiktoken: within requested budget | Independent tiktoken: within usable budget\* |
+|---|---|---|---|
+| self, heuristic (default) | 144/144 (max used/budget 0.90) | 141/144 (max 1.035x) | 108/144 |
+| self, `tiktoken_mode` on | 144/144 | 144/144 (max 0.90) | 144/144 |
+| stdlib, heuristic | 80/80 | 73/80 (max 1.074x) | 52/80 |
+
+\* "usable" = requested budget minus the profile's `headroom` fraction (a safety margin the assembler keeps unused). The
+assembler targets the usable figure, so the "usable" column shows how far the heuristic counter drifts from the
+independent count at the point the assembler stops; the "requested budget" column is the number a caller actually cares
+about.
+
+* The gateway never exceeds the budget **as measured by its own counter**. The default chars/4 counter under-counts dense
+  code: on 400 stdlib chunks the ratio heuristic/tiktoken has mean 1.089 but p5 0.67 and p95 1.355 (ratio < 1 means the
+  heuristic *under*-counts, the risky direction), i.e. per-chunk error is about -33% to +36%.
+* Consequence: with the default heuristic a package can exceed the requested budget by up to about 7% on dense code
+  (measured 1.074x worst case on stdlib). **For a hard guarantee set `tokens.tiktoken_mode: auto`** (needs a one-time
+  encoding download or a populated `TIKTOKEN_CACHE_DIR`); with it every package in the sweep was within budget.
+* Every output labels token counts as `estimate` / names the counter used.
+
+## 5. Deduplication (`context_deduplicate`, 150 items built from real stdlib chunks)
+
+| Case | Result |
+|---|---|
+| exact copies dropped | 20/20 |
+| whitespace-only / trailing-comment variants dropped | 20/20 |
+| one-number-changed variants kept (should not be dropped) | **17/20 (3 wrongly dropped)** |
+| distinct originals kept | 90/90 |
+| items flagged `similar_but_different` | 18 |
+| tokens before -> after | 47,945 -> 33,415 (14,530 saved, estimated) |
+
+The 3 false positives are real: near-duplicate detection is similarity-threshold based and can treat a chunk whose only
+difference is a single changed literal as a copy. Treat near-duplicate drops as *probable*; the response lists what was
+dropped and why so the coordinator can restore anything.
+
+### Follow-up packages with `previous_context_ids` (self corpus, 6 task pairs, budget 4,000)
+
+| Metric | Value |
+|---|---|
+| Package B tokens, without `previous_context_ids` | mean 3,550 |
+| Package B tokens, with `previous_context_ids` | mean 3,562 |
+| Tokens avoided (items already delivered, estimated) | mean 1,310 |
+| Items in plain B that were already delivered in A | 5.5 of 12.0 |
+| Items re-sent at the same or lower detail as before | **0** |
+| Items re-sent at a *richer* detail than before | 9 (across the 6 pairs) |
+
+The total size does not drop: the assembler refills the freed budget with new material. What the receipt provides is that
+nothing already delivered is repeated at the same or lower fidelity. The 9 "richer" resends are intended behaviour: an
+item delivered earlier only as a reference/condensed entry is re-sent as full content when the new task needs it.
+
+## 6. Memory retrieval accuracy (81 memories: 30 targets + 51 distractor stdlib docstrings)
+
+| Mode / query type | recall@1 | recall@3 | recall@10 | MRR@10 | p50 latency (tool) |
+|---|---|---|---|---|---|
+| lexical / keyword overlap | 1.000 | 1.000 | 1.000 | 1.000 | 4.51 ms |
+| lexical / paraphrase | 0.067 | 0.133 | 0.233 | 0.108 | n/a |
+| semantic / keyword overlap | 1.000 | 1.000 | 1.000 | 1.000 | 2.84 ms |
+| semantic / paraphrase | 0.000 | 0.000 | 0.000 | 0.000 | n/a |
+| hybrid / keyword overlap | 1.000 | 1.000 | 1.000 | 1.000 | 5.98 ms |
+| hybrid / paraphrase | 0.067 | 0.133 | 0.233 | 0.108 | 8.32 ms |
+
+**The default embedder does not understand meaning.** Feature hashing over n-grams matches surface overlap; for
+paraphrases that share no vocabulary with the stored text it found none of the targets (semantic recall 0.0). When
+the query shares words with the memory, retrieval is perfect on this small set. For real paraphrase recall configure an
+embedding provider (`sentence-transformers` extra or an OpenAI-compatible endpoint). Those providers are implemented
+but were **not** benchmarked here (the sentence-transformers path was not exercised against the real library, and the
+OpenAI-compatible provider was only tested against a fake HTTP server).
+
+## 7. Wire size over real stdio (self corpus)
+
+| Call | Text content block (chars) | Structured content (chars) |
+|---|---|---|
+| `context_search(limit=5, stage=chunk)` | 10,829 | 10,126 |
+| `context_assemble(budget=3000)` | 15,740 | 14,723 |
+| `project_get_state` | 1,423 | 1,099 |
+| `token_estimate` | 501 | 431 |
+
+In every call the text block was a JSON copy of the structured content. The MCP SDK emits both, so **if a host forwards
+both to the model the wire cost is about 2x** the structured size. This is a property of the SDK/host, not something the
+gateway's token accounting controls; the budget applies to the *package*, not the envelope. For `context_assemble` the
+whole response was 1.46x the package text (receipt, budget summary, notes and omitted list are extra). The default
+`output="text"` mode caps `omitted` at 10 compact entries to limit this.
+
+## Known limits of these benchmarks
+
+* One machine, one run per figure; no confidence intervals. Differences of a few percent are noise.
+* The self corpus is a moving target (74-76 files across sections) and tasks were labelled by the implementer.
+* Hand-labelled retrieval sets are small (18 tasks, 27 queries, 30 memory facts).
+* No comparison against other tools or against an LLM actually answering with/without the package: answer quality is
+  **not** measured, only package size, gold-file presence and budget compliance.
+* Estimated token counts only; no provider billing data was used.

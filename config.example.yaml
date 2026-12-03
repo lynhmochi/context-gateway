@@ -1,0 +1,118 @@
+# Context Gateway configuration. Every key below is shown with its DEFAULT value, so this file is a no-op
+# until you change something (tests/test_hardening.py asserts that it parses and equals the defaults).
+#
+# Lookup order (first hit wins): --config FILE, $CONTEXT_GATEWAY_CONFIG, ./context-gateway.yaml|yml|toml,
+# ./.context-gateway/config.yaml|yml|toml.   Precedence: defaults < file < environment (CG_SECTION__KEY=value).
+# Unknown keys are rejected on purpose so typos fail loudly.
+
+storage:
+  data_dir: .context-gateway        # relative paths resolve against the workspace; $CONTEXT_GATEWAY_HOME overrides
+  db_filename: gateway.db
+  busy_timeout_ms: 5000
+  backup_before_migration: true     # copy the database next to itself before applying a schema migration
+
+embedding:
+  provider: hashing                 # hashing (offline, weak) | sentence-transformers (extra) | openai-compatible | none
+  model: null                       # provider specific, e.g. all-MiniLM-L6-v2 or text-embedding-3-small
+  dim: 512                          # hashing embedder dimensionality
+  base_url: null                    # openai-compatible endpoint, e.g. http://localhost:11434/v1
+  api_key_env: OPENAI_API_KEY       # NAME of the env var holding the key; the key itself never goes in this file
+  batch_size: 32
+  timeout_s: 10.0
+  cache_enabled: true
+  min_score: null                   # override the provider's default semantic score floor
+  vector_backend: bruteforce        # sqlite-vec is accepted but NOT implemented: it warns and falls back to bruteforce
+
+tokens:
+  encoding: cl100k_base
+  tiktoken_mode: offline            # offline: use tiktoken only if its encoding is already cached | auto: may download | off
+  chars_per_token: 4.0              # heuristic used (and labelled "estimate") when tiktoken is not in use
+  default_budget: 8000
+  max_budget: 200000
+  allocation:                       # fractions of a package budget per category (profiles tune these)
+    task_instructions: 0.15
+    project_knowledge: 0.20
+    code: 0.35
+    historical: 0.10
+    constraints: 0.10
+    headroom: 0.10
+
+indexing:
+  exclude: []                       # extra gitignore-style patterns, e.g. ["vendor/", "*.min.js"]
+  include_extensions: null          # null = all known text/code types, or e.g. [".py", ".md"]
+  respect_gitignore: true
+  skip_generated: true              # node_modules, .venv, dist, build, __pycache__, lockfiles, ...
+  max_file_bytes: 1000000
+  max_files: 50000
+  chunk_max_chars: 2400
+  chunk_min_chars: 500
+  sensitive_patterns:               # files never read or indexed
+    - .env
+    - .env.*
+    - "*.pem"
+    - "*.key"
+    - "*.p12"
+    - "*.pfx"
+    - id_rsa
+    - id_rsa.*
+    - id_dsa
+    - id_ed25519
+    - "*.keystore"
+    - "*.jks"
+    - .npmrc
+    - .pypirc
+    - credentials.json
+    - secrets.*
+  watch: false                      # `serve --watch` turns this on
+  watch_debounce_s: 1.0
+  git_diff: true
+
+retrieval:
+  default_limit: 10
+  max_limit: 50
+  candidate_multiplier: 4
+  recency_half_life_days: 30.0
+  weight_lexical: 0.55
+  weight_semantic: 0.30
+  weight_recency: 0.10
+  weight_metadata: 0.05
+  rerank: true
+  query_cache_size: 256
+  max_response_tokens: 6000
+  max_full_source_tokens: 6000
+
+security:
+  allowed_roots: []                 # empty = any existing directory may be registered; set to confine project roots
+  redact_secrets: true
+  memory_secret_policy: redact      # redact | reject | allow
+  extra_secret_patterns: []         # additional regexes treated as secrets
+  wrap_untrusted: true              # label retrieved content as untrusted data
+
+analytics:
+  enabled: true
+  retention_days: 90
+
+assembly:
+  max_chunks_per_source: 3
+  near_duplicate_threshold: 0.88
+  min_relevance: 0.15
+  max_references: 8
+  pool_size: 12
+  profiles: {}                      # override/extend task profiles: {name: {allocation: {...}, kind_boost: {...}, weights: {...}}}
+  verify_sources: true              # re-hash files on disk before quoting them (detects stale index entries)
+
+memory:
+  half_life_days: {0: 3.0, 1: 120.0, 2: 365.0, 3: 365.0}      # per memory level; memories are down-weighted, never deleted for age
+  stale_after_days: {0: 14.0, 1: 365.0, 2: 1095.0, 3: 1095.0}
+  protected_kinds: [decision, architecture, constraint]
+  protected_min_level: 1
+  max_content_chars: 20000
+  conflict_detection: true
+  conflict_topic_overlap: 0.3
+  conflict_kinds: [decision, constraint, architecture, convention, interface, dependency]
+  always_include_importance: 0.8
+  auto_task_memory: true
+
+logging:
+  level: INFO                       # logs go to stderr as JSON lines (stdout is reserved for the MCP protocol)
+  json_format: true

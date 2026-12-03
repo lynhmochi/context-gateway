@@ -56,7 +56,7 @@ class TokenCounter:
             if cache is None or not cache.exists():
                 self.fallback_reason = (
                     f"tiktoken encoding {self.encoding_name!r} is not cached locally; "
-                    "run `context-gateway tokens warm` (downloads once) or set tokens.tiktoken_mode=auto"
+                    "set tokens.tiktoken_mode=auto to let tiktoken download it once, or accept the heuristic"
                 )
                 return
         try:

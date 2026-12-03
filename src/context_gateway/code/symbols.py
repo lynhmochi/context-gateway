@@ -1,5 +1,5 @@
 """Symbol and import extraction. Python uses the stdlib `ast`; other languages use conservative regex extractors.
-An optional tree-sitter adapter (see treesitter.py) is preferred when installed; LSP is an interface only."""
+tree-sitter is not implemented (regex is the fallback for every non-Python language); LSP is an interface only."""
 
 from __future__ import annotations
 

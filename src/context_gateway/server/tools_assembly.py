@@ -15,10 +15,18 @@ from .common import PID
 from .runtime import gateway_tool
 
 _MAX_OMITTED_SHOWN = 25
+_MAX_OMITTED_COMPACT = 10
+_COMPACT_OMITTED_KEYS = ("item_id", "location", "category", "reason", "tokens_if_included")
 
 
 def assemble_response(svc: Services, res: AssembleResult, output: str) -> AssembleOut:
     structured = output in ("structured", "both")
+    compact = output == "text"
+    omitted = res.omitted[: _MAX_OMITTED_COMPACT if compact else _MAX_OMITTED_SHOWN]
+    notes = list(res.notes)
+    if compact and res.omitted:
+        omitted = [{k: o[k] for k in _COMPACT_OMITTED_KEYS if k in o} for o in omitted]
+        notes.append("omitted entries are compact; call context_explain(package_id) or use output='both' for full explanations")
     return AssembleOut(
         package_id=res.package_id,
         project_id=res.project_id,
@@ -28,11 +36,11 @@ def assemble_response(svc: Services, res: AssembleResult, output: str) -> Assemb
         sections=res.sections() if structured else None,
         budget=res.budget,
         receipt=res.receipt,
-        omitted=res.omitted[:_MAX_OMITTED_SHOWN],
+        omitted=omitted,
         omitted_count=len(res.omitted),
         deduplicated=res.dedup,
         warnings=res.warnings,
-        notes=res.notes,
+        notes=notes,
         timing={"retrieval_ms": round(res.retrieval_ms, 2), "total_ms": res.elapsed_ms,
                 "candidates_considered": res.candidates_considered},
     )

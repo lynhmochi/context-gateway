@@ -67,6 +67,8 @@ def register(server: Any, svc: Services) -> None:
         out: dict[str, Any] = {**info, "created": created, "isolation": "all data is scoped to this project_id"}
         if index:
             out["index"] = report_summary(svc.index(info["project_id"]))
+        if svc.watchers.ensure(info["project_id"]):
+            out["watching"] = True
         return out
 
     @gateway_tool(

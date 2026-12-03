@@ -41,6 +41,13 @@ class EmbeddingService:
         self.db = db
         self.provider = provider or build_provider(settings.embedding)
         self.backend = backend or BruteForceBackend()
+        self.backend_note: str | None = None
+        if backend is None and settings.embedding.vector_backend != "bruteforce":
+            self.backend_note = (
+                f"vector_backend={settings.embedding.vector_backend!r} is not implemented in this version; "
+                "using brute-force cosine (the VectorBackend interface is where an ANN backend would plug in)"
+            )
+            log.warning(self.backend_note)
         self._failed_until = 0.0
         self._last_error: str | None = None
 
@@ -70,6 +77,7 @@ class EmbeddingService:
             "available": ok,
             "reason": reason,
             "vector_backend": self.backend.name,
+            "backend_note": self.backend_note,
             "quality": "approximate (feature hashing, no synonyms)" if self.provider.name == "hashing"
             else ("neural embeddings" if ok else "unavailable"),
         }
@@ -148,9 +156,9 @@ class EmbeddingService:
             return 0
         mk = self.provider.model_key
         rows = scope.query(
-            "SELECT c.id, c.content_hash, c.content FROM chunks c WHERE c.project_id = :project_id AND NOT EXISTS "
-            "(SELECT 1 FROM vectors v WHERE v.project_id = :project_id AND v.owner_type = 'chunk' "
-            "AND v.owner_id = c.id AND v.model_key = :mk) LIMIT :lim",
+            "SELECT c.id, c.content_hash, c.content FROM chunks c WHERE c.project_id = :project_id AND c.id NOT IN "
+            "(SELECT v.owner_id FROM vectors v WHERE v.project_id = :project_id AND v.owner_type = 'chunk' "
+            "AND v.model_key = :mk) LIMIT :lim",
             {"mk": mk, "lim": limit},
         )
         stale = scope.scalar(

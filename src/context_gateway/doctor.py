@@ -35,7 +35,9 @@ def run_doctor(svc: Services) -> list[dict[str, str]]:
     if desc.get("method") == "tiktoken":
         out.append(_check("tokenizer", "ok", f"tiktoken {desc.get('encoding')} (exact for OpenAI-family tokenizers; estimate for others)"))
     else:
-        out.append(_check("tokenizer", "warn", f"heuristic ESTIMATE ({desc.get('chars_per_token')} chars/token): {desc.get('fallback_reason')}"))
+        cpt = desc.get("chars_per_token")
+        ratio = f" ({cpt} chars/token)" if cpt else ""
+        out.append(_check("tokenizer", "warn", f"heuristic ESTIMATE{ratio}: {desc.get('fallback_reason')}"))
 
     orphan_fts = svc.db.scalar("SELECT count(*) FROM chunks_fts WHERE rowid NOT IN (SELECT id FROM chunks)", default=0)
     out.append(_check("fts-consistency", "ok" if not orphan_fts else "fail", f"{orphan_fts} orphaned FTS rows"))
@@ -52,6 +54,10 @@ def run_doctor(svc: Services) -> list[dict[str, str]]:
     else:
         out.append(_check("embeddings", "warn", f"{emb['provider']} unavailable: {emb['reason']}. Search falls back to lexical (keyword) only"))
     out.append(_check("lsp", "ok", f"adapter '{svc.lsp.name}' (interface only; reference finding is text-based)"))
+    if emb.get("backend_note"):
+        out.append(_check("vector-backend", "warn", emb["backend_note"]))
+    w = svc.watchers.status()
+    out.append(_check("watcher", "ok", f"{'enabled, watching ' + str(len(w['watching'])) + ' project(s)' if w['enabled'] else 'off (indexing.watch=false)'}"))
     for hook in getattr(svc, "doctor_hooks", []):
         out.extend(hook(svc))
     return out
@@ -65,6 +71,10 @@ def collect_stats(svc: Services, project_id: str) -> dict[str, Any]:
         "memory": svc.memory.counts(scope),
         "usage": svc.usage.summary(scope),
     }
+
+
+def _n(v: object) -> str:
+    return "n/a" if v is None else str(v)
 
 
 def _fmt_savings(s: dict[str, Any]) -> str:
@@ -94,11 +104,11 @@ def format_stats(stats: dict[str, Any]) -> str:
         hit = "n/a" if u["cache_hit_rate"] is None else f"{u['cache_hit_rate']:.0%}"
         lines.append(
             f"  retrieval: {u['retrieval_requests']} requests, cache hit rate {hit}, "
-            f"latency avg/p50/p95 {lat['avg']}/{lat['p50']}/{lat['p95']} ms"
+            f"latency avg/p50/p95 {_n(lat['avg'])}/{_n(lat['p50'])}/{_n(lat['p95'])} ms"
         )
         util = "n/a" if u["avg_budget_utilization"] is None else f"{u['avg_budget_utilization']:.0%}"
         lines.append(
-            f"  assembly: {u['packages']} packages, avg ~{u['avg_package_tokens_estimate']} tokens, avg budget utilization {util}"
+            f"  assembly: {u['packages']} packages, avg ~{_n(u['avg_package_tokens_estimate'])} tokens, avg budget utilization {util}"
         )
         lines.append(f"  duplicate context avoided: ~{u['duplicate_tokens_avoided_estimate']} tokens (ESTIMATE)")
         lines.append(f"  ESTIMATED savings vs. selected files: {_fmt_savings(u['estimated_savings_vs_selected_files'])}")
@@ -116,9 +126,9 @@ def format_usage(rep: dict[str, Any]) -> str:
     lines = [
         f"Usage report for '{rep['project_id']}' ({w['events']} events, {w['first_event']} .. {w['last_event']}); tokens: {rep['token_method']}",
         f"Retrieval: {r['requests']} requests ({r['by_entry_point']}), {r['documents_retrieved']} documents, {r['zero_result_requests']} empty, "
-        f"cache hits {r['cache_hits']} ({hit}), latency avg/p50/p95/max {lat['avg']}/{lat['p50']}/{lat['p95']}/{lat['max']} ms",
-        f"Assembly: {a['packages']} packages, {a['total_package_tokens_estimate']} tokens total (avg {a['avg_package_tokens_estimate']}), "
-        f"avg budget {a['avg_budget']}, utilization {util}, {a['over_budget_packages']} over budget, {a['empty_packages']} empty",
+        f"cache hits {r['cache_hits']} ({hit}), latency avg/p50/p95/max {_n(lat['avg'])}/{_n(lat['p50'])}/{_n(lat['p95'])}/{_n(lat['max'])} ms",
+        f"Assembly: {a['packages']} packages, {a['total_package_tokens_estimate']} tokens total (avg {_n(a['avg_package_tokens_estimate'])}), "
+        f"avg budget {_n(a['avg_budget'])}, utilization {util}, {a['over_budget_packages']} over budget, {a['empty_packages']} empty",
         f"Sources used: {rep['sources_used']['distinct']} distinct; top: "
         + (", ".join(f"{s['source_id']} x{s['packages']}" for s in rep["sources_used"]["top"][:5]) or "none"),
         f"Duplicates avoided: ~{d['total_tokens_avoided']} tokens (assemble {d['context_assemble']['items_removed']} items, "
