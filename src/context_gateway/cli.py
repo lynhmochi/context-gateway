@@ -188,54 +188,20 @@ def cmd_restore(args: argparse.Namespace) -> int:
     settings = load_settings(args.config, base=base)
     configure_logging("WARNING", settings.logging.json_format)
     remap = parse_remap_specs(args.remap)
-    if args.reindex and not remap:
-        raise InvalidInput("--reindex only applies to projects moved with --remap",
-                           hint="add --remap PROJECT_ID=NEW_ROOT, or run `index --project <id>` yourself")
     if not args.yes:
         raise InvalidInput("restore replaces the current database", hint="re-run with --yes to confirm (the current database is saved first)")
     info = restore_backup(settings.db_path(base), Path(args.file), settings.data_dir(base) / "backups",
                           remap=remap, guard=PathGuard(settings.security.allowed_roots))
     lines = [f"restored {info['path']} -> {info['restored_to']} ({info['projects']} project(s), schema v{info['schema_version']}"
              f"{', migrated' if info['migrations_applied'] else ''}); previous database saved at {info['safety_copy'] or '-'}"]
-    failed = False
-    if args.reindex:
-        info["reindexed"] = _reindex_remapped(settings, base, [r["project_id"] for r in info["remapped"]])
-        failed = any("error" in r for r in info["reindexed"])
-    reindexed = {r["project_id"]: r for r in info.get("reindexed", [])}
     for r in info["remapped"]:
-        done = reindexed.get(r["project_id"])
-        if done and "error" not in done:
-            lines.append(f"remapped {r['project_id']}: {r['old_root']} -> {r['new_root']}; old index cleared "
-                         f"({r['removed']['sources']} source(s)), memories kept, re-indexed {done['new']} file(s) "
-                         f"({done['error_count']} error(s))")
-            continue
         lines.append(f"remapped {r['project_id']}: {r['old_root']} -> {r['new_root']}; file index cleared "
                      f"({r['removed']['sources']} source(s)), memories kept. Rebuild it: {r['hint']}")
-        if done:
-            lines.append(f"error: re-index of {r['project_id']} failed ({done['error']}); the restore itself is complete, "
-                         f"run the command above")
     for s in info["stale_roots"]:
         lines.append(f"warning: project {s['project_id']} root {s['root_path']} does not exist here; "
                      f"restore again with --remap {s['project_id']}=<new root> to move it (nothing is relocated automatically)")
     _out(args, info, "\n".join(lines))
-    return 1 if failed else 0
-
-
-def _reindex_remapped(settings: Settings, base: Path, project_ids: list[str]) -> list[dict[str, Any]]:
-    """Rebuild the file index of the projects the operator just remapped; a failure in one does not stop the others."""
-    from .server.tools_project import report_summary
-
-    svc = Services(settings, base)
-    try:
-        out: list[dict[str, Any]] = []
-        for pid in project_ids:
-            try:
-                out.append({"project_id": pid, **report_summary(svc.index(pid))})
-            except Exception as e:  # noqa: BLE001 - reported per project, the restore already succeeded
-                out.append({"project_id": pid, "error": str(e)})
-        return out
-    finally:
-        svc.close()
+    return 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -487,10 +453,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--yes", action="store_true", help="confirm the overwrite; the current database is saved first")
     s.add_argument("--remap", action="append", metavar="PROJECT_ID=PATH",
                    help="move a restored project to a new root (validated against security.allowed_roots); its file "
-                        "index is cleared and must be rebuilt with `index` (or --reindex), memories are kept. Repeatable")
-    s.add_argument("--reindex", action="store_true",
-                   help="after the restore, rebuild the file index of every project moved with --remap (nothing is guessed "
-                        "for projects you did not remap)")
+                        "index is cleared and must be rebuilt with `index`, memories are kept. Repeatable")
     s.set_defaults(fn=cmd_restore)
 
     s = sub.add_parser("doctor", help="diagnose installation, database, tokenizer and embedding provider")
