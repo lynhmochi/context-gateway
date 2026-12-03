@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 from mcp import Client
 
-from context_gateway.code.lsp import LspError, LspLocation, index_to_utf16, utf16_to_index
+from context_gateway.code.lsp import LspError, LspLocation, PylspAdapter, index_to_utf16, utf16_to_index
 from context_gateway.errors import InvalidInput, NotFound, PathViolation
 from context_gateway.server.app import build_server
 from context_gateway.services import Services
@@ -323,6 +324,30 @@ def test_warm_pylsp_follows_edits_new_files_and_deletions_between_requests(tmp_p
     finally:
         svc.close()
     assert not svc.lsp._sessions
+
+
+def test_a_warm_server_is_not_served_a_stale_tree_after_an_edit_that_keeps_size_and_mtime(tmp_path: Path):
+    pytest.importorskip("pylsp")
+    root = tmp_path / "repo"
+    root.mkdir()
+    a, b = root / "a.py", root / "b.py"
+    a.write_text("def target():\n    return 1\n", encoding="utf-8")
+    b.write_text("import a\n\n\nx = a.target()\n", encoding="utf-8")
+    ad = PylspAdapter(work_dir=tmp_path / "w", timeout_s=60, idle_s=60)
+
+    def hits() -> list[tuple[str, int]]:
+        return sorted((Path(loc.path).name, loc.line) for loc in ad.references(root, a, 1, 5))
+
+    try:
+        assert hits() == [("a.py", 1), ("b.py", 4)]
+        st = b.stat()
+        b.write_text("import a\n\n\nx = 1 # target\n", encoding="utf-8")  # same length; the name stays in the text
+        os.utime(b, ns=(st.st_atime_ns, st.st_mtime_ns))
+        assert (b.stat().st_size, b.stat().st_mtime_ns) == (st.st_size, st.st_mtime_ns)
+        assert hits() == [("a.py", 1)]  # what a cold server answers; parso's mtime-keyed cache would still say b.py:4
+        assert ad.stats["spawned"] == 1 and ad.stats["reused"] == 1
+    finally:
+        ad.close()
 
 
 def test_utf16_column_conversion_round_trips():
