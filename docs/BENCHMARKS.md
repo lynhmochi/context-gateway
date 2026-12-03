@@ -335,6 +335,34 @@ after the write at the default, 0.11 s at 0.1 s); our scheduling adds the deboun
 deterministic scheduling tests (`tests/test_watcher_clock.py`) use an injected clock; one real-time test keeps the
 single-write delay under 1.2 s and fails (1.33 s) if the old timeout returns.
 
+## 11. `code_find_references`: lexical vs Python syntax analysis, scored against Jedi
+
+`python benchmarks\run_benchmarks.py --only refs` (`benchmarks/refs_eval.py`). Three real corpora indexed with the
+gateway: this repository (`src`, `tests`, `benchmarks`), the installed `_pytest` and the installed `mcp` package. 60
+symbols per corpus (hash-ordered Python definition names of length >= 4 that the old lexical search matched on at least
+3 lines), 180 in total, of which 27 are names defined in more than one place. Ground truth is Jedi 0.20.1
+`get_references` run at **every** definition of the name, scored per `(path, line)`. Jedi is an imperfect oracle (it
+cannot always infer receivers), so precision figures are a lower bound; they are for comparison between the two methods,
+not absolute accuracy. "code lines" are the types `definition`, `import`, `call`, `reference`; strings and comments are
+returned separately, typed and ranked last.
+
+| | lexical (before) | syntax analysis, code lines |
+| --- | --- | --- |
+| lines returned (180 symbols) | 3,108 | 1,352 (+ 1,069 typed string/comment lines) |
+| precision, micro | 23.1 % | 53.1 % |
+| precision, macro (mean per symbol) | 57.9 % | 73.4 % |
+| recall vs Jedi, micro / macro | 100 % / 100 % | 100 % / 100 % |
+| true lines lost by the filters | n/a | 0 |
+| median latency, cold / warm | 0.6 ms | 14-22 ms / 11-14 ms |
+
+Where the filter acted (23 symbols) precision went from 5.5 % to 37.8 % micro with no lost line; where it had nothing to
+remove (157 symbols) it is unchanged in kind (44.8 % to 56.6 %: only strings and comments left the code list). The
+first run lost 5 Jedi-proven lines (a function-local `from m import name` that was treated as a shadow of the module
+symbol); that case is fixed and covered by a test, and the figures above are from the re-run. Latency is the cost of
+re-reading and parsing the candidate files from disk (so results reflect edits made after indexing); parses are cached by
+content hash. Without `root`, or for files that do not parse, the previous chunk-regex path is used and the output says
+so in `syntax_analysis`.
+
 ## Known limits of these benchmarks
 
 * One machine, one run per figure; no confidence intervals. Differences of a few percent are noise.

@@ -14,13 +14,15 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Settings
-from ..errors import InvalidInput, NotFound
+from ..errors import GatewayError, InvalidInput, NotFound
 from ..security.untrusted import detect_injection, wrap_untrusted
 from ..storage.scope import ProjectScope
 from ..tokens.counter import TokenCounter
-from ..util import split_identifier
+from ..util import sha256_bytes, split_identifier
 from .lsp import LspAdapter, NullLspAdapter, utf16_to_index
-from .source import SourceReader
+from .pyrefs import AnalysisCache, Selected
+from .pyrefs import select as select_python_occurrences
+from .source import SourceReader, decode_bytes
 
 _IDENT = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 _IMPORT_LINE = re.compile(r"^\s*(?:from\s+\S+\s+import\b|import\b|(?:const|let|var)\s+.*=\s*require\(|use\s|using\s|#include\b|require\b)")
@@ -48,7 +50,12 @@ def is_test_path(path: str) -> bool:
 
 _LEXICAL_METHOD = ("lexical (text-based word-boundary match over indexed chunks; not semantic: same-named unrelated "
                    "symbols are not distinguished)")
-_REF_ORDER = {"definition": 0, "import": 1, "call": 2, "reference": 3, "comment": 4}
+_SYNTAX_METHOD = ("lexical + python syntax (word match over indexed chunks; Python files are re-read and tokenized so "
+                  "strings and comments are typed separately and parameters, keyword arguments, function-local "
+                  "shadows, import-path parts and attributes of unrelated objects are filtered with counts in "
+                  "`filtered`; not type inference: same-named members of different classes are not distinguished)")
+_REF_ORDER = {"definition": 0, "import": 1, "call": 2, "reference": 3, "string": 4, "comment": 5}
+_CANDIDATE_CHUNKS = 400  # chunk rows scanned per reference lookup
 
 
 def _word_re(symbol: str) -> re.Pattern[str]:
@@ -89,6 +96,7 @@ class CodeIntel:
         self.tokens = tokens
         self.reader = reader
         self.lsp: LspAdapter = lsp or NullLspAdapter()
+        self._py_cache = AnalysisCache()
 
     # ------------------------------------------------------------------ symbols
     def symbol_lookup(
@@ -190,6 +198,7 @@ class CodeIntel:
         path: str | None = None,
         line: int | None = None,
         column: int | None = None,
+        include_unrelated: bool = False,
     ) -> dict[str, Any]:
         symbol = (symbol or "").strip().split(".")[-1]
         if not _IDENT.match(symbol):
@@ -210,43 +219,111 @@ class CodeIntel:
         pattern = _word_re(symbol)
         call_re = re.compile(rf"(?<![\w$]){re.escape(symbol)}\s*\(")
         chunk_rows = scope.query(
-            "SELECT c.start_line, c.content, s.path, s.id AS sid FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid "
+            "SELECT c.start_line, c.content, s.path, s.language, s.content_hash, s.mtime_ns, s.size "
+            "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid "
             "JOIN sources s ON s.id = c.source_id AND s.project_id = c.project_id "
-            f"WHERE chunks_fts MATCH :q AND c.project_id = :project_id{filt} ORDER BY s.path, c.start_line LIMIT 400",
+            f"WHERE chunks_fts MATCH :q AND c.project_id = :project_id{filt} ORDER BY s.path, c.start_line LIMIT {_CANDIDATE_CHUNKS}",
             {"q": f'"{symbol}"', **params},
         )
-        defs = self._definition_lines(scope, symbol)
-        refs: list[dict[str, Any]] = []
-        seen: set[tuple[str, int]] = set()
+        defs = self._definitions(scope, symbol)
+        def_lines = {(d["path"], int(d["start_line"])) for d in defs}
+        py_defs = [d for d in defs if d["language"] == "python"]
+        known = bool(py_defs)  # without an indexed Python definition nothing can be called unrelated
+        member_def = any(d["parent"] or d["kind"] == "method" for d in py_defs)
+        by_path: dict[str, list[Any]] = defaultdict(list)
         for r in chunk_rows:
-            if not include_tests and is_test_path(r["path"]):
-                continue
-            for i, text in enumerate(r["content"].split("\n")):
-                if not pattern.search(text):
+            if include_tests or not is_test_path(r["path"]):
+                by_path[r["path"]].append(r)
+        refs: list[dict[str, Any]] = []
+        filtered: dict[str, int] = defaultdict(int)
+        analysed = regex_fallback = 0
+        for rel_path, rows in by_path.items():
+            if root is not None and rows[0]["language"] == "python":
+                got = self._python_refs(
+                    root, rows[0], symbol, def_lines={ln for (p, ln) in def_lines if p == rel_path}, known=known,
+                    member_def=member_def, keep_all=include_unrelated,
+                )
+                if got is not None:
+                    refs.extend(got[0])
+                    for reason, n in got[1].items():
+                        filtered[reason] += n
+                    analysed += 1
                     continue
-                ln = int(r["start_line"]) + i
-                if (r["path"], ln) in seen:
-                    continue
-                seen.add((r["path"], ln))
-                refs.append({"path": r["path"], "line": ln, "type": _ref_type(text, (r["path"], ln) in defs, call_re),
-                             "text": text.strip()[:200], "is_test": is_test_path(r["path"])})
-        out = _references_out(symbol, refs, limit, _LEXICAL_METHOD,
+                regex_fallback += 1
+            seen: set[int] = set()
+            for r in rows:
+                for i, text in enumerate(r["content"].split("\n")):
+                    ln = int(r["start_line"]) + i
+                    if ln in seen or not pattern.search(text):
+                        continue
+                    seen.add(ln)
+                    refs.append({"path": rel_path, "line": ln, "type": _ref_type(text, (rel_path, ln) in def_lines, call_re),
+                                 "text": text.strip()[:200], "is_test": is_test_path(rel_path)})
+        out = _references_out(symbol, refs, limit, _SYNTAX_METHOD if analysed else _LEXICAL_METHOD,
                               "" if refs else "no references found in the indexed sources")
+        if analysed:
+            out["filtered"] = dict(filtered)
+            out["syntax_analysis"] = {"python_files_analysed": analysed, "python_files_regex_fallback": regex_fallback}
+        if len(chunk_rows) >= _CANDIDATE_CHUNKS:
+            out["note"] = (f"candidate limit reached ({_CANDIDATE_CHUNKS} chunks, ordered by path): later files were not "
+                           f"scanned; narrow with path_prefix. {out['note']}").strip()
         if fallback_reason:
             out["lsp_fallback_reason"] = fallback_reason
             out["note"] = (f"language server not used ({fallback_reason}); lexical results may include unrelated "
                            f"same-named symbols. {out['note']}").strip()
         return out
 
+    def _definitions(self, scope: ProjectScope, symbol: str) -> list[Any]:
+        return scope.query(
+            "SELECT s.path, s.language, y.start_line, y.kind, y.parent FROM symbols y "
+            "JOIN sources s ON s.id = y.source_id AND s.project_id = y.project_id "
+            "WHERE y.project_id = :project_id AND y.name = :n",
+            {"n": symbol},
+        )
+
     def _definition_lines(self, scope: ProjectScope, symbol: str) -> set[tuple[str, int]]:
-        return {
-            (r["path"], int(r["start_line"]))
-            for r in scope.query(
-                "SELECT s.path, y.start_line FROM symbols y JOIN sources s ON s.id = y.source_id AND s.project_id = y.project_id "
-                "WHERE y.project_id = :project_id AND y.name = :n",
-                {"n": symbol},
-            )
-        }
+        return {(r["path"], int(r["start_line"])) for r in self._definitions(scope, symbol)}
+
+    def _python_refs(
+        self, root: Path, row: Any, symbol: str, *, def_lines: set[int], known: bool, member_def: bool, keep_all: bool,
+    ) -> tuple[list[dict[str, Any]], dict[str, int]] | None:
+        """Syntax-aware references in one Python file read from disk, or None to use the chunk-regex path."""
+        rel = row["path"]
+        try:
+            state, data = self.reader.freshness(root, row)
+            if state == "missing":
+                return None
+            if data is None:
+                data = self.reader.guard.resolve_in_project(root, rel).read_bytes()
+        except (OSError, GatewayError):
+            return None
+        text = decode_bytes(data)
+        analysis = self._py_cache.get(row["content_hash"] if state == "fresh" else sha256_bytes(data), lambda: text)
+        if analysis is None:
+            return None
+        kept, dropped = select_python_occurrences(
+            analysis, symbol, def_lines=def_lines, known=known, has_member_def=member_def, keep_all=keep_all,
+        )
+        if not kept:
+            return [], dropped
+        if self.settings.security.redact_secrets:
+            red = self.reader.secrets.redact(text)
+            if red.count and red.text.count("\n") != text.count("\n"):
+                return None  # redaction moved line numbers; the indexed (already redacted) chunks are the safe source
+            text = red.text
+        lines = text.replace("\r\n", "\n").split("\n")
+        best: dict[int, Selected] = {}
+        for sel in kept:
+            cur = best.get(sel.line)
+            if cur is None or (_REF_ORDER[sel.type], sel.col) < (_REF_ORDER[cur.type], cur.col):
+                best[sel.line] = sel
+        tests = is_test_path(rel)
+        refs = [
+            {"path": rel, "line": ln, "column": sel.col, "type": sel.type,
+             "text": (lines[ln - 1] if 0 < ln <= len(lines) else "").strip()[:200], "is_test": tests}
+            for ln, sel in sorted(best.items())
+        ]
+        return refs, dropped
 
     def _lsp_references(
         self, scope: ProjectScope, root: Path, symbol: str, path: str, line: int, column: int | None, *,

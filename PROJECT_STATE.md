@@ -86,7 +86,7 @@ Loop: pick a member, implement with focused tests, measure on a corpus, update t
 
 | # | Member | Target | Acceptance criterion | Result |
 |---|---|---|---|---|
-| 1a | References lexical by default | IMPROVED | Python lexical refs classify tokens: precision vs Jedi ground truth on >=30 symbols rises, recall not lower | open |
+| 1a | References lexical by default | IMPROVED | Python lexical refs classify tokens: precision vs Jedi ground truth on >=30 symbols rises, recall not lower | IMPROVED (Python). Stdlib tokenize+ast analyser (code/pyrefs.py) types each match as definition/import/call/reference/string/comment and drops keyword-argument names, import-path components, shadowing locals and attributes of unrelated objects. Vs Jedi on 180 symbols / 3 real corpora: lines returned 3,108 -> 1,352, micro precision 23.1 % -> 53.1 %, recall 100 % -> 100 %, 0 Jedi-proven lines lost (docs/BENCHMARKS.md s11). Cost 11-22 ms/query (disk re-read, parse cache). JS/TS: see 1f; other languages: 1g. Still lexical for generalized resolution (no type inference): BOUNDARY without an LSP. |
 | 1b | LSP covers Python only | EXTERNAL/RULED OUT | other-language servers are absent here and repository-selected binaries must not be run; no adapter ships without a runnable server | open |
 | 1c | LSP needs a position | IMPROVED | `symbol` only resolves a unique definition from the index; ambiguity falls back with a reason | open |
 | 1d | One server per request, no cache | IMPROVED | warm per-project server, invalidated on file change, idle-expiring, closed on shutdown; measured request latency vs cold; stale-result test | open |

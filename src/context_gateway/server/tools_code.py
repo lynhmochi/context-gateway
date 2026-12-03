@@ -71,10 +71,13 @@ def register(server: Any, svc: Services) -> None:
         svc,
         "code_find_references",
         "Find where an identifier is used: definitions, imports, calls and other references with file:line and the "
-        "line text. Default is LEXICAL (word-boundary match over indexed chunks), so same-named unrelated symbols are "
-        "not distinguished. When the gateway has a local language server enabled (code.lsp = \"pylsp\") and you pass "
-        "the position of a use or definition (path + line, optional 1-based column) in a Python file, references are "
-        "resolved semantically; `method` says which was used and `lsp_fallback_reason` why the server was not.",
+        "line text. Default is LEXICAL (word-boundary match over indexed chunks); Python files are additionally "
+        "tokenized so strings/comments rank last and parameters, keyword arguments, function-local shadows and "
+        "attributes of unrelated objects are filtered (counted in `filtered`; pass include_unrelated=true to keep "
+        "them). Same-named members of different classes are still not distinguished. When the gateway has a local "
+        "language server enabled (code.lsp = \"pylsp\") and you pass the position of a use or definition (path + "
+        "line, optional 1-based column) in a Python file, references are resolved semantically; `method` says which "
+        "was used and `lsp_fallback_reason` why the server was not.",
     )
     def code_find_references(
         project_id: PID,
@@ -85,11 +88,12 @@ def register(server: Any, svc: Services) -> None:
         path: Annotated[str | None, Field(max_length=1000)] = None,
         line: Annotated[int | None, Field(ge=1)] = None,
         column: Annotated[int | None, Field(ge=1)] = None,
+        include_unrelated: Annotated[bool, Field(description="Keep Python matches the syntax analysis would drop.")] = False,
     ) -> ReferencesOut:
         data = svc.intel.find_references(
             svc.scope(project_id), symbol, path_prefix=path_prefix, limit=limit, include_tests=include_tests,
-            root=svc.projects.root_of(project_id) if path is not None or line is not None or column is not None else None,
-            path=path, line=line, column=column,
+            root=svc.projects.root_of(project_id), path=path, line=line, column=column,
+            include_unrelated=include_unrelated,
         )
         return ReferencesOut(project_id=project_id, **data)
 
