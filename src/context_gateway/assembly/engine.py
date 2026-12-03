@@ -308,7 +308,7 @@ class AssemblyEngine:
                     continue
                 s.similar_to = {"item_id": verdict.of, "similarity": verdict.similarity,
                                 "differs_in": verdict.differs_in,
-                                "note": "kept: near-identical text but critical terms (numbers/negations) differ"}
+                                "note": "kept: similar text differs in more than formatting"}
             if not s.required and per_source[c.source_id] >= cfg.max_chunks_per_source:
                 drop(s, "per_source_limit", f"{cfg.max_chunks_per_source} chunks already included from {c.source_id}")
                 continue

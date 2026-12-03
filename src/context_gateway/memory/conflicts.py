@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..assembly.dedup import jaccard
+from ..assembly.dedup import jaccard, normalized_content
 from ..util import content_words, normalize_text
 
 _NEG = frozenset(
@@ -42,6 +42,7 @@ _NOT_A_CHOICE = frozenset(
 )
 _GENERIC_TOPIC = frozenset("use using used project system we should must will always never code".split())
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+_BOUND = re.compile(r"(?<=\w)\s*([<>]=?)\s*(?=[+-]?\d)")
 
 
 @dataclass
@@ -102,6 +103,14 @@ def compare(
     nums_a, nums_b = set(_NUMBER.findall(a_text)), set(_NUMBER.findall(b_text))
     if nums_a - nums_b and nums_b - nums_a:
         signals.append({"type": "numbers", "detail": f"different values: {sorted(nums_a - nums_b)[:3]} vs {sorted(nums_b - nums_a)[:3]}"})
+
+    # Compare directions only in otherwise identical rules. Two inclusive bounds can meet at equality.
+    left, right = normalized_content(a_content), normalized_content(b_content)
+    if _BOUND.sub(" <bound> ", left) == _BOUND.sub(" <bound> ", right):
+        for x, y in zip(_BOUND.findall(left), _BOUND.findall(right)):
+            if x[0] != y[0] and (len(x) == 1 or len(y) == 1):
+                signals.append({"type": "bound", "detail": f"opposite numeric bounds in the same rule: {x} vs {y}"})
+                break
 
     for x, y in _ANTONYMS:
         if (x in wa and y in wb and x not in wb and y not in wa) or (y in wa and x in wb and y not in wb and x not in wa):

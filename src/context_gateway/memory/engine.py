@@ -8,7 +8,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from ..assembly.dedup import normalized_hash
+from ..assembly.dedup import normalized_content, normalized_hash
 from ..config import Settings
 from ..embeddings.service import EmbeddingService
 from ..errors import (
@@ -328,10 +328,12 @@ class MemoryEngine:
         text = f"{title}\n{content}"
         nh = normalized_hash(text)
         if dedupe:
-            existing = scope.query_one(
-                "SELECT * FROM memories WHERE project_id = :project_id AND normalized_hash = :nh AND status = 'active' ORDER BY id LIMIT 1",
+            matches = scope.query(
+                "SELECT * FROM memories WHERE project_id = :project_id AND normalized_hash = :nh AND status = 'active' ORDER BY id",
                 {"nh": nh},
             )
+            normalized = normalized_content(text)
+            existing = next((r for r in matches if normalized_content(f"{r['title']}\n{r['content']}") == normalized), None)
             if existing is not None:
                 return {
                     "memory": self.view(existing), "created": False, "deduplicated": True, "conflicts": [],

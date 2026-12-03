@@ -237,7 +237,7 @@ def register(server: Any, svc: Services) -> None:
             if verdict is not None:
                 row |= {"similar_to": verdict.of, "similarity": verdict.similarity, "differs_in": verdict.differs_in}
                 similar.append({**row, "kept": True,
-                                "note": "near-identical wording but numbers/negations/limits differ; both kept on purpose"})
+                                "note": "similar text differs in more than formatting; both kept on purpose"})
             idx.add(ident, text, h)
             unique.append(row)
             after += tok

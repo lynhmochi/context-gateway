@@ -85,6 +85,20 @@ def test_validation_errors(svc: Services, scope):
         svc.memory.get(scope, "mem_missing")
 
 
+def test_opposing_decision_operators_do_not_share_a_memory(svc: Services, scope):
+    def store(rule):
+        return svc.memory.create(scope, title="Queue admission", kind="decision", content=rule)
+
+    lower = store("Accept when delay < 3.")
+    upper = store("Accept when delay > 3.")
+    assert upper["created"] and lower["memory"]["memory_id"] != upper["memory"]["memory_id"]
+    assert len(upper["conflicts"]) == 1 and "bound" in upper["conflicts"][0]["reason"]
+    assert store("Accept when delay   > 3.")["memory"]["memory_id"] == upper["memory"]["memory_id"]
+    assert not store("Accept when priority > 3.")["conflicts"]
+    assert not store("Accept when weight <= 3.")["conflicts"]
+    assert not store("Accept when weight >= 3.")["conflicts"]  # these rules intersect at 3
+
+
 # ------------------------------------------------------------------------------------------ scenario 7
 def test_scenario_07_restart_preserves_memories(tmp_path: Path, repo: Path):
     s1 = Services(make_settings(tmp_path), tmp_path)

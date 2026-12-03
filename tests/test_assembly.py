@@ -248,6 +248,22 @@ async def test_context_deduplicate_with_item_ids_and_previous(svc: Services, pro
         assert len(r.structured_content["unique"]) == len(ids) and r.structured_content["warnings"]
 
 
+async def test_near_copies_preserve_material_edits(svc: Services, project: str):
+    preamble = " ".join(f"queue_{i}" for i in range(120))
+    base = preamble + " retry(1) with floor 1 and cap 8; never pause, allow drain; use Redis."
+    variants = [
+        base.replace("retry(1)", "retry(8)"), base.replace("floor 1", "floor -1"),
+        base.replace("never pause, allow drain", "allow pause, never drain"), base.replace("Redis", "SQLite"),
+        base + "\n# Never retry a rejected batch.",
+    ]
+    items = [{"id": str(i), "text": t} for i, t in enumerate([base, *variants, base.replace("(1)", "( 1 )"),
+                                                               base + "\n// End of file\n"])]
+    async with Client(build_server(svc)) as c:
+        out = (await c.call_tool("context_deduplicate", {"project_id": project, "items": items})).structured_content
+    assert [r["id"] for r in out["unique"]] == ["0", "1", "2", "3", "4", "5"]
+    assert [(r["id"], r["kind"]) for r in out["duplicates"]] == [("6", "near_duplicate"), ("7", "near_duplicate")]
+
+
 # ------------------------------------------------------------------------------------ scenario 12
 def test_scenario_12_provenance_receipts(svc: Services, project: str, repo: Path):
     res = assemble(svc, project, profile="coding")
