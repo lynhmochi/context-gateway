@@ -125,6 +125,13 @@ Tool results are returned both as structured content and, because the MCP SDK du
 `context_assemble` returns the package text (default `output="text"`) with a compact budget/receipt envelope; pass
 `output="structured"` or `"both"` for full detail. Measured sizes are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+`strategy="fill"` (default, also `assembly.strategy` and `assemble --strategy`) spends the budget on the best-ranked
+items. `strategy="compact"` stops adding optional items once they add little: an item is left out (reason
+`low_marginal_value`, with the score or overlap in `detail`) when its score is below
+`assembly.compact_relative_floor` (0.5) x the best optional score, or fewer than `assembly.compact_min_novelty` (30 %)
+of its terms are new to the package. Required constraints, decision/constraint memories and generated overviews are
+never left out by this rule; items dedup flagged as differing variants of each other are kept or left out together.
+
 ## Memory model
 
 | Level | Holds |
@@ -212,8 +219,11 @@ versioned migrations; `context-gateway backup` / `restore` (restore with the ser
 * Dedup drops only certain copies (same bytes, line endings/outer whitespace, or identical Python tokens for
   `language="python"`). Case, indentation and literal whitespace are significant, so reformatted prose and other
   languages are kept and flagged, which costs tokens (benchmark: 7.6k-9.4k more than the old folding rule).
-* Condensation is extractive, not LLM-written. Assembly can fill much of the budget after finding a relevant file.
-  `assembly.min_relevance` filters low-scored optional items; a score floor is not proof the task has enough evidence.
+* Condensation is extractive, not LLM-written. The default `fill` strategy uses most of the budget (benchmark mean
+  0.90-0.99 of usable). The opt-in `compact` strategy stops when evidence runs out or repeats (8k: 6,509 -> 4,700
+  mean tokens; 4k: 3,556 -> 3,342) with unchanged file-level gold recall, but that benchmark cannot show whether the
+  left-out secondary context (callers, docs, tests) mattered, so `fill` stays the default. Neither strategy proves the
+  task has enough evidence; `assembly.min_relevance` is a plain score floor.
 * stdio transport only; no authentication (the server trusts its local client). Tested only with `mcp` 2.3.x.
 * The query cache is per process; the file watcher's run count is timing-dependent; junction protection was
   exercised on Windows only. A backup restored on another machine keeps its recorded roots and reports missing ones

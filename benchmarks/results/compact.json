@@ -1,0 +1,222 @@
+{
+  "machine": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 140 Stepping 2, GenuineIntel",
+    "logical_cpus": 8,
+    "ram_gb": 15.8,
+    "python": "3.12.16",
+    "sqlite": "3.54.1",
+    "gateway": "0.1.0",
+    "mcp_sdk": "2.3.0",
+    "tiktoken": "0.14.0"
+  },
+  "independent_counter": "tiktoken:cl100k_base",
+  "gateway_counter": "chars/4 heuristic (tiktoken_mode=off) unless a section says otherwise",
+  "started": "2026-12-03 20:34:30",
+  "packages": {
+    "corpus": {
+      "files": 78,
+      "full_repo_tokens_estimate": 150888
+    },
+    "budgets": {
+      "2000": {
+        "tasks": 18,
+        "mean_package_tokens": 1764,
+        "mean_utilization_of_usable": 0.98,
+        "tasks_below_80pct_of_usable": "0/18",
+        "mean_items_placed": 8.3,
+        "mean_items_left_out_low_marginal_value": 0.0,
+        "mean_independent_tokens": 1833,
+        "package_pct_of_full_repo": 1.17,
+        "mean_selected_files_tokens": 21030,
+        "package_vs_selected_files_whole_pct": 9.5,
+        "mean_gold_files_whole_tokens": 3642,
+        "package_vs_gold_files_whole_pct": 98.0,
+        "gold_file_recall_as_content": 0.917,
+        "gold_file_recall_any_form_incl_pointers": 0.917,
+        "tasks_with_a_gold_file_as_content": "17/18",
+        "tasks_with_a_gold_file_in_search_top5": "17/18",
+        "within_budget": "18/18"
+      },
+      "4000": {
+        "tasks": 18,
+        "mean_package_tokens": 3556,
+        "mean_utilization_of_usable": 0.988,
+        "tasks_below_80pct_of_usable": "0/18",
+        "mean_items_placed": 12.7,
+        "mean_items_left_out_low_marginal_value": 0.0,
+        "mean_independent_tokens": 3583,
+        "package_pct_of_full_repo": 2.36,
+        "mean_selected_files_tokens": 27595,
+        "package_vs_selected_files_whole_pct": 13.7,
+        "mean_gold_files_whole_tokens": 3642,
+        "package_vs_gold_files_whole_pct": 197.7,
+        "gold_file_recall_as_content": 0.944,
+        "gold_file_recall_any_form_incl_pointers": 0.944,
+        "tasks_with_a_gold_file_as_content": "17/18",
+        "tasks_with_a_gold_file_in_search_top5": "17/18",
+        "within_budget": "18/18"
+      },
+      "8000": {
+        "tasks": 18,
+        "mean_package_tokens": 6509,
+        "mean_utilization_of_usable": 0.904,
+        "tasks_below_80pct_of_usable": "2/18",
+        "mean_items_placed": 16.2,
+        "mean_items_left_out_low_marginal_value": 0.0,
+        "mean_independent_tokens": 6429,
+        "package_pct_of_full_repo": 4.31,
+        "mean_selected_files_tokens": 32334,
+        "package_vs_selected_files_whole_pct": 21.1,
+        "mean_gold_files_whole_tokens": 3642,
+        "package_vs_gold_files_whole_pct": 356.7,
+        "gold_file_recall_as_content": 0.944,
+        "gold_file_recall_any_form_incl_pointers": 0.944,
+        "tasks_with_a_gold_file_as_content": "17/18",
+        "tasks_with_a_gold_file_in_search_top5": "17/18",
+        "within_budget": "18/18"
+      }
+    },
+    "min_relevance": 0.15,
+    "strategy": "fill",
+    "note": "package_tokens is the gateway's own estimate of the assembled text; 'selected files whole' is what an agent would spend reading in full every file the package drew from; 'gold files' were hand-labelled per task"
+  },
+  "packages_bench_seconds": 4.4,
+  "packages-compact": {
+    "corpus": {
+      "files": 78,
+      "full_repo_tokens_estimate": 150888
+    },
+    "budgets": {
+      "2000": {
+        "tasks": 18,
+        "mean_package_tokens": 1759,
+        "mean_utilization_of_usable": 0.977,
+        "tasks_below_80pct_of_usable": "0/18",
+        "mean_items_placed": 7.2,
+        "mean_items_left_out_low_marginal_value": 4.3,
+        "mean_independent_tokens": 1812,
+        "package_pct_of_full_repo": 1.17,
+        "mean_selected_files_tokens": 18632,
+        "package_vs_selected_files_whole_pct": 10.8,
+        "mean_gold_files_whole_tokens": 3642,
+        "package_vs_gold_files_whole_pct": 97.6,
+        "gold_file_recall_as_content": 0.917,
+        "gold_file_recall_any_form_incl_pointers": 0.917,
+        "tasks_with_a_gold_file_as_content": "17/18",
+        "tasks_with_a_gold_file_in_search_top5": "17/18",
+        "within_budget": "18/18"
+      },
+      "4000": {
+        "tasks": 18,
+        "mean_package_tokens": 3342,
+        "mean_utilization_of_usable": 0.928,
+        "tasks_below_80pct_of_usable": "3/18",
+        "mean_items_placed": 10.4,
+        "mean_items_left_out_low_marginal_value": 4.5,
+        "mean_independent_tokens": 3331,
+        "package_pct_of_full_repo": 2.21,
+        "mean_selected_files_tokens": 23912,
+        "package_vs_selected_files_whole_pct": 15.2,
+        "mean_gold_files_whole_tokens": 3642,
+        "package_vs_gold_files_whole_pct": 179.6,
+        "gold_file_recall_as_content": 0.944,
+        "gold_file_recall_any_form_incl_pointers": 0.944,
+        "tasks_with_a_gold_file_as_content": "17/18",
+        "tasks_with_a_gold_file_in_search_top5": "17/18",
+        "within_budget": "18/18"
+      },
+      "8000": {
+        "tasks": 18,
+        "mean_package_tokens": 4700,
+        "mean_utilization_of_usable": 0.653,
+        "tasks_below_80pct_of_usable": "13/18",
+        "mean_items_placed": 11.1,
+        "mean_items_left_out_low_marginal_value": 5.2,
+        "mean_independent_tokens": 4600,
+        "package_pct_of_full_repo": 3.12,
+        "mean_selected_files_tokens": 24958,
+        "package_vs_selected_files_whole_pct": 19.7,
+        "mean_gold_files_whole_tokens": 3642,
+        "package_vs_gold_files_whole_pct": 216.3,
+        "gold_file_recall_as_content": 0.944,
+        "gold_file_recall_any_form_incl_pointers": 0.944,
+        "tasks_with_a_gold_file_as_content": "17/18",
+        "tasks_with_a_gold_file_in_search_top5": "17/18",
+        "within_budget": "18/18"
+      }
+    },
+    "min_relevance": 0.15,
+    "strategy": "compact",
+    "compact_relative_floor": 0.5,
+    "compact_min_novelty": 0.3,
+    "note": "package_tokens is the gateway's own estimate of the assembled text; 'selected files whole' is what an agent would spend reading in full every file the package drew from; 'gold files' were hand-labelled per task"
+  },
+  "packages-compact_bench_seconds": 4.1,
+  "packages-compact-sweep": {
+    "settings": {
+      "floor=0.0,novelty=0.0": {
+        "4000": {
+          "mean_package_tokens": 3556,
+          "gold_file_recall_as_content": 0.944,
+          "tasks_with_a_gold_file_as_content": "17/18"
+        },
+        "8000": {
+          "mean_package_tokens": 6509,
+          "gold_file_recall_as_content": 0.944,
+          "tasks_with_a_gold_file_as_content": "17/18"
+        }
+      },
+      "floor=0.4,novelty=0.2": {
+        "4000": {
+          "mean_package_tokens": 3512,
+          "gold_file_recall_as_content": 0.944,
+          "tasks_with_a_gold_file_as_content": "17/18"
+        },
+        "8000": {
+          "mean_package_tokens": 5823,
+          "gold_file_recall_as_content": 0.944,
+          "tasks_with_a_gold_file_as_content": "17/18"
+        }
+      },
+      "floor=0.5,novelty=0.3": {
+        "4000": {
+          "mean_package_tokens": 3342,
+          "gold_file_recall_as_content": 0.944,
+          "tasks_with_a_gold_file_as_content": "17/18"
+        },
+        "8000": {
+          "mean_package_tokens": 4700,
+          "gold_file_recall_as_content": 0.944,
+          "tasks_with_a_gold_file_as_content": "17/18"
+        }
+      },
+      "floor=0.6,novelty=0.4": {
+        "4000": {
+          "mean_package_tokens": 2825,
+          "gold_file_recall_as_content": 0.944,
+          "tasks_with_a_gold_file_as_content": "17/18"
+        },
+        "8000": {
+          "mean_package_tokens": 3210,
+          "gold_file_recall_as_content": 0.944,
+          "tasks_with_a_gold_file_as_content": "17/18"
+        }
+      },
+      "floor=0.7,novelty=0.5": {
+        "4000": {
+          "mean_package_tokens": 2155,
+          "gold_file_recall_as_content": 0.944,
+          "tasks_with_a_gold_file_as_content": "17/18"
+        },
+        "8000": {
+          "mean_package_tokens": 2239,
+          "gold_file_recall_as_content": 0.944,
+          "tasks_with_a_gold_file_as_content": "17/18"
+        }
+      }
+    },
+    "note": "gold recall is file-level: it shows whether the hand-labelled file is delivered, not whether secondary context (callers, docs, tests) that a stricter gate drops was needed"
+  },
+  "packages-compact-sweep_bench_seconds": 13.9
+}

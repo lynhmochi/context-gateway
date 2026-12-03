@@ -121,7 +121,11 @@ file) is only available through `context_retrieve(full_source=true)`, token-capp
 2. **Filter**: already supplied (`previous_context_ids`; a package id or item ids) → certain duplicates (exact bytes,
    line-ending/outer-whitespace only, identical Python tokens) → per-source cap → minimum relevance.
 3. **Allocate** the usable budget (`budget − 10 % headroom`) to categories per profile, with rollover.
-4. **Place** each item as `full` → `condensed` (extractive) → `reference` (pointer only) until it fits.
+4. **Place** each item as `full` → `condensed` (extractive) → `reference` (pointer only) until it fits. With
+   `strategy="compact"` (opt-in; default `fill`) an optional item is first checked by `_CompactGate`: it is left out
+   as `low_marginal_value` if its score is below `compact_relative_floor` × the best optional score or less than
+   `compact_min_novelty` of its terms are new to the content already placed. Protected memories, the `constraints`
+   category and generated overviews bypass the gate, and items dedup flagged as differing variants share one decision.
 5. **Verify** on the *rendered* package text with the token counter and downgrade until `used ≤ usable`.
 6. **Receipt**: package id, item ids, hashes, token estimates, timestamp, what was omitted and why.
 

@@ -1,8 +1,9 @@
 # Benchmarks
 
 Everything below was **measured by `benchmarks/run_benchmarks.py`** on one machine, in one run, and is stored with the
-machine description in [`benchmarks/results/latest.json`](../benchmarks/results/latest.json) (original run) and
-[`benchmarks/results/hardening.json`](../benchmarks/results/hardening.json) (follow-up). Nothing here is
+machine description in [`benchmarks/results/latest.json`](../benchmarks/results/latest.json) (original run),
+[`benchmarks/results/hardening.json`](../benchmarks/results/hardening.json) (follow-up) and
+[`benchmarks/results/compact.json`](../benchmarks/results/compact.json) (fill vs compact assembly). Nothing here is
 hard-coded or projected. Re-run it yourself; numbers will differ on your hardware and the "self" corpus changes as this
 repository changes.
 
@@ -22,6 +23,8 @@ python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing 
 $env:HF_HUB_OFFLINE = "1"
 $env:CG_TEST_SENTENCE_MODEL = "C:\models\all-MiniLM-L6-v2"   # existing local model directory
 python benchmarks\run_benchmarks.py --only latency,latency-vec,memory-local,dedup,packages,packages-strict --out logs\hardening.json
+# fill vs opt-in compact assembly, plus the compact threshold sweep
+python benchmarks\run_benchmarks.py --only packages,packages-compact,packages-compact-sweep --out logs\compact.json
 ```
 
 Corpora are copied into `logs/bench/` (gitignored); nothing outside that directory is modified. `--only` merges the
@@ -105,7 +108,7 @@ Reading this honestly:
   estimated). Compared with "send the gold files whole" (mean 3,418 tokens) the package is 107% / 213% / 379% of that: at
   2,000 tokens it is the same order as opening the right files; at larger budgets it is *bigger*, because it fills the
   budget (about 88% utilisation) rather than stopping when the relevant content is covered. If you want minimal packages,
-  pass a smaller `token_budget`.
+  pass a smaller `token_budget` or use the opt-in `compact` strategy measured below.
 * The saving claim that this supports is "much smaller than shipping the repository or whole files"; it does not support
   "smaller than a human who already knows which file to open".
 
@@ -113,6 +116,35 @@ Reading this honestly:
 0.15 to 0.65 cut mean package size from 3,561 to 1,578 estimated tokens. Tasks with a labelled file delivered as
 content fell from 17/18 to 13/18. A stricter score threshold trades recall for size; it does not detect when
 sufficient evidence has been gathered. The default has not changed.
+
+**Opt-in `compact` strategy** (`--only packages,packages-compact,packages-compact-sweep`, same 18 tasks, one paired
+run; corpus 78 files, about 151k estimated tokens, so absolute numbers differ slightly from the table above).
+Defaults `compact_relative_floor=0.5`, `compact_min_novelty=0.3`. Utilisation is package tokens / usable budget.
+
+| Budget | Strategy | Mean package tokens | Mean utilisation | Tasks < 80% utilised | Items placed (left out as low value) | % of gold files whole | Gold file as content | Within budget |
+|---|---|---|---|---|---|---|---|---|
+| 2,000 | fill | 1,764 | 0.980 | 0/18 | 8.3 | 98.0% | 17/18 (0.917) | 18/18 |
+| 2,000 | compact | 1,759 | 0.977 | 0/18 | 7.2 (4.3) | 97.6% | 17/18 (0.917) | 18/18 |
+| 4,000 | fill | 3,556 | 0.988 | 0/18 | 12.7 | 197.7% | 17/18 (0.944) | 18/18 |
+| 4,000 | compact | 3,342 | 0.928 | 3/18 | 10.4 (4.5) | 179.6% | 17/18 (0.944) | 18/18 |
+| 8,000 | fill | 6,509 | 0.904 | 2/18 | 16.2 | 356.7% | 17/18 (0.944) | 18/18 |
+| 8,000 | compact | 4,700 | 0.653 | 13/18 | 11.1 (5.2) | 216.3% | 17/18 (0.944) | 18/18 |
+
+Threshold sweep (mean package tokens; gold file as content was 17/18, recall 0.944, at every setting):
+
+| floor / min novelty | 4,000 | 8,000 |
+|---|---|---|
+| 0.0 / 0.0 (identical to `fill`) | 3,556 | 6,509 |
+| 0.4 / 0.2 | 3,512 | 5,823 |
+| 0.5 / 0.3 (default) | 3,342 | 4,700 |
+| 0.6 / 0.4 | 2,825 | 3,210 |
+| 0.7 / 0.5 | 2,155 | 2,239 |
+
+* Compact shrinks packages only where relevant evidence runs out or repeats: barely at 2,000 tokens, 6% at 4,000 and
+  28% at 8,000. When more relevant items exist than fit, the budget is still the binding limit.
+* Unlike the `min_relevance` 0.65 floor (13/18), no setting lost a labelled file. That is weak evidence: the gold
+  labels are one file per task, so this benchmark cannot see whether the callers, docs or tests that compact leaves
+  out were needed. `fill` therefore stays the default and `compact` is opt-in.
 
 ## 4. Budget compliance (the `token_budget` guarantee)
 
