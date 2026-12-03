@@ -77,12 +77,18 @@ def register(server: Any, svc: Services) -> None:
         focus_query: Annotated[str | None, Field(max_length=2000, description="Retrieval query when it should differ from the task text.")] = None,
         path_prefix: Annotated[str | None, Field(description="Restrict code/doc retrieval to this directory.")] = None,
         include_repo_map: Annotated[bool | None, Field(description="Force the repository map on/off (default: per profile).")] = None,
+        strategy: Annotated[
+            Literal["fill", "compact"] | None,
+            Field(description="'fill' uses the budget for the best-ranked items; 'compact' stops adding optional items "
+                              "that score far below the best one or mostly repeat included content (smaller package, "
+                              "may omit useful context). Default from config (assembly.strategy)."),
+        ] = None,
         output: Annotated[Literal["text", "structured", "both"], Field(description="'text' = package string (default, most compact).")] = "text",
     ) -> AssembleOut:
         req = AssembleRequest(
             task=task, role=role, profile=profile, budget=token_budget,
             previous_context_ids=list(previous_context_ids or []), required_constraints=list(required_constraints or []),
-            focus_query=focus_query, path_prefix=path_prefix, include_repo_map=include_repo_map,
+            focus_query=focus_query, path_prefix=path_prefix, include_repo_map=include_repo_map, strategy=strategy,
         )
         res = svc.assemble(project_id, req)
         return assemble_response(svc, res, output)

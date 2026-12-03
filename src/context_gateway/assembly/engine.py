@@ -8,6 +8,7 @@ not fit (full -> condensed -> reference -> omitted, always reported) -> roll unu
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -39,7 +40,14 @@ _REASON_TEXT = {
     "low_relevance": "below the relevance floor for this profile",
     "budget": "did not fit the token budget",
     "required_over_budget": "required content alone exceeds the budget",
+    "low_marginal_value": "compact strategy: adds little beyond what is already included",
 }
+_STRATEGIES = ("fill", "compact")
+_TERM_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}|\d+(?:\.\d+)?")
+
+
+def _terms(text: str) -> set[str]:
+    return {t.lower() for t in _TERM_RE.findall(text)}
 _DEDUP_REASONS = ("already_supplied", "duplicate_of_delivered", "exact_duplicate", "normalized_duplicate", "near_duplicate")
 
 ContextProvider = Callable[[ProjectScope, "AssembleRequest", Profile], list[Candidate]]
@@ -56,6 +64,7 @@ class AssembleRequest:
     focus_query: str | None = None
     path_prefix: str | None = None
     include_repo_map: bool | None = None
+    strategy: str | None = None  # "fill" | "compact"; None = assembly.strategy from config
 
 
 class Slot:
@@ -114,6 +123,74 @@ class _State:
 
     def category_cost(self, category: str) -> int:
         return sum(s.current_cost for s in self.placed if s.category == category)
+
+
+class _CompactGate:
+    """Opt-in "compact" strategy: an optional item is placed only while it adds evidence the package lacks.
+
+    Two stops, checked when an item is about to be placed: its adjusted score is far below the best optional item
+    (relevant evidence is exhausted), or most of its terms are already in the delivered content (redundant).
+    Decision/constraint memories, constraint-category items and generated overviews are never gated. Items the dedup
+    step flagged as differing variants of each other (e.g. "100 requests" vs "1000 requests") are decided as a group:
+    all versions are offered or none is, so the package never silently presents one version as the only one.
+    """
+
+    def __init__(self, slots: list[Slot], relative_floor: float, min_novelty: float):
+        self.best = max((s.adj for s in slots if not s.required and not self.exempt(s)), default=0.0)
+        self.relative_floor = relative_floor
+        self.floor = relative_floor * self.best
+        self.min_novelty = min_novelty
+        self.covered: set[str] = set()
+        self._by_id = {s.cand.item_id: s for s in slots}
+        self._group_verdict: dict[str, tuple[bool, str, str]] = {}  # group root -> (admit, decided by, detail)
+
+    @staticmethod
+    def exempt(s: Slot) -> bool:
+        return bool(s.cand.extra.get("no_condense") or s.cand.extra.get("generated")) or s.category == "constraints"
+
+    def _root(self, s: Slot) -> str:
+        cur, seen = s, set()
+        while cur.similar_to and cur.similar_to.get("item_id") in self._by_id and cur.cand.item_id not in seen:
+            seen.add(cur.cand.item_id)
+            cur = self._by_id[cur.similar_to["item_id"]]
+        return cur.cand.item_id
+
+    def _judge(self, s: Slot) -> str:
+        if s.adj < self.floor:
+            return f"score {s.adj:.2f} < {self.relative_floor:.2f} x best optional score {self.best:.2f}"
+        terms = _terms(s.cand.content)
+        if terms:
+            novelty = len(terms - self.covered) / len(terms)
+            if novelty < self.min_novelty:
+                return f"only {novelty:.0%} of its terms are new to the package (< {self.min_novelty:.0%})"
+        return ""
+
+    def admit(self, s: Slot) -> bool:
+        if s.drop_reason == "low_marginal_value":
+            return False
+        if s.required or self.exempt(s):
+            return True
+        root = self._root(s)
+        root_slot = self._by_id.get(root)
+        if root_slot is not None and root_slot is not s and (root_slot.required or self.exempt(root_slot)):
+            return True  # a differing variant of always-included content is shown next to it
+        verdict = self._group_verdict.get(root)
+        if verdict is None:
+            detail = self._judge(s)
+            verdict = (not detail, s.cand.item_id, detail)
+            self._group_verdict[root] = verdict
+        admit, decided_by, detail = verdict
+        if not admit:
+            s.drop_reason = "low_marginal_value"
+            s.drop_detail = detail if decided_by == s.cand.item_id else (
+                f"left out together with {decided_by}, a differing variant of the same text: {detail}")
+        return admit
+
+    def placed(self, s: Slot) -> None:
+        if s.rep == "full":
+            self.covered |= _terms(s.cand.content)
+        elif s.rep == "condensed":
+            self.covered |= _terms(s.text("condensed"))
 
 
 @dataclass
@@ -378,6 +455,9 @@ class AssemblyEngine:
             raise InvalidInput(f"budget must be between 200 and {self.settings.tokens.max_budget} tokens")
         constraints = [c.strip() for c in req.required_constraints if c and c.strip()]
         profile = resolve_profile(req.profile, self.settings)
+        strategy = req.strategy or cfg.strategy
+        if strategy not in _STRATEGIES:
+            raise InvalidInput(f"strategy must be one of {', '.join(_STRATEGIES)}")
         wrap = self.settings.security.wrap_untrusted
         t_start = now()
         warnings: list[str] = []
@@ -424,6 +504,10 @@ class AssemblyEngine:
             state.set_rep(s, "full")  # required memory content is delivered whole, whatever the category cap says
         required_total = base_tokens + state.cost()
         over_budget = required_total > usable
+        gate = _CompactGate(kept, cfg.compact_relative_floor, cfg.compact_min_novelty) if strategy == "compact" else None
+        if gate:
+            for s in required:
+                gate.placed(s)
 
         caps = {c: int(profile.fraction(c) * budget) for c in CONTENT_CATEGORIES}
         caps["task_instructions"] = max(0, caps["task_instructions"] - task_cost)
@@ -450,21 +534,30 @@ class AssemblyEngine:
             for cat in order:
                 room = caps[cat]
                 for s in sorted((x for x in optional if x.category == cat), key=lambda x: -x.adj):
+                    if gate and not gate.admit(s):
+                        continue
                     if self._try_place(s, room, state):
                         room -= s.current_cost
+                        if gate:
+                            gate.placed(s)
             # rollover: budget left by sparse categories goes to the best remaining items, then upgrades
             for s in sorted(optional, key=lambda x: -x.adj):
                 leftover = int((usable - base_tokens - state.cost() - task_cost - constraint_cost) * 0.98)
                 if leftover <= 0:
                     break
                 if s.rep is None:
-                    self._try_place(s, leftover, state)
+                    if gate and not gate.admit(s):
+                        continue
+                    if self._try_place(s, leftover, state) and gate:
+                        gate.placed(s)
                 elif s.rep != "full":
                     for rep in _REPS[: _REPS.index(s.rep)]:
                         if rep == "condensed" and s.cand.extra.get("no_condense"):
                             continue
                         if RANK[rep] > s.prev_rank and s.cost(rep) - s.current_cost <= leftover:
                             state.set_rep(s, rep)
+                            if gate:
+                                gate.placed(s)
                             break
 
         # enforce the budget on the rendered text (token counts are not exactly additive)
@@ -540,8 +633,12 @@ class AssemblyEngine:
             "requested": budget, "usable": usable, "headroom": headroom, "used": total,
             "utilization": round(total / usable, 3) if usable else 0.0,
             "within_budget": total <= usable, "over_by": max(0, total - usable),
-            "token_method": self.tokens.label, "categories": cat_report,
+            "token_method": self.tokens.label, "categories": cat_report, "strategy": strategy,
         }
+        gated = sum(1 for s in kept if s.rep is None and s.drop_reason == "low_marginal_value")
+        if gated:
+            notes.append(f"compact strategy left out {gated} item(s) that added little beyond the included content "
+                         "(reason 'low_marginal_value' in omitted); use strategy='fill' to spend the whole budget")
         if not self.has_memory:
             notes.append("no memory source registered; package contains indexed project sources only")
         else:

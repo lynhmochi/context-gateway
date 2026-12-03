@@ -104,6 +104,9 @@ assembly:
   pool_size: 12
   profiles: {}                      # override/extend task profiles: {name: {allocation: {...}, kind_boost: {...}, weights: {...}}}
   verify_sources: true              # re-hash files on disk before quoting them (detects stale index entries)
+  strategy: fill                    # fill | compact: stop adding optional items with low marginal score or mostly repeated terms
+  compact_relative_floor: 0.5       # compact: skip optional items scoring below this fraction of the best optional item
+  compact_min_novelty: 0.3          # compact: skip optional items with fewer new terms than this share of their terms
 
 memory:
   half_life_days: {0: 3.0, 1: 120.0, 2: 365.0, 3: 365.0}      # per memory level; memories are down-weighted, never deleted for age

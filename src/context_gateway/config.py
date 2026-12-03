@@ -123,6 +123,12 @@ class AssemblySettings(_Section):
     # {name: {allocation: {...}, kind_boost: {...}, weights: {...}, test_boost: 1.0, include_repo_map: false}}
     profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
     verify_sources: bool = True
+    # "fill" spends the budget on the best-ranked items; "compact" stops adding optional items whose score is far
+    # below the best optional item or whose terms are mostly already in the package. Decision/constraint memories
+    # are never gated; items flagged as differing variants of included text are not judged by term overlap.
+    strategy: Literal["fill", "compact"] = "fill"
+    compact_relative_floor: float = Field(0.5, ge=0.0, le=1.0)  # x the best optional item's adjusted score
+    compact_min_novelty: float = Field(0.3, ge=0.0, le=1.0)  # share of an item's terms not yet in the package
 
     @field_validator("near_duplicate_threshold")
     @classmethod

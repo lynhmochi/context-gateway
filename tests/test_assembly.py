@@ -168,6 +168,124 @@ def test_per_source_limit_and_relevance_floor(tmp_path: Path, repo: Path):
         s.close()
 
 
+_RATE_TASK = "token bucket rate limiter refill rate and burst capacity"
+_RATE_PY = '''"""Token bucket rate limiter."""
+import time
+
+
+class TokenBucket:
+    """Rate limiter: a bucket of `capacity` tokens refilled at `refill_rate` tokens per second (burst = capacity)."""
+
+    def __init__(self, capacity: int, refill_rate: float):
+        self.capacity = capacity
+        self.refill_rate = refill_rate
+        self.tokens = float(capacity)
+        self.updated = time.monotonic()
+
+    def allow(self, cost: int = 1) -> bool:
+        now = time.monotonic()
+        self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.refill_rate)
+        self.updated = now
+        if self.tokens >= cost:
+            self.tokens -= cost
+            return True
+        return False
+'''
+_RATE_NOTES = [  # paraphrases: same vocabulary, different wording, so dedup keeps them all
+    "The token bucket rate limiter refills tokens at the refill rate. Burst capacity equals the bucket capacity. "
+    "A request is allowed when enough tokens remain; otherwise it is rejected.",
+    "Burst capacity is the capacity of the bucket. Requests are rejected unless enough tokens remain in the token "
+    "bucket, and the rate limiter refills tokens at its refill rate.",
+    "Refill rate: how fast tokens refill. Capacity: the burst capacity of the bucket. Only when the token bucket "
+    "holds enough tokens does the rate limiter allow a request.",
+    "When too few tokens remain the rate limiter rejects a request. The bucket capacity is its burst capacity and "
+    "the token bucket refills at the refill rate.",
+]
+
+
+@pytest.fixture
+def rate(svc: Services, repo: Path) -> str:
+    (repo / "app" / "ratelimit.py").write_text(_RATE_PY, encoding="utf-8", newline="\n")
+    (repo / "docs").mkdir(exist_ok=True)
+    for n, note in enumerate(_RATE_NOTES, 1):
+        (repo / "docs" / f"rate-notes-{n}.md").write_text(f"# Rate limiter notes\n\n{note}\n", encoding="utf-8", newline="\n")
+    (repo / "docs" / "clients.md").write_text("# Clients\n\nClients send requests to the API.\n", encoding="utf-8", newline="\n")
+    svc.projects.register(str(repo), project_id="rate")
+    svc.index("rate")
+    return "rate"
+
+
+def test_compact_strategy_stops_at_redundant_and_weak_evidence(svc: Services, rate: str):
+    fill = assemble(svc, rate, _RATE_TASK, profile="coding", budget=8000)
+    compact = assemble(svc, rate, _RATE_TASK, profile="coding", budget=8000, strategy="compact")
+    assert fill.budget["strategy"] == "fill" and compact.budget["strategy"] == "compact"
+    assert not any(o["reason"] == "low_marginal_value" for o in fill.omitted)
+    gated = [o for o in compact.omitted if o["reason"] == "low_marginal_value"]
+    details = " ".join(o["detail"] for o in gated)
+    assert "terms are new" in details  # repeated notes stop being added once one copy of the content is in
+    assert "x best optional score" in details  # unrelated code scoring far below the best item is not padded in
+    notes = [s for s in compact.placed if "rate-notes" in (s.cand.path or "")]
+    assert 1 <= len(notes) < len([s for s in fill.placed if "rate-notes" in (s.cand.path or "")])
+    assert "class TokenBucket" in compact.text and "app/ratelimit.py" in compact.text
+    assert compact.budget["used"] < fill.budget["used"] and compact.budget["within_budget"]
+    assert compact.receipt["token_estimates"]["_package_total"] == compact.budget["used"]
+    assert set(placed_ids(compact)) <= set(compact.receipt["item_ids"])
+    assert any("compact strategy left out" in n for n in compact.notes)
+    with pytest.raises(InvalidInput):
+        assemble(svc, rate, _RATE_TASK, strategy="smallest")
+
+
+def test_compact_strategy_keeps_constraints_and_differing_variants(svc: Services, rate: str, repo: Path):
+    scope = svc.scope(rate)
+    for limit in ("100", "1000"):
+        (repo / "docs" / f"limits-{limit}.md").write_text(
+            f"# Public gateway quota\n\nThe token bucket rate limiter refill rate allows {limit} requests per minute for each "
+            "public gateway key; burst capacity resets hourly.\n", encoding="utf-8", newline="\n")
+    svc.index(rate)
+    a = svc.memory.create(scope, title="Burst cap", kind="constraint",
+                          content="The token bucket burst capacity must never exceed 50 requests.")["memory"]["memory_id"]
+    b = svc.memory.create(scope, title="Burst cap v2", kind="constraint",
+                          content="The token bucket burst capacity must never exceed 500 requests.")["memory"]["memory_id"]
+    must = "Never change the refill rate without a migration note."
+    res = assemble(svc, rate, _RATE_TASK, profile="coding", budget=8000, strategy="compact", required_constraints=[must])
+    assert must in res.text
+    assert a in res.receipt["memory_ids"] and b in res.receipt["memory_ids"]  # decision/constraint memories are never gated
+    assert "exceed 50 requests" in res.text and "exceed 500 requests" in res.text
+    limits = [s for s in res.placed if "limits-" in (s.cand.path or "")]
+    variant = next(s for s in limits if s.similar_to)
+    assert variant.similar_to["item_id"] in placed_ids(res)  # the variant group is offered together
+    assert "allows 100 requests" in res.text and "allows 1000 requests" in res.text
+    assert any(o["reason"] == "low_marginal_value" for o in res.omitted) and res.budget["within_budget"]
+
+
+def test_compact_gate_decides_differing_variants_as_a_group():
+    from context_gateway.assembly.engine import Slot, _CompactGate
+    from context_gateway.retrieval.types import Candidate
+    from context_gateway.tokens.counter import TokenCounter
+
+    def slot(item_id: str, content: str, adj: float, similar_to: str | None = None) -> Slot:
+        s = Slot(Candidate(item_id=item_id, kind="doc", source_id=item_id, content=content, token_count=10,
+                           content_hash=item_id), "project_knowledge", adj, False, TokenCounter(mode="off"))
+        s.similar_to = {"item_id": similar_to} if similar_to else None
+        return s
+
+    top = slot("top", "token bucket refill rate burst capacity allows requests per minute", 1.0)
+    first = slot("first", "token bucket allows 100 requests per minute", 0.9)
+    second = slot("second", "token bucket allows 1000 requests per minute", 0.9, similar_to="first")
+    gate = _CompactGate([top, first, second], 0.5, 0.3)
+    top.rep = "full"
+    gate.placed(top)
+    assert not gate.admit(first) and "terms are new" in first.drop_detail
+    assert not gate.admit(second) and "together with first" in second.drop_detail  # not the 1000 version alone
+
+    top2, first2 = slot("top", top.cand.content, 1.0), slot("first", "public gateway quota resets hourly at 100", 0.9)
+    second2 = slot("second", "token bucket allows 1000 requests per minute", 0.9, similar_to="first")
+    gate2 = _CompactGate([top2, first2, second2], 0.5, 0.3)
+    top2.rep = "full"
+    gate2.placed(top2)
+    assert gate2.admit(first2) and gate2.admit(second2)  # mostly repeated terms, but its group was admitted
+
+
 # ------------------------------------------------------------------------------------ scenario 10
 def test_scenario_10_dedup_previously_supplied_context(svc: Services, project: str, repo: Path):
     first = assemble(svc, project, profile="coding")
@@ -381,6 +499,10 @@ async def test_assembly_and_token_tools_over_mcp(svc: Services, project: str, re
         assert compact.structured_content["sections"] is None and compact.structured_content["text"]
         structured = await c.call_tool("context_assemble", {"project_id": project, "task": TASK, "output": "structured"})
         assert structured.structured_content["text"] is None and structured.structured_content["sections"]
+        small = await c.call_tool("context_assemble", {"project_id": project, "task": TASK, "strategy": "compact"})
+        assert not small.is_error and small.structured_content["budget"]["strategy"] == "compact"
+        bad = await c.call_tool("context_assemble", {"project_id": project, "task": TASK, "strategy": "tiny"})
+        assert bad.is_error
 
         pkg = out["package_id"]
         d = await c.call_tool("context_diff", {"project_id": project, "package_id": pkg})

@@ -293,9 +293,10 @@ def bench_latency(work: Path, backend: str = "bruteforce") -> dict[str, Any]:
         svc.close()
 
 
-def bench_packages(work: Path, ind: TokenCounter | None, *, min_relevance: float | None = None) -> dict[str, Any]:
+def bench_packages(work: Path, ind: TokenCounter | None, *, min_relevance: float | None = None,
+                   strategy: str = "fill") -> dict[str, Any]:
     corpus = prepare_corpus("self", work)
-    svc = make_services(work, "package-self", assembly={} if min_relevance is None else {"min_relevance": min_relevance})
+    svc = make_services(work, f"package-self-{strategy}", assembly={} if min_relevance is None else {"min_relevance": min_relevance})
     pid = "self"
     try:
         info = index_corpus(svc, corpus, pid)
@@ -307,12 +308,14 @@ def bench_packages(work: Path, ind: TokenCounter | None, *, min_relevance: float
             rows = []
             for task, gold_rel in SELF_TASKS:
                 gold = [SELF_PREFIX + g for g in gold_rel]
-                res = svc.assemble(pid, AssembleRequest(task=task, profile="coding", budget=budget))
+                res = svc.assemble(pid, AssembleRequest(task=task, profile="coding", budget=budget, strategy=strategy))
                 body = {s.cand.path for s in res.placed if s.cand.kind != "memory" and s.cand.path and s.rep != "reference"}
                 anyp = {s.cand.path for s in res.placed if s.cand.kind != "memory" and s.cand.path}
                 top5 = {c.path for c in svc.search(pid, task, limit=5).items}
                 rows.append({
                     "package_tokens": res.budget["used"], "independent_tokens": ind.count(res.text) if ind else None,
+                    "utilization": res.budget["utilization"], "items": len(res.placed),
+                    "low_marginal_value": sum(o["reason"] == "low_marginal_value" for o in res.omitted),
                     "selected_files_tokens": sum(file_tokens.get(p, 0) for p in anyp),
                     "gold_files_whole_tokens": sum(file_tokens.get(g, 0) for g in gold),
                     "gold_in_package_content": sum(g in body for g in gold) / len(gold), "gold_in_package_any": sum(g in anyp for g in gold) / len(gold),
@@ -323,6 +326,10 @@ def bench_packages(work: Path, ind: TokenCounter | None, *, min_relevance: float
             out["budgets"][str(budget)] = {
                 "tasks": n,
                 "mean_package_tokens": round(mean(r["package_tokens"] for r in rows)),
+                "mean_utilization_of_usable": round(mean(r["utilization"] for r in rows), 3),
+                "tasks_below_80pct_of_usable": f"{sum(r['utilization'] < 0.8 for r in rows)}/{n}",
+                "mean_items_placed": round(mean(r["items"] for r in rows), 1),
+                "mean_items_left_out_low_marginal_value": round(mean(r["low_marginal_value"] for r in rows), 1),
                 "mean_independent_tokens": round(mean(r["independent_tokens"] for r in rows)) if ind else None,
                 "package_pct_of_full_repo": round(100 * mean(r["package_tokens"] for r in rows) / full_repo, 2),
                 "mean_selected_files_tokens": round(mean(r["selected_files_tokens"] for r in rows)),
@@ -336,11 +343,45 @@ def bench_packages(work: Path, ind: TokenCounter | None, *, min_relevance: float
                 "within_budget": f"{sum(bool(r['within_budget']) for r in rows)}/{n}",
             }
         out["min_relevance"] = svc.settings.assembly.min_relevance
+        out["strategy"] = strategy
+        if strategy == "compact":
+            out["compact_relative_floor"] = svc.settings.assembly.compact_relative_floor
+            out["compact_min_novelty"] = svc.settings.assembly.compact_min_novelty
         out["note"] = ("package_tokens is the gateway's own estimate of the assembled text; 'selected files whole' is what an agent would "
                        "spend reading in full every file the package drew from; 'gold files' were hand-labelled per task")
         return out
     finally:
         svc.close()
+
+
+def bench_compact_sweep(work: Path) -> dict[str, Any]:
+    """Size vs gold-file retention of the compact strategy across gate settings (0/0 disables both gates)."""
+    corpus = prepare_corpus("self", work)
+    out: dict[str, Any] = {"settings": {}}
+    for floor, novelty in ((0.0, 0.0), (0.4, 0.2), (0.5, 0.3), (0.6, 0.4), (0.7, 0.5)):
+        svc = make_services(work, f"compact-sweep-{floor}-{novelty}",
+                            assembly={"compact_relative_floor": floor, "compact_min_novelty": novelty})
+        try:
+            index_corpus(svc, corpus, "self")
+            row: dict[str, Any] = {}
+            for budget in (4000, 8000):
+                toks, recall, any_gold = [], [], 0
+                for task, gold_rel in SELF_TASKS:
+                    gold = [SELF_PREFIX + g for g in gold_rel]
+                    res = svc.assemble("self", AssembleRequest(task=task, profile="coding", budget=budget, strategy="compact"))
+                    body = {s.cand.path for s in res.placed if s.cand.kind != "memory" and s.cand.path and s.rep != "reference"}
+                    toks.append(res.budget["used"])
+                    recall.append(sum(g in body for g in gold) / len(gold))
+                    any_gold += any(g in body for g in gold)
+                row[str(budget)] = {"mean_package_tokens": round(statistics.fmean(toks)),
+                                    "gold_file_recall_as_content": round(statistics.fmean(recall), 3),
+                                    "tasks_with_a_gold_file_as_content": f"{any_gold}/{len(SELF_TASKS)}"}
+            out["settings"][f"floor={floor},novelty={novelty}"] = row
+        finally:
+            svc.close()
+    out["note"] = ("gold recall is file-level: it shows whether the hand-labelled file is delivered, not whether secondary "
+                   "context (callers, docs, tests) that a stricter gate drops was needed")
+    return out
 
 
 def bench_budget_compliance(work: Path, ind: TokenCounter | None) -> dict[str, Any]:
@@ -632,6 +673,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     available = {**BENCHES, "latency-vec": lambda w, ind: bench_latency(w, "sqlite-vec"),
                  "packages-strict": lambda w, ind: bench_packages(w, ind, min_relevance=0.65),
+                 "packages-compact": lambda w, ind: bench_packages(w, ind, strategy="compact"),
+                 "packages-compact-sweep": lambda w, ind: bench_compact_sweep(w),
                  "memory-local": lambda w, ind: bench_memory(w, local=True)}
     ap.add_argument("--only", help="comma separated subset of: " + ",".join(available))
     ap.add_argument("--work-dir", default=str(ROOT / "logs" / "bench"))

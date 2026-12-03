@@ -290,7 +290,7 @@ def cmd_assemble(args: argparse.Namespace) -> int:
         req = AssembleRequest(
             task=args.task, role=args.role, profile=args.profile, budget=args.budget,
             previous_context_ids=args.previous or [], required_constraints=args.constraint or [],
-            path_prefix=args.path,
+            path_prefix=args.path, strategy=args.strategy,
         )
         res = svc.assemble(pid, req)
         out = assemble_response(svc, res, "both" if args.json else "text").model_dump()
@@ -403,6 +403,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--path", help="restrict retrieval to this path prefix")
     s.add_argument("--previous", action="append", help="package id / item id already delivered (repeatable)")
     s.add_argument("--constraint", action="append", help="required constraint, kept verbatim (repeatable)")
+    s.add_argument("--strategy", choices=["fill", "compact"],
+                   help="fill = use the budget; compact = stop at low-value/repetitive items (default from config)")
     s.set_defaults(fn=cmd_assemble)
 
     s = sub.add_parser("memory", help="inspect and add project memories")
