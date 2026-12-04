@@ -21,7 +21,7 @@ from ..errors import (
 )
 from ..retrieval.lexical import build_fts_query
 from ..retrieval.types import Candidate
-from ..security.secrets import SecretScanner
+from ..security.secrets import REDACTED_MARK, SecretScanner
 from ..storage.scope import ProjectScope
 from ..tokens.counter import TokenCounter
 from ..util import content_words, iso, jdumps, jloads, new_id, now, sha256_text
@@ -89,43 +89,59 @@ class MemoryEngine:
     def view(self, r: sqlite3.Row, *, content: bool = True) -> dict[str, Any]:
         return row_view(r, self.cfg, content=content)
 
-    def _sanitize(self, title: str, content: str, metadata: dict[str, Any]) -> tuple[str, str, dict[str, Any], int, list[str]]:
-        policy = self.settings.security.memory_secret_policy
-        found = self.secrets.find(title) + self.secrets.find(content)
-        leaves: list[str] = []
+    def scrub(self, fields: dict[str, Any], *, what: str = "memory") -> tuple[dict[str, Any], int, list[str]]:
+        """Apply the memory secret policy to every user-supplied value that will be persisted: strings, list items, and
+        mapping keys and values at any depth. A string stored under a credential-named key (password, db_password,
+        api_key, ...) counts as a secret even without a recognizable token format. Pattern-based: arbitrary high-entropy
+        strings are not detected. Returns (fields to store, secrets found, kinds); 'reject' raises before anything is written."""
+        kinds: list[str] = []
 
-        def walk(o: Any, fn: Any) -> Any:
+        def text(s: str) -> str:
+            found = self.secrets.find(s)
+            if not found:
+                return s
+            kinds.extend(f.kind for f in found)
+            return self.secrets.redact(s).text
+
+        def walk(o: Any, keyed: bool = False) -> Any:
             if isinstance(o, str):
-                return fn(o)
+                if keyed and o.strip() and not REDACTED_MARK.fullmatch(o.strip()):
+                    kinds.append("secret_field")
+                    return "[REDACTED:secret_field]"
+                return text(o)
             if isinstance(o, dict):
-                return {k: walk(v, fn) for k, v in o.items()}
-            if isinstance(o, list):
-                return [walk(v, fn) for v in o]
+                out: dict[Any, Any] = {}
+                for k, v in o.items():
+                    nk = text(k) if isinstance(k, str) else k
+                    while nk in out:  # two redacted keys must not overwrite each other
+                        nk = f"{nk}~"
+                    out[nk] = walk(v, keyed or (isinstance(k, str) and self.secrets.is_secret_key(k)))
+                return out
+            if isinstance(o, (list, tuple)):
+                return [walk(v, keyed) for v in o]
             return o
 
-        walk(metadata, lambda s: leaves.append(s) or s)
-        for leaf in leaves:
-            found += self.secrets.find(leaf)
-        kinds = sorted({f.kind for f in found})
-        if not found or policy == "allow":
-            return title, content, metadata, len(found), kinds
+        clean = {k: walk(v) for k, v in fields.items()}
+        policy = self.settings.security.memory_secret_policy
+        found = sorted(set(kinds))
+        if not kinds or policy == "allow":
+            return dict(fields), len(kinds), found
         if policy == "reject":
             raise SecretRejected(
-                f"memory contains {len(found)} apparent secret(s) ({', '.join(kinds)}); nothing was stored",
+                f"{what} contains {len(kinds)} apparent secret(s) ({', '.join(found)}); nothing was stored",
                 hint="remove the secret, or set security.memory_secret_policy to 'redact'",
             )
-        return (
-            self.secrets.redact(title).text,
-            self.secrets.redact(content).text,
-            walk(metadata, lambda s: self.secrets.redact(s).text),
-            len(found),
-            kinds,
-        )
+        return clean, len(kinds), found
+
+    def secret_warning(self, count: int, kinds: list[str]) -> str:
+        policy = self.settings.security.memory_secret_policy
+        return f"{count} apparent secret(s) ({', '.join(kinds)}) " + (
+            "were redacted before storing" if policy == "redact" else "are stored as-is (policy: allow)")
 
     def sanitize_payload(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
-        """Apply the memory secret policy to a JSON object (e.g. a project-state patch): (clean payload, secrets found)."""
-        _, _, clean, count, _ = self._sanitize("", "", payload)
-        return clean, count
+        """Apply the memory secret policy to a JSON object (e.g. a project-state patch), keys included: (clean payload, secrets found)."""
+        clean, count, _ = self.scrub({"payload": payload}, what="the state patch")
+        return clean["payload"], count
 
     @staticmethod
     def _terms(title: str, content: str) -> str:
@@ -266,6 +282,8 @@ class MemoryEngine:
             raise NotFound(f"conflict {conflict_id} not found in project {scope.project_id!r}")
         if r["status"] != "open":
             raise InvalidInput(f"conflict {conflict_id} is already {r['status']}")
+        clean, _, _ = self.scrub({"resolution": resolution, "by": by})
+        resolution, by = clean["resolution"], clean["by"]
         a, b = r["ref_a"], r["ref_b"]
         with scope.transaction():
             if action == "dismiss":
@@ -328,13 +346,14 @@ class MemoryEngine:
         meta = dict(metadata or {})
         if len(jdumps(meta)) > 8000:
             raise InvalidInput("metadata is limited to 8000 characters")
-        title, content, meta, nsecret, skinds = self._sanitize(title, content, meta)
-        warnings: list[str] = []
-        if nsecret:
-            policy = self.settings.security.memory_secret_policy
-            warnings.append(
-                f"{nsecret} apparent secret(s) ({', '.join(skinds)}) " + ("were redacted before storing" if policy == "redact" else "are stored as-is (policy: allow)")
-            )
+        clean, nsecret, skinds = self.scrub({
+            "title": title, "content": content, "metadata": meta, "tags": list(tags or []), "source_type": source_type,
+            "source_uri": source_uri, "source_id": source_id, "author": author, "links": list(links or []),
+        })
+        title, content, meta, links = clean["title"], clean["content"], clean["metadata"], clean["links"]
+        source_type, source_uri, source_id, author = clean["source_type"], clean["source_uri"], clean["source_id"], clean["author"]
+        tag_list = _clean_tags(clean["tags"])
+        warnings: list[str] = [self.secret_warning(nsecret, skinds)] if nsecret else []
         is_protected = (kind in self.cfg.protected_kinds and level >= self.cfg.protected_min_level) if protected is None else protected
 
         text = f"{title}\n{content}"
@@ -441,6 +460,7 @@ class MemoryEngine:
         return added
 
     def link(self, scope: ProjectScope, frm: str, to: str, relation: str, *, note: str | None = None, remove: bool = False) -> dict[str, Any]:
+        note = self.scrub({"note": note})[0]["note"]
         with scope.transaction():
             if remove:
                 self._row(scope, frm)
@@ -614,7 +634,14 @@ class MemoryEngine:
             else:
                 meta[k] = v
         tag_list = _clean_tags(tags) if tags is not None else jloads(r["tags_json"], [])
-        new_title, new_content, meta, nsecret, skinds = self._sanitize(new_title, new_content, meta)
+        clean, nsecret, skinds = self.scrub({
+            "title": new_title, "content": new_content, "metadata": meta, "tags": list(tags) if tags is not None else None,
+            "change_reason": change_reason, "changed_by": changed_by,
+        })
+        new_title, new_content, meta, change_reason, changed_by = (
+            clean["title"], clean["content"], clean["metadata"], clean["change_reason"], clean["changed_by"])
+        if tags is not None:
+            tag_list = _clean_tags(clean["tags"])
 
         substantive = (new_title, new_content, new_kind, int(new_level)) != (r["title"], r["content"], r["kind"], int(r["level"]))
         if bool(r["protected"]) and (substantive or protected is False) and not (change_reason or "").strip():
@@ -631,7 +658,7 @@ class MemoryEngine:
         if not changed:
             return {"memory": self.view(r), "changed": False, "conflicts": [], "warnings": ["nothing to change"]}
         if nsecret:
-            warnings.append(f"{nsecret} apparent secret(s) ({', '.join(skinds)}) handled per policy {self.settings.security.memory_secret_policy!r}")
+            warnings.append(self.secret_warning(nsecret, skinds))
 
         findings: list[ConflictFinding] = []
         if substantive and on_conflict != "ignore" and new_kind in self.cfg.conflict_kinds:
@@ -688,7 +715,9 @@ class MemoryEngine:
         if expected_version is not None and int(r["version"]) != expected_version:
             raise VersionConflict(f"memory {ref!r} is at version {int(r['version'])}, not {expected_version}",
                                   details={"current_version": int(r["version"])})
-        warnings: list[str] = []
+        clean, nsecret, skinds = self.scrub({"reason": reason, "by": by})
+        reason, by = clean["reason"], clean["by"]
+        warnings: list[str] = [self.secret_warning(nsecret, skinds)] if nsecret else []
         if restore:
             if r["status"] == "active":
                 return {"memory": self.view(r, content=False), "changed": False, "warnings": ["memory is already active"], "conflicts": []}
@@ -783,11 +812,14 @@ class MemoryEngine:
         existing = scope.query_one("SELECT * FROM tasks WHERE project_id = :project_id AND ref = :ref", {"ref": task_id}) if task_id else None
         if existing is None and not (title or "").strip():
             raise InvalidInput("a new task needs a title" if not task_id else f"task {task_id!r} not found; give a title to create it")
-        san = lambda s: None if s is None else self._sanitize(s, "x", {})[0]  # noqa: E731
-        title_c, summary_c, outcome_c = san(title and title.strip()), san(summary), san(outcome)
+        clean, nsecret, skinds = self.scrub(
+            {"title": title and title.strip(), "summary": summary, "outcome": outcome, "memory_ids": memory_ids,
+             "files": files, "agent": agent}, what="the task")
+        title_c, summary_c, outcome_c = clean["title"], clean["summary"], clean["outcome"]
+        memory_ids, files, agent = clean["memory_ids"], clean["files"], clean["agent"]
         t = now()
         completed = status in ("completed", "failed", "abandoned")
-        warnings: list[str] = []
+        warnings: list[str] = [self.secret_warning(nsecret, skinds)] if nsecret else []
         with scope.transaction():
             if existing is None:
                 ref = task_id or new_id("task")

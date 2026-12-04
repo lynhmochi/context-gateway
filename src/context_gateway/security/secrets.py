@@ -6,6 +6,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+_KEY_NAMES = r"api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|password|passwd|client[_-]?secret"
+
 _BUILTIN: list[tuple[str, str]] = [
     ("private_key", r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----"),
     ("aws_access_key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
@@ -17,10 +19,13 @@ _BUILTIN: list[tuple[str, str]] = [
     ("url_credentials", r"\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]{3,}@[^\s/]+"),
     (
         "generic_secret",
-        r"(?i)\b(?:api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|password|passwd|client[_-]?secret)\b"
+        rf"(?i)\b(?:{_KEY_NAMES})\b['\"]?"  # optional quote: JSON/YAML style "password": "..."
         r"\s*[:=]\s*['\"]?([A-Za-z0-9/+_\-.=!@#$%^&*]{8,})['\"]?",
     ),
 ]
+# a mapping key naming a credential (password, db_password, api-key, ...): its string value is treated as a secret
+_SECRET_KEY = re.compile(rf"(?i)(?:^|[_\-. ])(?:{_KEY_NAMES})$")
+REDACTED_MARK = re.compile(r"\[REDACTED:[A-Za-z0-9_]+\]")
 
 
 @dataclass(frozen=True)
@@ -49,6 +54,10 @@ class SecretScanner:
         self._patterns: list[tuple[str, re.Pattern[str]]] = [(k, re.compile(p)) for k, p in _BUILTIN]
         for i, p in enumerate(extra_patterns or []):
             self._patterns.append((f"custom_{i}", re.compile(p)))
+
+    @staticmethod
+    def is_secret_key(name: str) -> bool:
+        return bool(_SECRET_KEY.search(name.strip()))
 
     def find(self, text: str) -> list[SecretFinding]:
         spans: list[SecretFinding] = []

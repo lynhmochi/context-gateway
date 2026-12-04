@@ -63,8 +63,11 @@ def register(server: Any, svc: Services) -> None:
         description: str | None = None,
         index: Annotated[bool, Field(description="Index the repository now (incremental, safe to repeat).")] = True,
     ) -> dict[str, Any]:
-        info, created = svc.projects.register(root_path, project_id=project_id, name=name, description=description)
+        clean, found, kinds = svc.memory.scrub({"name": name, "description": description}, what="the project name/description")
+        info, created = svc.projects.register(root_path, project_id=project_id, name=clean["name"], description=clean["description"])
         out: dict[str, Any] = {**info, "created": created, "isolation": "all data is scoped to this project_id"}
+        if found:
+            out["warnings"] = [svc.memory.secret_warning(found, kinds)]
         if index:
             out["index"] = report_summary(svc.index(info["project_id"]))
         if svc.watchers.ensure(info["project_id"]):

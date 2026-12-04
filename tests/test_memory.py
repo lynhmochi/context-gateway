@@ -329,8 +329,37 @@ def test_secret_policy_reject(tmp_path: Path, repo: Path):
         assert s.memory.counts(sc)["active"] == 0
         with pytest.raises(SecretRejected):
             s.memory.upsert_task(sc, title="Rotate", summary=f"old key {AWS}")
+        with pytest.raises(SecretRejected):  # a value under a credential-named key needs no recognizable format
+            s.memory.create(sc, title="t", content="c", metadata={"password": "SyntheticPassword123"})
+        assert s.memory.counts(sc)["active"] == 0
     finally:
         s.close()
+
+
+def test_secret_policy_covers_every_persisted_field(svc: Services, project: str, scope):
+    gh = "ghp_" + "Z" * 36  # synthetic token-shaped marker, not a credential
+    pw = "SyntheticPassword123"
+    m = svc.memory.create(
+        scope, title="Deploy notes", content='Staging config: {"password": "SyntheticPassword123"}', tags=["ops", gh],
+        source_type="doc", source_uri=f"https://example.invalid/{gh}", source_id=gh, author=f"bot {gh}",
+        metadata={gh: "key holds a token", "password": pw, "nested": {"db_password": "hunter2!"}, "plain": "keep me"},
+    )
+    mid = m["memory"]["memory_id"]
+    other = svc.memory.create(scope, title="Rollback notes", content="Roll back with the previous image tag.")["memory"]["memory_id"]
+    svc.memory.link(scope, other, mid, "related_to", note=f"see {gh}")
+    svc.memory.update(scope, mid, tags=["ops"], change_reason=f"rotated {gh}", changed_by=gh)
+    svc.memory.archive(scope, other, reason=f"obsolete {gh}", by=gh)
+    task = svc.memory.upsert_task(scope, title="Rotate", status="in_progress", files=[f"cfg/{gh}.env"], agent=gh, memory_ids=[mid])
+    clean, found = svc.memory.sanitize_payload({gh: 1, "config": {"password": pw}, "note": f'{{"password": "{pw}"}}'})
+    svc.projects.update_state(project, clean)
+
+    tables = [r[0] for r in svc.db.query("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    dump = "\n".join(str(tuple(r)) for t in tables for r in svc.db.query(f'SELECT * FROM "{t}"')).lower()
+    assert gh.lower() not in dump and pw.lower() not in dump and "hunter2!" not in dump
+    got = svc.memory.get(scope, mid)
+    assert got["metadata"]["plain"] == "keep me" and got["metadata"]["password"] == "[REDACTED:secret_field]"
+    assert "[REDACTED:github_token]" in got["source_uri"] and got["author"] == "bot [REDACTED:github_token]"
+    assert found == 3 and any("secret" in w for w in m["warnings"]) and any("secret" in w for w in task["warnings"])
 
 
 # ------------------------------------------------------------------------------------------ scenario 11
