@@ -28,7 +28,8 @@ python -m venv .venv
 ```
 
 Optional extras (independent): `embeddings-local` for local neural embeddings, `sqlite-vec` for native vector
-search, `tree-sitter` for structural JavaScript/JSX and TypeScript/TSX declarations and imports, and `lsp` for
+search, `tree-sitter` for structural JavaScript/JSX (including Google Apps Script `.gs`) and TypeScript/TSX
+declarations and imports, and `lsp` for
 position-based Python references through a local language server. For
 example, `pip install -e ".[tree-sitter,sqlite-vec]"`. After installing grammars, run `context-gateway index . --force`
 to reparse previously indexed files. On macOS/Linux use `.venv/bin/...`.

@@ -185,7 +185,7 @@ class Indexer:
         existing = {
             r["path"]: r
             for r in scope.query(
-                "SELECT id, path, mtime_ns, size, content_hash, status FROM sources WHERE project_id = :project_id"
+                "SELECT id, path, mtime_ns, size, content_hash, status, language FROM sources WHERE project_id = :project_id"
             )
         }
         entries: list[FileEntry] = []
@@ -221,6 +221,7 @@ class Indexer:
                 not force
                 and row is not None
                 and row["status"] in ("indexed", "skipped")
+                and row["language"] == detect_language(entry.rel)  # a new extension mapping must re-extract
                 and row["mtime_ns"] == entry.mtime_ns
                 and row["size"] == entry.size
                 and (entry.size > cfg.max_file_bytes or _same_bytes(entry, row["content_hash"]))
@@ -292,7 +293,8 @@ class Indexer:
         except PathViolation:  # replaced by a link after discovery: same rule as the scanner, never followed
             return self._mark_skipped(scope, entry, row, "symlink", "", report)
         raw_hash = sha256_bytes(data)
-        if row is not None and row["content_hash"] == raw_hash and row["status"] == "indexed" and not force:
+        if (row is not None and row["content_hash"] == raw_hash and row["status"] == "indexed"
+                and row["language"] == detect_language(entry.rel) and not force):
             scope.execute(
                 "UPDATE sources SET mtime_ns=:m, size=:s, modified_at=:mod WHERE id=:id AND project_id = :project_id",
                 {"m": entry.mtime_ns, "s": entry.size, "mod": entry.mtime_ns / 1e9, "id": row["id"]},

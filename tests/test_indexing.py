@@ -146,6 +146,35 @@ def test_touched_file_with_same_content_is_not_reindexed(svc: Services, project:
     assert rep.touched == 1 and rep.updated == 0 and rep.indexed == 0
 
 
+def test_byte_unchanged_apps_script_file_becomes_javascript_code_on_reindex(svc: Services, repo: Path, monkeypatch):
+    from context_gateway.code import symbols
+
+    (repo / "apps").mkdir()
+    (repo / "apps" / "Code.gs").write_text(
+        "const SHEET_NAME = 'Data';\n\nfunction onOpen() {\n  SpreadsheetApp.getUi().createMenu('Tools').addToUi();\n}\n\n"
+        "function doGet(e) {\n  return HtmlService.createHtmlOutput(SHEET_NAME);\n}\n", encoding="utf-8")
+    svc.projects.register(str(repo), project_id="p")
+    sc, root = svc.scope("p"), svc.projects.root_of("p")
+
+    def state():
+        src = sc.query_one("SELECT id, language FROM sources WHERE project_id = :project_id AND path = 'apps/Code.gs'")
+        kinds = {r["kind"] for r in sc.query("SELECT kind FROM chunks WHERE project_id = :project_id AND source_id = :s",
+                                             {"s": src["id"]})}
+        return src["language"], kinds
+
+    monkeypatch.delitem(symbols.EXT_LANGUAGE, ".gs")  # index as a build without the mapping did
+    svc.index("p")
+    assert state() == (None, {"config"})
+    assert all(r["path"] != "apps/Code.gs" for r in svc.intel.symbol_lookup(sc, root, "onOpen")["results"])
+    monkeypatch.undo()
+    rep = svc.index("p")
+    assert rep.updated == 1 and state() == ("javascript", {"code"})
+    top = svc.intel.symbol_lookup(sc, root, "onOpen", language="javascript")["results"][0]
+    assert (top["path"], top["kind"], top["start_line"], top["match"]) == ("apps/Code.gs", "function", 3, "exact")
+    assert svc.intel.symbol_lookup(sc, root, "doGet")["results"][0]["path"] == "apps/Code.gs"
+    assert svc.index("p").updated == 0  # once the language matches, the unchanged-file shortcut applies again
+
+
 def test_same_size_rewrite_with_restored_mtime_is_detected(svc: Services, project: str, repo: Path):
     p = repo / "app" / "db.py"
     st, old = p.stat(), p.read_bytes()
