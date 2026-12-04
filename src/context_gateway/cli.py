@@ -13,7 +13,6 @@ from .config import Settings, load_settings
 from .errors import GatewayError, InvalidInput, NotFound
 from .log import configure_logging
 from .services import Services
-from .util import slugify
 
 CONFIG_TEMPLATE = """\
 # Context Gateway configuration for this workspace. Every key is optional; see config.example.yaml in the

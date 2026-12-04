@@ -9,7 +9,7 @@ not fit (full -> condensed -> reference -> omitted, always reported) -> roll unu
 from __future__ import annotations
 
 import re
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any

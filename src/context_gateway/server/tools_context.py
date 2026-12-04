@@ -11,10 +11,8 @@ from ..errors import InvalidInput
 from ..models import RetrieveOut, SearchOut
 from ..retrieval.chunk_source import ChunkSource
 from ..retrieval.stages import render
-from ..retrieval.types import Candidate
 from ..security.untrusted import detect_injection, wrap_untrusted
 from ..services import Services
-from ..util import iso
 from .common import PID, build_filters
 from .runtime import gateway_tool
 

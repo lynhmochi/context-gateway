@@ -34,7 +34,6 @@ from .types import (
     LEVELS,
     RELATIONS,
     STATUSES,
-    quality_factor,
     row_view,
 )
 
