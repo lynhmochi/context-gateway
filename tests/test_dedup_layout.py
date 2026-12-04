@@ -141,9 +141,28 @@ def test_languages_without_a_lexer_keep_indentation_and_spacing_variants(languag
     assert kind("a b\n", "a  b\n", language) in (None, "similar_but_different")
 
 
-def test_exact_and_outer_whitespace_copies_are_still_dropped_in_brace_languages():
-    assert kind(JS, JS, "javascript") == "exact_duplicate"
-    assert kind(JS, "\n\n" + JS.replace("\n", "\r\n").rstrip() + "\n\n", "javascript") == "normalized_duplicate"
+def test_code_is_dropped_only_as_exact_bytes():
+    for language in ("javascript", "python", "yaml"):
+        assert kind(JS, JS, language) == "exact_duplicate"
+        assert kind(JS, "\n\n" + JS.replace("\n", "\r\n").rstrip() + "\n\n", language) in (None, "similar_but_different")
+    for language in (None, "markdown", "text"):  # prose: line endings and outer blank lines are not content
+        assert kind("Intro\nBody text\n", "\r\nIntro\r\nBody text  \r\n\r\n", language) == "normalized_duplicate"
+
+
+def test_python_layout_variants_with_different_observable_line_numbers_are_kept():
+    original = "import sys\ndef source_line():\n    return sys._getframe().f_lineno\n"
+    variants = [original, "\n" + original, original.replace("    return", "\n    return"),
+                original.replace("():", "( ):"), original.replace("\n", "\r\n")]
+    lines = []
+    for text in variants[:3]:
+        ns: dict = {}
+        exec(compile(text, "<dedup-fixture>", "exec"), ns)
+        lines.append(ns["source_line"]())
+    assert lines == [3, 4, 4]  # the variants behave differently, so none of them is a copy
+    idx = DupIndex()
+    idx.add("0", original, language="python")
+    for i, text in enumerate(variants[1:], 1):
+        assert idx.check(str(i), text, language="python") is None or not idx.check(str(i), text, language="python").drop
 
 
 PROSE_PAIRS = [  # whitespace changes the meaning (markdown rendering or plain-text layout), so none may be dropped

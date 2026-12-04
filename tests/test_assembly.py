@@ -350,11 +350,13 @@ def test_only_certain_copies_collapse(svc: Services, repo: Path):
     svc.index("dups")
     res = assemble(svc, "dups", "sqlite connection pool get_connection close_all")
     pools = [s for s in res.placed if "get_connection" in s.cand.content and "_POOL" in s.cand.content]
-    assert len([s for s in pools if s.cand.path != "app/db_case.py"]) == 1
+    # byte copies collapse; reformatted code is kept because its line numbers and spelling are observable
+    assert len([s for s in pools if s.cand.path in ("app/db.py", "app/db_copy.py")]) == 1
+    assert any(s.cand.path == "app/db_spaced.py" for s in pools)
     case = next(s for s in pools if s.cand.path == "app/db_case.py")
     assert case.similar_to and "APP.db" in " ".join(case.similar_to["differs_in"])
-    assert {"exact_duplicate", "near_duplicate"} <= set(res.dedup["by_reason"])
-    assert set(res.dedup["by_reason"]) <= {"exact_duplicate", "normalized_duplicate", "near_duplicate", "per_source_limit", "already_supplied"}
+    assert "exact_duplicate" in res.dedup["by_reason"]
+    assert set(res.dedup["by_reason"]) <= {"exact_duplicate", "normalized_duplicate", "per_source_limit", "already_supplied"}
 
 
 async def test_context_deduplicate_keeps_similar_but_different(svc: Services, project: str):
@@ -427,10 +429,8 @@ async def test_deduplicate_keeps_case_indentation_and_literal_whitespace(svc: Se
     async with Client(build_server(svc)) as c:
         out = (await c.call_tool("context_deduplicate", {"project_id": project, "items": items,
                                                          "near_duplicate_threshold": 0.9})).structured_content
-    assert {(d["id"], d["kind"], d["duplicate_of"]) for d in out["duplicates"]} == {
-        ("reformatted", "near_duplicate", "base"), ("crlf", "normalized_duplicate", "base")}
-    assert [u["id"] for u in out["unique"]] == ["base", "case", "literal_ws", "literal_padding", "indent", "fstring",
-                                                 "fstring_spaced", "reformatted_untyped"]
+    assert not out["duplicates"]  # code is dropped only as exact bytes; a CRLF copy of Python code is not the same file
+    assert [u["id"] for u in out["unique"]] == list(texts)
     flagged = {s["id"]: s["differs_in"] for s in out["similar_but_different"]}
     assert '"usd"' in flagged["case"][1] and "Total: (net)" in flagged["literal_ws"][1]
     assert any("deprecated" in w for w in out["warnings"])

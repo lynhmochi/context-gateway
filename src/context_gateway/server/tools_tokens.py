@@ -26,8 +26,8 @@ class TextItem(BaseModel):
     id: str | None = Field(default=None, max_length=200, description="Label for this text in the results.")
     category: str | None = Field(default=None, description="Budget category: " + ", ".join(CONTENT_CATEGORIES))
     language: str | None = Field(default=None, max_length=32, description=(
-        "Source language, if known. 'python' also collapses copies whose Python tokens are identical "
-        "(only spacing/blank lines differ); other values are compared as plain text."))
+        "Source language, if known. Code and config (any value other than markdown, rst or text) is compared byte "
+        "for byte; text without a language is treated as prose."))
 
 
 def _estimate_note(svc: Services) -> str:
@@ -190,9 +190,9 @@ def register(server: Any, svc: Services) -> None:
         svc,
         "context_deduplicate",
         "Remove redundancy from a candidate set before sending it. Only certain copies are dropped (first occurrence "
-        "wins): exact copies, copies differing only in line endings or outer whitespace, and, for items marked "
-        "language='python' or indexed Python chunks, copies with identical Python tokens. Case, indentation and inner "
-        "whitespace count as content. Similar texts are KEPT and flagged similar_but_different; items already "
+        "wins): exact copies and, for prose (memories, markdown/rst/text, or texts without a language), copies "
+        "differing only in line endings or outer whitespace. Code is compared byte for byte because line positions "
+        "and spelling are observable. Case, indentation and inner whitespace count as content. Similar texts are KEPT and flagged similar_but_different; items already "
         "delivered (previous_context_ids) are listed as already_supplied. Pass raw items and/or indexed item_ids. "
         "Returns tokens saved (estimate).",
     )

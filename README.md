@@ -258,8 +258,9 @@ Each item says what was checked in the last hardening pass and why the remainder
 * **Memory conflicts** are a lexical heuristic: it misses paraphrased contradictions and flags some benign scope
   differences (5 of 34 benign pairs on the implementer's 80-pair fixture; precision 0.88, recall 0.80). Every finding
   blocks `on_conflict="reject"`; there is no confidence tier. Not natural-language contradiction detection.
-* **Dedup** drops only identical bytes, line-ending/outer-whitespace variants and, for `language="python"`, an identical
-  token stream (baseline behaviour, unchanged). Reformatted code in other languages, reformatted prose, and any case,
+* **Dedup** drops only identical bytes and, for prose (memories, markdown/rst/text, or text without a `language`),
+  line-ending/outer-whitespace variants. Code and config are compared byte for byte: the former Python token-stream rule
+  was removed because a blank line changes `f_lineno`/traceback lines. Reformatted code, reformatted prose, and any case,
   number, literal or indentation variant are retained when equivalence cannot be proven and flagged
   `similar_but_different`. A layout-insensitive rule for brace languages was built (98 % of
   3,255 same-AST JavaScript variants dropped, 0 AST-changing drops) and removed, because layout is observable at run

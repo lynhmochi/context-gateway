@@ -45,7 +45,7 @@ MCP client (coordinator)
 | Code Intelligence | `code/` | Python `ast`, optional tree-sitter JS/JSX/TS/TSX, comment/string-masked regex symbols for other languages, lexical references with Python (`pyrefs`) and JS/TS (`jsrefs`) syntax analysis or optional warm local pylsp (Python), import graph, git diff awareness |
 | Context Assembly | `assembly/engine.py`, `assembly/profiles.py`, `assembly/render.py` | The core: gather → filter → allocate → place → verify on the rendered text |
 | Token Budget Manager | `tokens/counter.py` + budget logic in `assembly/engine.py` | per-category allocation with rollover, 10 % headroom, `over_budget` status instead of silent truncation |
-| Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact copies, copies differing only in line endings or outer whitespace, Python token-identical code, and previously delivered hashes; case, indentation and literal whitespace are significant, and similarity alone never discards anything |
+| Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact copies, prose copies differing only in line endings or outer whitespace, and previously delivered hashes; code and config are dropped only as exact bytes; case, indentation and literal whitespace are significant, and similarity alone never discards anything |
 | Provenance | chunk/memory rows + `context_receipts`, `receipt_items`, `retrieval_log` | source type, path/URI, content hash, timestamps, epistemic status, retrieval history |
 | Usage Analytics | `analytics/usage.py` | `usage_events` recorder; ESTIMATED savings; CLI `stats` / `usage`, tool `token_usage_report` |
 
@@ -118,8 +118,8 @@ file) is only available through `context_retrieve(full_source=true)`, token-capp
 ### Context assembly (`context_assemble`)
 1. **Gather** candidates from hybrid retrieval, accepted decisions/constraints (`MemoryAssemblyProvider`) and an
    optional repository map.
-2. **Filter**: already supplied (`previous_context_ids`; a package id or item ids) → certain duplicates (exact bytes,
-   line-ending/outer-whitespace only, identical Python tokens) → per-source cap → minimum relevance.
+2. **Filter**: already supplied (`previous_context_ids`; a package id or item ids) → certain duplicates (exact bytes;
+   for prose only, line-ending/outer-whitespace variants) → per-source cap → minimum relevance.
 3. **Allocate** the usable budget (`budget − 10 % headroom`) to categories per profile, with rollover.
 4. **Place** each item as `full` → `condensed` (extractive) → `reference` (pointer only) until it fits. With
    `strategy="compact"` (opt-in; default `fill`) an optional item is first checked by `_CompactGate`: it is left out

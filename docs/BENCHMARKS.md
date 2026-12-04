@@ -186,12 +186,10 @@ rule (`dedup` and `dedup_baseline_case_folding_2da75ae` in `hardening.json`).
 | tokens before -> after (estimated) | 50,878 -> 35,204 | 50,878 -> 44,624 | 50,878 -> 42,799 |
 
 The folding rule erased a real difference in all 10 case-changed literals (data loss). Equivalence is now claimed only
-when certain: byte-identical; identical after unifying line endings and dropping leading blank lines and trailing
-whitespace of the whole item; or, for items
-declared Python, identical Python tokens (only spacing between tokens, trailing whitespace outside literals and blank
-lines differ; case, indentation, string literals, f-strings and comments are compared exactly; anything that does not
-tokenize is kept). The 4 trailing-space variants still kept in the Python pass put the spaces inside docstrings, so the
-string values really differ. The cost of certainty on this corpus is 9,420 (no language) or 7,595 (Python) extra
+when certain: byte-identical; or, for prose only, identical after unifying line endings and dropping leading blank
+lines and trailing whitespace of the whole item. (At the time of this table a Python token-stream rule also applied to
+items declared Python; it was removed by the audit remediation because blank-line variants return different
+`f_lineno`, so declared-Python items are now compared byte for byte.) The cost of certainty on this corpus is 9,420 (no language) or 7,595 (Python) extra
 estimated tokens versus the folding rule; anything not dropped is listed in `similar_but_different` with the first
 difference so a caller can decide. This is not a general test of semantic equivalence.
 
@@ -298,13 +296,12 @@ discards text:
 Whether a chunk's layout is observable depends on code outside the chunk, so no per-language rule short of a
 semantic oracle is safe; the lexer, `assembly/bracekey.py`, and its layout rules were deleted rather than layered
 with exceptions (the full experiment is kept only on the local side branch `experiment/removed-ivf-and-brace-dedup`).
-The previous conservative dedup is unchanged and still drops only identical bytes, line-ending/outer-whitespace
-variants and Python token-stream-equal text. `tests/test_dedup_layout.py` keeps the adversarial pairs (the four above,
+The conservative dedup drops only identical bytes and, for prose, line-ending/outer-whitespace variants. `tests/test_dedup_layout.py` keeps the adversarial pairs (the four above,
 numbers, case, literals, comments, templates, preprocessor lines, indentation) as **never dropped** for every language;
 reformatted but equivalent code is kept and flagged `similar_but_different`. The token cost of that safety is the
 baseline's (section 5 records it; this pass did not change it), and about 2.15 M tokens of layout-only variants in the 150-file JavaScript experiment that stay in a package when
-such variants are submitted. The Python rule is baseline behaviour that was not changed; it may observe layout in the
-same way (`inspect.getsource`, traceback line numbers) and is not claimed to be absolute.
+such variants are submitted. The Python token-stream rule had the same flaw (`sys._getframe().f_lineno` returned 3, 4
+and 4 for three variants it merged) and was removed by the audit remediation.
 
 ## 10. One-shot CLI cost vs a cross-process cache, and real file-watcher latency
 

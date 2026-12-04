@@ -34,8 +34,7 @@ _REASON_TEXT = {
     "already_supplied": "already supplied earlier (unchanged)",
     "duplicate_of_delivered": "same content as an item supplied earlier",
     "exact_duplicate": "exact duplicate of an included item",
-    "normalized_duplicate": "duplicate of an included item (only line endings/outer whitespace differ)",
-    "near_duplicate": "same Python tokens as an included item (only spacing/blank lines differ)",
+    "normalized_duplicate": "duplicate of an included prose item (only line endings/outer whitespace differ)",
     "per_source_limit": "per-source chunk limit reached",
     "low_relevance": "below the relevance floor for this profile",
     "budget": "did not fit the token budget",
@@ -49,7 +48,7 @@ _TERM_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}|\d+(?:\.\d+)?")
 
 def _terms(text: str) -> set[str]:
     return {t.lower() for t in _TERM_RE.findall(text)}
-_DEDUP_REASONS = ("already_supplied", "duplicate_of_delivered", "exact_duplicate", "normalized_duplicate", "near_duplicate")
+_DEDUP_REASONS = ("already_supplied", "duplicate_of_delivered", "exact_duplicate", "normalized_duplicate")
 
 ContextProvider = Callable[[ProjectScope, "AssembleRequest", Profile], list[Candidate]]
 
