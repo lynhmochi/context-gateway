@@ -159,8 +159,6 @@ class RetrievalEngine:
         if cands:
             lex_present = any(c.lexical > 0 for c in cands)
             effective = "hybrid" if (sem_used and lex_present) else "semantic" if sem_used else "lexical"
-            if sem_used and not lex_present:
-                effective = "semantic"
             self._score(cands, terms, query, sem_used, weights)
             cands = [c for c in cands if c.score >= _MIN_FINAL_SCORE]
             cands.sort(key=lambda c: (-c.score, c.path or "", c.start_line or 0))
@@ -199,7 +197,6 @@ class RetrievalEngine:
         span = max(prov.full_score - prov.min_score, 1e-6)
         stems = {stem(t) for t in terms}
         raw_idents = {m.group(0).lower() for m in _RAW_IDENT.finditer(query) if len(m.group(0)) > 2}
-        qnorm = " ".join(words(query))
         half = max(cfg.recency_half_life_days, 0.1)
         for c in cands:
             c.lex_norm = c.lexical / max_lex if c.lexical > 0 else 0.0
@@ -208,7 +205,8 @@ class RetrievalEngine:
             half_c = float(c.extra.get("_half_life_days") or half)
             c.recency = 0.5 ** (max(0.0, now() - ts) / 86400 / half_c) if ts else 0.5
 
-            hay_words = {stem(w) for w in words(c.content)} if terms else set()
+            content_tokens = words(c.content) if terms else []
+            hay_words = {stem(w) for w in content_tokens}
             path_words = {stem(w) for w in words((c.path or c.title or "").replace("/", " ").replace(".", " "))}
             sym_names = [s.split(".")[-1] for s in c.symbols.split()]
             sym_words = {stem(p) for n in sym_names for p in identifier_parts(n)}
@@ -217,7 +215,7 @@ class RetrievalEngine:
             sym_hit = bool(stems & sym_words)
             sym_exact = any(n.lower() in raw_idents for n in sym_names)
             c.meta = clamp(0.5 * path_hit + 0.5 * sym_hit + 0.5 * sym_exact)
-            phrase = len(terms) >= 2 and " ".join(terms[:4]) in " ".join(words(c.content))
+            phrase = len(terms) >= 2 and " ".join(terms[:4]) in " ".join(content_tokens)
             lex_part = c.lex_norm * (0.5 + 0.5 * coverage)
             base = w_lex * lex_part + w_sem * c.sem_norm + w_rec * c.recency * (1.0 if (c.lex_norm or c.sem_norm) else 0.0) + w_meta * c.meta
             if cfg.rerank:
