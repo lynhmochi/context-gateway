@@ -85,6 +85,36 @@ def test_assembly_verifies_sources_and_omits_changed_files(svc: Services, projec
     assert any("not re-verified" in n for n in off.notes)
 
 
+@pytest.mark.parametrize("experimental", [False, True])
+async def test_brace_dedup_opt_in_reaches_assembly_and_mcp(svc: Services, project: str, repo: Path, experimental):
+    svc.settings.assembly.experimental_brace_dedup = experimental
+    variants = [
+        "function layoutProbe(value) {\n  return value + 1;\n}\n",
+        "function layoutProbe(value){\n\treturn value+1;\n}\n",
+    ]
+    folder = repo / "web" / "variants"
+    folder.mkdir()
+    for i, text in enumerate(variants):
+        (folder / f"variant{i}.js").write_text(text, encoding="utf-8", newline="\n")
+    svc.index(project)
+    result = assemble(svc, project, "inspect layoutProbe value increment", budget=8000,
+                      include_repo_map=False, path_prefix="web/variants")
+    placed = [s for s in result.placed if (s.cand.path or "").startswith("web/variants/")]
+    assert len(placed) == (1 if experimental else 2)
+    assert any("experimental brace-language" in w for w in result.warnings) is experimental
+
+    async with Client(build_server(svc)) as client:
+        response = await client.call_tool("context_deduplicate", {
+            "project_id": project,
+            "items": [{"id": str(i), "text": text, "language": "javascript"} for i, text in enumerate(variants)],
+        })
+    assert not response.is_error, response.content
+    dedup = response.structured_content
+    assert len(dedup["unique"]) == (1 if experimental else 2)
+    assert len(dedup["duplicates"]) == int(experimental)
+    assert any("experimental brace-language" in w for w in dedup["warnings"]) is experimental
+
+
 def test_profiles_change_allocation_and_ranking(svc: Services, project: str):
     assert {"general", "coding", "debugging", "architecture", "testing", "documentation", "research"} <= set(profile_names(svc.settings))
     coding = resolve_profile("coding", svc.settings)

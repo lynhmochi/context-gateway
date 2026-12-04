@@ -9,6 +9,11 @@ The development extra requires `pytest-asyncio>=1.3.0` alongside `pytest>=9.0.3`
 old pytest-asyncio releases that fail collection with pytest 9.
 Ignore rules cover local env files (but keep `.env.example`), databases, logs, caches, virtual environments, build
 outputs, coverage and IDE/OS artifacts. The default in-repository `.context-gateway/` data directory remains ignored.
+The archived experiment history is also merged, at the user's request. IVF is opt-in via
+`embedding.vector_backend: ivf` (default remains `bruteforce`); `assembly.experimental_brace_dedup: false` gates the
+unsafe brace-layout experiment in assembly and `context_deduplicate`. Enabling it returns an explicit warning:
+reflection, C# argument capture and C stringification can observe spelling. Python and config retain the audited
+byte-for-byte rule even when the brace experiment is enabled. The newer audit fixes and `.gs` detection are retained.
 Final verification and closure are pending the remaining wrap-up changes.
 
 ## Objective
@@ -177,8 +182,8 @@ docs/BENCHMARKS.md; raw results in `benchmarks/results/hardening-pass.json`.
 - **One new tool parameter:** `include_unrelated` (bool, default false) on `code_find_references`; with the default, syntax-dropped matches are counted in `filtered`. No new tool names, no new dependencies (the only `pyproject.toml` change is the `mcp>=2.0,<3` range).
 
 ### Removed or narrowed this pass (built, measured, did not justify keeping)
-- **Brace-language dedup lexer** (`bracekey.py`, `layout.py`): unsafe equivalence (4c); retained in a private local archive, not published or restored to main.
-- **IVF vector index** (`ivf.py`, 4 config flags, ~400 lines): see 2a; preserved in the same private archive with its harness.
+- **Brace-language dedup lexer** (`bracekey.py`, `layout.py`): removed at the third-round checkpoint for unsafe equivalence (4c); now retained only behind the default-off experimental flag described above.
+- **IVF vector index** (`ivf.py`, 4 config flags, ~400 lines): removed at that checkpoint (2a); now retained with its harness as an explicitly opt-in experimental backend, not a new default.
 - **`restore --reindex`**: duplicate of `index` (7d).
 - **Conflict confidence tier / `_scope_divergent`**: let a same-scope PostgreSQL vs MySQL conflict through `on_conflict=reject` ("Reliable storage" vs "Durable storage"); reproduced, removed.
 - **Attribute-dropping rule in `pyrefs`/`jsrefs`**: dropped `alias.target()` after `alias = mod` (reproduced); removed, precision 53.1 -> 50.7 %.

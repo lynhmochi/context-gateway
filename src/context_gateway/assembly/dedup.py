@@ -1,32 +1,27 @@
-"""Drop a copy only when equivalence is certain; similarity alone just flags a pair for the caller to review."""
+"""Conservative dedup by default; unsafe brace-layout equivalence requires an explicit experimental opt-in."""
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from itertools import zip_longest
 
 from ..util import normalize_text, sha256_text
+from .bracekey import brace_token_key
+from .layout import layout_key
 
 _MAX_NEAR_POOL = 300  # similarity comparison is pairwise; beyond this only certain-equivalence dedup applies
-_LEADING_BLANK_LINES = re.compile(r"\A(?:[^\S\n]*\n)+")
 # Layout-insensitive matching is limited to prose (memories, documentation, unlabeled text). Program text is compared
 # byte for byte: line positions and spelling are observable (f_lineno/__LINE__, tracebacks, inspect.getsource,
 # Function.prototype.toString, CRLF in shell scripts), so no whitespace rule is provably safe for it.
 _PROSE_LANGUAGES = frozenset({None, "markdown", "rst", "text"})
+EXPERIMENTAL_BRACE_DEDUP_WARNING = (
+    "experimental brace-language deduplication is enabled: layout variants may be dropped even when source "
+    "reflection, argument stringification or line numbers make them observably different"
+)
 
 
 def is_prose(language: str | None) -> bool:
     return (language or None) in _PROSE_LANGUAGES
-
-
-def layout_key(text: str) -> str:
-    """Only line-ending style and whitespace at the item's outer edges are ignored.
-
-    Case, indentation and inner whitespace are kept: they can be part of identifiers, literals or syntax.
-    """
-    unified = text.replace("\r\n", "\n").replace("\r", "\n").rstrip()
-    return _LEADING_BLANK_LINES.sub("", unified)
 
 
 def shingles(text: str, k: int = 3) -> frozenset[str]:
@@ -74,12 +69,15 @@ class DupIndex:
 
     Drops: exact bytes; for prose only, the same text apart from line endings/outer whitespace.
     Everything else that merely looks similar is kept and reported as similar_but_different.
+    experimental_brace_dedup additionally equates brace-language token streams; it is not runtime equivalence.
     """
 
-    def __init__(self, similar_threshold: float = 0.5):
+    def __init__(self, similar_threshold: float = 0.5, *, experimental_brace_dedup: bool = False):
         self.similar_threshold = similar_threshold
+        self.experimental_brace_dedup = experimental_brace_dedup
         self._exact: dict[str, str] = {}
         self._layout: dict[str, str] = {}
+        self._brace: dict[str, str] = {}
         self._near: list[tuple[str, frozenset[str], str]] = []
 
     def check(self, item_id: str, text: str, content_hash: str | None = None, language: str | None = None) -> DupVerdict | None:
@@ -89,6 +87,9 @@ class DupIndex:
         layout = layout_key(text)
         if is_prose(language) and (hit := self._layout.get(sha256_text(layout))) is not None:
             return DupVerdict("normalized_duplicate", hit, 1.0)
+        if self.experimental_brace_dedup and (key := brace_token_key(text, language)) is not None:
+            if (hit := self._brace.get(key)) is not None:
+                return DupVerdict("normalized_duplicate", hit, 1.0)
         if not self._near:
             return None
         sh = shingles(text)
@@ -107,5 +108,7 @@ class DupIndex:
         layout = layout_key(text)
         if is_prose(language):
             self._layout.setdefault(sha256_text(layout), item_id)
+        if self.experimental_brace_dedup and (key := brace_token_key(text, language)) is not None:
+            self._brace.setdefault(key, item_id)
         if len(self._near) < _MAX_NEAR_POOL:
             self._near.append((item_id, shingles(text), layout))

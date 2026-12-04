@@ -6,7 +6,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..assembly.dedup import DupIndex
+from ..assembly.dedup import EXPERIMENTAL_BRACE_DEDUP_WARNING, DupIndex
 from ..assembly.profiles import CONTENT_CATEGORIES, resolve_profile
 from ..assembly.receipts import RANK, change_notices
 from ..errors import InvalidInput
@@ -197,10 +197,12 @@ def register(server: Any, svc: Services) -> None:
         server,
         svc,
         "context_deduplicate",
-        "Remove redundancy from a candidate set before sending it. Only certain copies are dropped (first occurrence "
+        "Remove redundancy from a candidate set before sending it. By default only certain copies are dropped (first occurrence "
         "wins): exact copies and, for prose (memories, markdown/rst/text, or texts without a language), copies "
         "differing only in line endings or outer whitespace. Code is compared byte for byte because line positions "
-        "and spelling are observable. Case, indentation and inner whitespace count as content. Similar texts are KEPT and flagged similar_but_different; items already "
+        "and spelling are observable. An operator can enable assembly.experimental_brace_dedup (default false), "
+        "an unsafe layout-equivalence experiment; results then carry a warning. Case, indentation and inner whitespace "
+        "count as content under the default rule. Similar texts are KEPT and flagged similar_but_different; items already "
         "delivered (previous_context_ids) are listed as already_supplied. Pass raw items and/or indexed item_ids. "
         "Returns tokens saved (estimate).",
     )
@@ -216,6 +218,8 @@ def register(server: Any, svc: Services) -> None:
             raise InvalidInput("provide items and/or item_ids")
         scope = svc.scope(project_id)
         warnings: list[str] = []
+        if svc.settings.assembly.experimental_brace_dedup:
+            warnings.append(EXPERIMENTAL_BRACE_DEDUP_WARNING)
         if near_duplicate_threshold != 0.88:
             warnings.append("near_duplicate_threshold is deprecated and ignored: similar texts are flagged, never dropped")
         entries: list[tuple[str, str, str, str | None, str | None]] = []  # id, text, hash, language, memory state
@@ -233,7 +237,7 @@ def register(server: Any, svc: Services) -> None:
         previous = svc.receipts.resolve_previous(scope, list(previous_context_ids or []))
         warnings.extend(previous.warnings)
         warnings.extend(change_notices(svc.receipts.memory_changes(scope, previous), set()))
-        idx = DupIndex()
+        idx = DupIndex(experimental_brace_dedup=svc.settings.assembly.experimental_brace_dedup)
         unique: list[dict[str, Any]] = []
         dups: list[dict[str, Any]] = []
         similar: list[dict[str, Any]] = []

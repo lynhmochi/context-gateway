@@ -1,18 +1,19 @@
-"""Brace languages get no layout-insensitive dedup: a reformatted copy is kept (and may be flagged similar_but_different).
+"""Audited byte-exact defaults and the explicitly unsafe brace-layout experiment.
 
 Spelling is observable by code outside the chunk (Function.prototype.toString, C# CallerArgumentExpression, C `#x`
 stringification, __LINE__/line!/CallerLineNumber), so no token-equality rule was found that is safe without a
-per-language semantic oracle. Every pair below must therefore survive DupIndex as not-a-copy."""
+per-language semantic oracle. Default dedup keeps those differences; opting in accepts the documented risk."""
 
 from __future__ import annotations
 
 import pytest
 
 from context_gateway.assembly.dedup import DupIndex
+from context_gateway.config import Settings
 
 
-def kind(a: str, b: str, language: str | None) -> str | None:
-    idx = DupIndex()
+def kind(a: str, b: str, language: str | None, *, experimental: bool = False) -> str | None:
+    idx = DupIndex(experimental_brace_dedup=experimental)
     idx.add("a", a, language=language)
     verdict = idx.check("b", b, language=language)
     return verdict.kind if verdict else None
@@ -48,6 +49,12 @@ SAME_LAYOUT = [
     ("csharp", "var n = a+b;\nF(a + b);\n", "var   n = a + b;\nF(a  +  b);\n"),
     ("rust", "let n=a+b;\nlet m = f!(a + b);\n", "let n = a + b;\nlet m = f!(a  +  b);\n"),
     ("javascript", "const a = 1;\n\nconst b = 2;\n", "const a = 1;\n\n\n\nconst b = 2;\n"),
+]
+
+OBSERVABLE_LAYOUT = [
+    ("javascript", "function f(){ return f.toString(); }", "function f(){return f.toString();}"),
+    ("csharp", "var s = Cap(a + b);\n", "var s = Cap(a  +  b);\n"),
+    ("csharp", "var l = Line();\n\nvar m = Line();\n", "var l = Line();\nvar m = Line();\n"),
 ]
 
 CONTENT_CHANGES = [
@@ -96,9 +103,7 @@ CONTENT_CHANGES = [
     ("kotlin", KT, KT.replace("fun f", "Fun f")),
     # reproduced with real runtimes: Node `f.toString()` returns the exact source text, C# CallerArgumentExpression
     # yields "a + b" vs "a  +  b" and CallerLineNumber counts blank lines, C `#x` keeps spelling
-    ("javascript", "function f(){ return f.toString(); }", "function f(){return f.toString();}"),
-    ("csharp", "var s = Cap(a + b);\n", "var s = Cap(a  +  b);\n"),
-    ("csharp", "var l = Line();\n\nvar m = Line();\n", "var l = Line();\nvar m = Line();\n"),
+    *OBSERVABLE_LAYOUT,
     # C/C++: `#x` stringifies the argument text, and a macro from an include cannot be ruled out
     ("c", STR, STR.replace("STR(a + b)", "STR(a+b)")),
     ("cpp", STR, STR.replace("STR(a + b)", "STR(a+ b)")),
@@ -122,15 +127,31 @@ CONTENT_CHANGES = [
 
 
 @pytest.mark.parametrize("language,base,variant", SAME_LAYOUT)
-def test_layout_only_variants_are_kept_not_equated(language, base, variant):
+@pytest.mark.parametrize("experimental", [False, True])
+def test_layout_only_variants_require_experimental_opt_in(language, base, variant, experimental):
     assert base != variant
-    assert kind(base, variant, language) in (None, "similar_but_different")
+    verdict = kind(base, variant, language, experimental=experimental)
+    if experimental:
+        assert verdict == "normalized_duplicate"
+    else:
+        assert verdict in (None, "similar_but_different")
 
 
 @pytest.mark.parametrize("language,base,variant", CONTENT_CHANGES)
 def test_content_case_literal_and_line_break_variants_are_never_dropped(language, base, variant):
     assert base != variant
     assert kind(base, variant, language) in (None, "similar_but_different")
+
+
+@pytest.mark.parametrize("language,base,variant", [c for c in CONTENT_CHANGES if c not in OBSERVABLE_LAYOUT])
+def test_experimental_lexer_preserves_modelled_content_changes(language, base, variant):
+    assert kind(base, variant, language, experimental=True) in (None, "similar_but_different")
+
+
+@pytest.mark.parametrize("language,base,variant", OBSERVABLE_LAYOUT)
+def test_experimental_rule_does_not_guarantee_observable_equivalence(language, base, variant):
+    assert kind(base, variant, language) in (None, "similar_but_different")
+    assert kind(base, variant, language, experimental=True) == "normalized_duplicate"
 
 
 @pytest.mark.parametrize("language", [None, "yaml", "markdown", "swift", "php", "ruby", "shell", "vue"])
@@ -142,6 +163,7 @@ def test_languages_without_a_lexer_keep_indentation_and_spacing_variants(languag
 
 
 def test_code_is_dropped_only_as_exact_bytes():
+    assert Settings().assembly.experimental_brace_dedup is False
     for language in ("javascript", "python", "yaml"):
         assert kind(JS, JS, language) == "exact_duplicate"
         assert kind(JS, "\n\n" + JS.replace("\n", "\r\n").rstrip() + "\n\n", language) in (None, "similar_but_different")
@@ -149,7 +171,8 @@ def test_code_is_dropped_only_as_exact_bytes():
         assert kind("Intro\nBody text\n", "\r\nIntro\r\nBody text  \r\n\r\n", language) == "normalized_duplicate"
 
 
-def test_python_layout_variants_with_different_observable_line_numbers_are_kept():
+@pytest.mark.parametrize("experimental", [False, True])
+def test_python_layout_variants_with_different_observable_line_numbers_are_kept(experimental):
     original = "import sys\ndef source_line():\n    return sys._getframe().f_lineno\n"
     variants = [original, "\n" + original, original.replace("    return", "\n    return"),
                 original.replace("():", "( ):"), original.replace("\n", "\r\n")]
@@ -159,7 +182,7 @@ def test_python_layout_variants_with_different_observable_line_numbers_are_kept(
         exec(compile(text, "<dedup-fixture>", "exec"), ns)
         lines.append(ns["source_line"]())
     assert lines == [3, 4, 4]  # the variants behave differently, so none of them is a copy
-    idx = DupIndex()
+    idx = DupIndex(experimental_brace_dedup=experimental)
     idx.add("0", original, language="python")
     for i, text in enumerate(variants[1:], 1):
         assert idx.check(str(i), text, language="python") is None or not idx.check(str(i), text, language="python").drop

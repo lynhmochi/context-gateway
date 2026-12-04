@@ -22,7 +22,7 @@ from ..retrieval.types import Candidate, Filters
 from ..storage.scope import ProjectScope
 from ..tokens.counter import TokenCounter
 from ..util import iso, new_id, now, sha256_text
-from .dedup import DupIndex
+from .dedup import EXPERIMENTAL_BRACE_DEDUP_WARNING, DupIndex
 from .profiles import CONTENT_CATEGORIES, Profile, resolve_profile
 from .receipts import RANK, PreviousContext, ReceiptStore, change_notices
 from .render import RenderedItem, one_line, render_item, render_package, short_token_label
@@ -389,7 +389,7 @@ class AssemblyEngine:
         self, slots: list[Slot], previous: PreviousContext, min_relevance: float
     ) -> tuple[list[Slot], list[Slot]]:
         cfg = self.settings.assembly
-        idx = DupIndex()
+        idx = DupIndex(experimental_brace_dedup=cfg.experimental_brace_dedup)
         prev_hashes = {p.hash for p in previous.items.values() if p.rank >= RANK["full"] and not p.prefix}
         per_source: Counter[str] = Counter()
         kept: list[Slot] = []
@@ -499,6 +499,8 @@ class AssemblyEngine:
         wrap = self.settings.security.wrap_untrusted
         t_start = now()
         warnings: list[str] = []
+        if cfg.experimental_brace_dedup:
+            warnings.append(EXPERIMENTAL_BRACE_DEDUP_WARNING)
         notes: list[str] = []
         package_id = new_id("pkg")
         headroom = int(budget * profile.fraction("headroom"))

@@ -36,7 +36,11 @@ class EmbeddingSettings(_Section):
     timeout_s: float = 10.0
     cache_enabled: bool = True
     min_score: float | None = None  # override the provider's default semantic score floor
-    vector_backend: Literal["bruteforce", "sqlite-vec"] = "bruteforce"
+    vector_backend: Literal["bruteforce", "sqlite-vec", "ivf"] = "bruteforce"
+    ivf_min_vectors: int = Field(20000, ge=1)  # ivf: spaces smaller than this are scanned exactly
+    ivf_nlist: int = Field(0, ge=0, le=4096)  # ivf: number of clusters; 0 = about sqrt(n)
+    ivf_nprobe: int = Field(0, ge=0, le=4096)  # ivf: clusters scanned per query; 0 = 25%, at least 4 (up to nlist)
+    ivf_cache_mb: int = Field(64, ge=0, le=4096)  # ivf: memory for recently used candidate vectors (0 = read them from SQLite each query)
 
 
 class TokenSettings(_Section):
@@ -130,6 +134,8 @@ class CodeSettings(_Section):
 
 class AssemblySettings(_Section):
     max_chunks_per_source: int = Field(3, ge=1, le=50)
+    # Unsafe experiment: source reflection and line numbers can distinguish brace-layout variants.
+    experimental_brace_dedup: bool = False
     # Deprecated and ignored: similarity never removes an item (only certain copies are dropped).
     near_duplicate_threshold: float = Field(0.88, ge=0.5, le=1.0)
     min_relevance: float = Field(0.15, ge=0.0, le=1.0)  # profile-adjusted score floor for inclusion

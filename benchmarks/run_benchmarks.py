@@ -51,6 +51,7 @@ import lsp_warm  # noqa: E402
 import ops_timing  # noqa: E402
 import refs_eval  # noqa: E402
 import secondary_eval  # noqa: E402
+import vector_index_eval  # noqa: E402
 
 # --------------------------------------------------------------------------------------------- corpora
 STDLIB = Path(sysconfig.get_paths()["stdlib"])
@@ -738,6 +739,21 @@ def main() -> int:
                  "refs": lambda w, ind: refs_eval.bench_refs(w, ROOT),
                  "lsp-warm": lambda w, ind: lsp_warm.bench_lsp_warm(w, ROOT),
                  "js-refs": lambda w, ind: jsrefs_eval.bench_js_refs(w),
+                 "vector-index": lambda w, ind: vector_index_eval.bench_vector_index(
+                     w, STDLIB_QUERIES, name="vecidx", embedding={"provider": "hashing"}),
+                 "vector-index-big": lambda w, ind: vector_index_eval.bench_vector_index(
+                     w, STDLIB_QUERIES, name="vecbig", embedding={"provider": "hashing"},
+                     corpus=vector_index_eval.prepare_big_corpus(w), sizes=(10000, 20000, 40000)),
+                 "vector-index-ollama-big": lambda w, ind: vector_index_eval.bench_vector_index(
+                     w, STDLIB_QUERIES, name="vecollamabig", corpus=vector_index_eval.prepare_big_corpus(w), sizes=(10000,),
+                     reuse=bool(os.environ.get("CG_BENCH_REUSE")),
+                     embedding={"provider": "openai-compatible", "model": "all-minilm",
+                                "base_url": "http://127.0.0.1:11434/v1", "timeout_s": 120.0, "batch_size": 64}),
+                 "vector-index-ollama": lambda w, ind: vector_index_eval.bench_vector_index(
+                     w, STDLIB_QUERIES, name=os.environ.get("CG_BENCH_VEC_NAME", "vecollama"), sizes=(2000, 5000),
+                     reuse=bool(os.environ.get("CG_BENCH_REUSE")),
+                     embedding={"provider": "openai-compatible", "model": os.environ.get("CG_BENCH_OLLAMA_MODEL", "all-minilm"),
+                                "base_url": "http://127.0.0.1:11434/v1", "timeout_s": 120.0, "batch_size": 64}),
                  "packages-strict": lambda w, ind: bench_packages(w, ind, min_relevance=0.65),
                  "packages-compact": lambda w, ind: bench_packages(w, ind, strategy="compact"),
                  "packages-compact-sweep": lambda w, ind: bench_compact_sweep(w),

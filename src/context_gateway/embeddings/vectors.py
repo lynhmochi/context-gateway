@@ -83,6 +83,9 @@ class BruteForceBackend(_StoredVectors):
         self._cache[key] = (version, ids, vecs)
         return ids, vecs
 
+    def evict(self, project_id: str, owner_type: str, model_key: str) -> None:
+        self._cache.pop((project_id, owner_type, model_key), None)
+
     def search(
         self,
         scope: ProjectScope,
