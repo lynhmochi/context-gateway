@@ -73,6 +73,36 @@ def base_item(c: Candidate) -> dict[str, Any]:
     return d
 
 
+def _index_cost(item: dict[str, Any], tokens: TokenCounter) -> int:
+    return tokens.count(item["location"] + item["retrieval_reason"]) + 12
+
+
+_MIN_CHUNK_TOKENS = 40  # below this a truncated chunk is less useful than a pointer
+
+
+def _fit_chunk(c: Candidate, tokens: TokenCounter, wrap: bool, room: int) -> tuple[str, int, bool] | None:
+    """The chunk as returned (wrapped when configured) costing at most `room` by this counter, or None."""
+    def shape(text: str) -> str:
+        if not wrap:
+            return text
+        return wrap_untrusted(text, item_id=c.item_id, source=c.location, kind=c.kind,
+                              suspicious=bool(detect_injection(c.content)))
+
+    text = shape(c.content)
+    cost = tokens.count(text)
+    if cost <= room:
+        return text, cost, False
+    limit = room - tokens.count(shape(""))
+    while limit >= _MIN_CHUNK_TOKENS:
+        cut, _ = tokens.truncate(c.content, limit)
+        text = shape(cut)
+        cost = tokens.count(text)
+        if cost <= room:
+            return text, cost, True
+        limit -= cost - room  # tokenizer boundary effects: shrink by the measured excess and re-check
+    return None
+
+
 def render(
     cands: list[Candidate],
     stage: str,
@@ -81,16 +111,21 @@ def render(
     wrap: bool,
     max_response_tokens: int,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Returns (items, meta). meta reports budget use and anything omitted/truncated - nothing is dropped silently."""
+    """Returns (items, meta). meta reports budget use and anything omitted/truncated - nothing is dropped silently.
+
+    Stage 'chunk' keeps everything the counter reports within max_response_tokens: in rank order each result is a
+    chunk (wrapper included, truncated if needed), else a pointer at its index-stage cost; once even a pointer no
+    longer fits, the remaining lower-ranked results are counted in meta['unlisted'] instead of being listed."""
     out: list[dict[str, Any]] = []
     used = 0
     omitted: list[str] = []
     truncated: list[str] = []
+    unlisted = 0
     for c in cands:
         item = base_item(c)
         if stage == "index":
             item["representation"] = "index"
-            item["token_estimate"] = tokens.count(item["location"] + item["retrieval_reason"]) + 12
+            item["token_estimate"] = _index_cost(item, tokens)
             item["full_chunk_tokens"] = c.token_count
             cost = item["token_estimate"]
         elif stage == "summary":
@@ -103,29 +138,26 @@ def render(
             cost = item["token_estimate"]
         else:
             remaining = max_response_tokens - used
-            if remaining < 40:
-                # budget exhausted: degrade to a pointer so the caller can still fetch it explicitly
+            fitted = None if unlisted else _fit_chunk(c, tokens, wrap, remaining)
+            item["full_chunk_tokens"] = c.token_count
+            if fitted is None:
+                cost = _index_cost(item, tokens)
+                if unlisted or cost > remaining:
+                    unlisted += 1
+                    continue
+                # budget nearly exhausted: degrade to a pointer so the caller can still fetch it explicitly
                 item["representation"] = "index"
-                item["token_estimate"] = 20
-                item["full_chunk_tokens"] = c.token_count
+                item["token_estimate"] = cost
                 item["omitted"] = "response token budget reached; request this item_id via context_retrieve (memories: memory_get)"
                 omitted.append(c.item_id)
-                out.append(item)
-                used += 20
-                continue
-            text, cut = (c.content, False) if c.token_count + 30 <= remaining else tokens.truncate(c.content, remaining - 30)
-            if wrap:
-                text = wrap_untrusted(
-                    text, item_id=c.item_id, source=c.location, kind=c.kind, suspicious=bool(detect_injection(c.content))
-                )
-            item["representation"] = "chunk"
-            item["content"] = text
-            item["token_estimate"] = tokens.count(text)
-            item["full_chunk_tokens"] = c.token_count
-            if cut:
-                item["truncated"] = True
-                truncated.append(c.item_id)
-            cost = item["token_estimate"]
+            else:
+                text, cost, cut = fitted
+                item["representation"] = "chunk"
+                item["content"] = text
+                item["token_estimate"] = cost
+                if cut:
+                    item["truncated"] = True
+                    truncated.append(c.item_id)
         used += cost
         out.append(item)
     meta = {
@@ -134,6 +166,7 @@ def render(
         "max_response_tokens": max_response_tokens if stage == "chunk" else None,
         "omitted_item_ids": omitted,
         "truncated_item_ids": truncated,
+        "unlisted": unlisted,
         "token_method": tokens.label,
     }
     return out, meta

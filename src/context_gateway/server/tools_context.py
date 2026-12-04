@@ -41,9 +41,12 @@ def search_response(
         latency_ms=round(resp.latency_ms, 2),
         token_method=meta["token_method"],
         tokens_returned=meta["tokens_returned"],
-        warnings=[*extra_warnings, *resp.warnings],
+        warnings=[*extra_warnings, *resp.warnings, *([
+            f"{meta['unlisted']} lower-ranked results were not listed: max_response_tokens ({cap}) was reached; re-run "
+            "with stage='index' to list them, or raise max_response_tokens"] if meta["unlisted"] else [])],
         notes=resp.notes,
         omitted_item_ids=meta["omitted_item_ids"],
+        unlisted_results=meta["unlisted"],
     )
 
 
@@ -72,7 +75,9 @@ def register(server: Any, svc: Services) -> None:
         include_projects: Annotated[
             list[str] | None, Field(description="Other project ids to search; each needs an explicit read grant.")
         ] = None,
-        max_response_tokens: Annotated[int | None, Field(ge=100, le=100_000, description="Cap for stage 'chunk'.")] = None,
+        max_response_tokens: Annotated[int | None, Field(ge=100, le=100_000, description=(
+            "Cap for stage 'chunk' on everything tokens_returned counts (chunks incl. untrusted-data wrappers, and "
+            "pointers); excludes JSON field names/metadata envelope."))] = None,
     ) -> SearchOut:
         filters, warns = build_filters(
             svc, project_id, path_prefix=path_prefix, languages=languages, kinds=kinds,
@@ -114,6 +119,7 @@ def register(server: Any, svc: Services) -> None:
         cfg = svc.settings.retrieval
         warnings: list[str] = []
         not_found: list[str] = []
+        unlisted = 0
         items: list[dict[str, Any]] = []
         if item_ids:
             cands = ChunkSource.load(scope, list(dict.fromkeys(item_ids)))
@@ -129,7 +135,9 @@ def register(server: Any, svc: Services) -> None:
                 max_response_tokens=max_tokens or cfg.max_response_tokens,
             )
             fresh = svc.reader.chunk_freshness(scope, root, [c.path or "" for c in cands])
-            for it, c in zip(rendered, cands, strict=True):
+            by_id = {c.item_id: c for c in cands}
+            for it in rendered:
+                c = by_id[it["item_id"]]
                 it["freshness"] = fresh.get(c.path or "", "missing")
                 it["served_from"] = "index"
                 if it["freshness"] != "fresh":
@@ -138,6 +146,10 @@ def register(server: Any, svc: Services) -> None:
             used = meta["tokens_returned"]
             if meta["omitted_item_ids"]:
                 warnings.append("response token budget reached; omitted items are returned as pointers (see 'omitted')")
+            unlisted = meta["unlisted"]
+            if unlisted:
+                warnings.append(f"{unlisted} requested items were not returned, not even as pointers: max_tokens was "
+                                "reached; request them in a separate call")
         else:
             assert path is not None
             if full_source and (start_line or end_line):
@@ -149,11 +161,20 @@ def register(server: Any, svc: Services) -> None:
                     "give start_line/end_line, or set full_source=true to retrieve the whole file",
                     hint="whole-file retrieval is stage 4 and must be requested explicitly",
                 )
-            sl = svc.reader.read_lines(scope, root, path, start_line, end_line, max_tokens=cap)
-            text = sl.content
-            if svc.settings.security.wrap_untrusted:
-                text = wrap_untrusted(text, item_id=f"{sl.path}:{sl.start_line}-{sl.end_line}", source=sl.path, kind="source",
-                                      suspicious=bool(detect_injection(sl.content)))
+            wrap = svc.settings.security.wrap_untrusted
+            budget = cap
+            for _ in range(4):  # the cap covers the returned text including its untrusted-data wrapper
+                sl = svc.reader.read_lines(scope, root, path, start_line, end_line, max_tokens=budget)
+                text = sl.content
+                if wrap:
+                    text = wrap_untrusted(text, item_id=f"{sl.path}:{sl.start_line}-{sl.end_line}", source=sl.path,
+                                          kind="source", suspicious=bool(detect_injection(sl.content)))
+                excess = svc.tokens.count(text) - cap
+                if excess <= 0:
+                    break
+                budget = max(1, budget - excess)
+            else:
+                raise InvalidInput(f"max_tokens={cap} cannot hold this slice and its wrapper; raise max_tokens")
             info = describe_slice(sl)
             items = [{
                 "item_id": f"{sl.path}:{sl.start_line}-{sl.end_line}", "source_id": f"file:{sl.path}",
@@ -164,6 +185,6 @@ def register(server: Any, svc: Services) -> None:
             used = items[0]["token_estimate"]
         out = RetrieveOut(
             project_id=scope.project_id, stage="full" if full_source else stage, items=items, not_found=not_found,
-            tokens_returned=used, token_method=svc.tokens.label, warnings=warnings,
+            tokens_returned=used, token_method=svc.tokens.label, warnings=warnings, unlisted_items=unlisted,
         )
         return out

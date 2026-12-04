@@ -273,8 +273,35 @@ async def test_progressive_stages_cost_more_tokens(svc: Services, project: str):
         assert toks["index"] < toks["summary"] < toks["chunk"]
         capped = await call(c, "context_search", {"project_id": project, "query": "session token", "stage": "chunk",
                                                   "limit": 10, "max_response_tokens": 150})
-        assert capped["tokens_returned"] <= 200
+        assert capped["tokens_returned"] <= 150
         assert capped["omitted_item_ids"] or capped["count"] <= 2  # budget reached -> pointers, never silent drops
+
+
+async def test_response_caps_bound_everything_the_counter_reports(svc: Services, project: str, repo: Path):
+    for i in range(12):  # the audit's fixture: twelve similar files, one tight cap
+        (repo / f"part{i:02d}.py").write_text(f"def invoice_part_{i}(entries):\n" + "\n".join(
+            f"    amount_{j} = entries[{j}] + {i * 13 + j}" for j in range(40)) + f"\n    return amount_{i}\n",
+            encoding="utf-8", newline="\n")
+    svc.index(project)
+    q = {"project_id": project, "query": "invoice amount entries", "limit": 12}
+    async with Client(build_server(svc)) as c:
+        total = (await call(c, "context_search", {**q, "stage": "index"}))["count"]
+        for cap in (100, 400):
+            out = await call(c, "context_search", {**q, "stage": "chunk", "max_response_tokens": cap})
+            assert out["tokens_returned"] <= cap  # chunks + wrappers + pointers, by the gateway's own counter
+            assert out["tokens_returned"] == sum(r["token_estimate"] for r in out["results"])
+            for r in out["results"]:
+                if r["representation"] == "chunk":
+                    assert r["token_estimate"] == svc.tokens.count(r["content"])  # the wrapper is counted
+            assert out["count"] + out["unlisted_results"] == total  # every result is returned, pointed to or counted
+            assert out["unlisted_results"] == 0 or any("not listed" in w for w in out["warnings"])
+        ids = [r["item_id"] for r in out["results"] if r["representation"] == "chunk"]
+        got = await call(c, "context_retrieve", {"project_id": project, "item_ids": ids, "max_tokens": 100})
+        assert got["tokens_returned"] <= 100 and got["tokens_returned"] == sum(i["token_estimate"] for i in got["items"])
+        assert len(got["items"]) + got["unlisted_items"] == len(ids)
+        whole = await call(c, "context_retrieve", {"project_id": project, "path": "part00.py", "full_source": True, "max_tokens": 100})
+        item = whole["items"][0]
+        assert whole["tokens_returned"] <= 100 and item["truncated"] and item["token_estimate"] == svc.tokens.count(item["content"])
 
 
 async def test_chunk_stage_is_wrapped_as_untrusted_data(svc: Services, project: str, repo: Path):

@@ -113,7 +113,10 @@ filesystem events into the same incremental run.
 (cosine, verified by `shares_features` for the hashing embedder) → weighted merge with recency and metadata →
 optional rerank → stage shaping. Every result carries `retrieval_reason`, `score`, `token_estimate`,
 `last_modified`. Progressive retrieval: stages 1–3 are `context_search(stage=index|summary|chunk)`; stage 4 (whole
-file) is only available through `context_retrieve(full_source=true)`, token-capped. Results are cached per process, keyed by the DB `data_version`, so any write invalidates them.
+file) is only available through `context_retrieve(full_source=true)`, token-capped. A chunk-stage or retrieve cap
+bounds everything `tokens_returned` counts (chunk text including its untrusted-data wrapper, pointers at their index
+cost); results that no longer fit even as pointers are reported as a count (`unlisted_results`/`unlisted_items`) with a
+warning. The JSON field names/metadata envelope is not counted. Results are cached per process, keyed by the DB `data_version`, so any write invalidates them.
 
 ### Context assembly (`context_assemble`)
 1. **Gather** candidates from hybrid retrieval, accepted decisions/constraints (`MemoryAssemblyProvider`) and an

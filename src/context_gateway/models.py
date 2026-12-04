@@ -28,6 +28,7 @@ class SearchOut(Out):
     warnings: list[str] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     omitted_item_ids: list[str] = Field(default_factory=list)
+    unlisted_results: int = Field(0, description="lower-ranked results not listed because max_response_tokens was reached")
 
 
 class RetrieveOut(Out):
@@ -35,6 +36,7 @@ class RetrieveOut(Out):
     stage: str
     items: list[dict[str, Any]]
     not_found: list[str] = Field(default_factory=list)
+    unlisted_items: int = Field(0, description="requested items not returned, not even as pointers, because max_tokens was reached")
     tokens_returned: int
     token_method: str
     warnings: list[str] = Field(default_factory=list)
