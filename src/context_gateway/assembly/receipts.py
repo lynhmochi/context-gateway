@@ -18,6 +18,25 @@ DELIVERABLE_TYPES = ("chunk", "memory")
 _MAX_PREVIOUS = 500
 
 
+def _state_change(before: str | None, after: str | None) -> dict[str, Any]:
+    if before == after:
+        return {}
+    return {"state_changed": True, "previous_state_hash": (before or "")[:12] or None, "state_hash": (after or "")[:12] or None}
+
+
+def change_notices(changes: list[tuple[str, str, str]], resent: set[str]) -> list[str]:
+    """Package lines for previously delivered memories that were revoked, or changed and not re-sent."""
+    revoked = [f"{i} ({d})" for i, k, d in changes if k == "revoked"]
+    changed = [f"{i} ({d})" for i, k, d in changes if k == "changed" and i not in resent]
+    out = []
+    if revoked:
+        out.append("REVOKED - previously delivered memory(ies) no longer apply; disregard them: " + ", ".join(revoked[:20]))
+    if changed:
+        out.append("CHANGED - previously delivered memory(ies) changed status/authority/content and are not re-sent "
+                   "here; re-fetch with memory_get before relying on them: " + ", ".join(changed[:20]))
+    return out
+
+
 @dataclass
 class ItemInfo:
     item_id: str
@@ -31,9 +50,11 @@ class ItemInfo:
     source_type: str = "file"
     path: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    state_hash: str | None = None  # memories: fingerprint of text + version + validity/authority (see memory_state_hash)
+    status: str = "active"  # memories: active | archived | superseded
 
     def provenance(self) -> dict[str, Any]:
-        return {
+        out = {
             "source_type": self.source_type,
             "path": self.path,
             "source_id": self.source_id,
@@ -44,6 +65,9 @@ class ItemInfo:
             "origin": "original source (indexed copy; never a generated summary)",
             **self.extra,
         }
+        if self.state_hash:
+            out["state_hash"] = self.state_hash
+        return out
 
 
 class ItemResolver(Protocol):
@@ -85,8 +109,15 @@ class Prev:
     package_id: str | None = None
     assumed: bool = False  # no delivery record: derived from the id the coordinator listed
     prefix: bool = False  # `id@hashprefix` form
+    state: str | None = None  # memory state fingerprint at delivery (None: chunk, or not recorded)
 
-    def same_content(self, current_hash: str) -> bool:
+    def same_content(self, current_hash: str, current_state: str | None = None) -> bool:
+        """Same delivered meaning. A memory also needs the same state fingerprint: a status/authority/version change
+        is a change even when the text is identical; a receipt without a recorded state is treated as changed."""
+        if current_state is not None:
+            if self.prefix:
+                return current_state.startswith(self.hash)
+            return self.state == current_state and current_hash == self.hash
         return current_hash.startswith(self.hash) if self.prefix else current_hash == self.hash
 
 
@@ -144,10 +175,10 @@ class ReceiptStore:
             )
             scope.executemany(
                 "INSERT INTO receipt_items (project_id, package_id, item_id, item_type, source_id, kind, category, "
-                "representation, status, content_hash, location, tokens, score, reason, last_modified) VALUES "
+                "representation, status, content_hash, location, tokens, score, reason, last_modified, state_hash) VALUES "
                 "(:project_id, :package_id, :item_id, :item_type, :source_id, :kind, :category, :representation, "
-                ":status, :content_hash, :location, :tokens, :score, :reason, :last_modified)",
-                [{"package_id": package_id, **it} for it in items],
+                ":status, :content_hash, :location, :tokens, :score, :reason, :last_modified, :state_hash)",
+                [{"package_id": package_id, "state_hash": None, **it} for it in items],
             )
             scope.executemany(
                 "INSERT INTO retrieval_log (project_id, ts, tool, query, item_id, source_id, content_hash, score, "
@@ -257,8 +288,9 @@ class ReceiptStore:
                 if r["item_type"] not in DELIVERABLE_TYPES:
                     continue
                 cur = out.items.get(r["item_id"])
-                entry = Prev(hash=r["content_hash"], rank=RANK.get(r["representation"], 1), package_id=pkg)
-                if cur is None or cur.hash != entry.hash or entry.rank > cur.rank:
+                entry = Prev(hash=r["content_hash"], rank=RANK.get(r["representation"], 1), package_id=pkg,
+                             state=r["state_hash"])
+                if cur is None or cur.hash != entry.hash or cur.state != entry.state or entry.rank > cur.rank:
                     out.items[r["item_id"]] = entry
         for raw in bare:
             ref, _, hp = raw.partition("@")
@@ -266,18 +298,37 @@ class ReceiptStore:
                 out.items[ref] = Prev(hash=hp.lower(), rank=RANK["full"], prefix=True)
                 continue
             row = scope.query_one(
-                "SELECT content_hash, representation, package_id FROM receipt_items WHERE project_id = :project_id "
+                "SELECT content_hash, representation, package_id, state_hash FROM receipt_items WHERE project_id = :project_id "
                 "AND item_id = :i AND item_type IN ('chunk','memory') ORDER BY id DESC LIMIT 1",
                 {"i": ref},
             )
             if row is not None:
-                out.items[ref] = Prev(row["content_hash"], RANK.get(row["representation"], 1), row["package_id"])
+                out.items[ref] = Prev(row["content_hash"], RANK.get(row["representation"], 1), row["package_id"],
+                                      state=row["state_hash"])
                 continue
             info = self.lookup(scope, [ref]).get(ref)
             if info is not None:
-                out.items[ref] = Prev(info.content_hash, RANK["full"], assumed=True)
+                out.items[ref] = Prev(info.content_hash, RANK["full"], assumed=True, state=info.state_hash)
             else:
                 out.warnings.append(f"previous_context_id {ref!r} is not a known package or item in this project; ignored")
+        return out
+
+    def memory_changes(self, scope: ProjectScope, previous: PreviousContext) -> list[tuple[str, str, str]]:
+        """Previously delivered memories whose validity/authority/content changed since delivery, as
+        (item_id, 'revoked'|'changed', detail). The recipient may still hold them as current."""
+        ids = [i for i, p in previous.items.items() if i.startswith("mem_") and not p.assumed]
+        if not ids:
+            return []
+        current = self.lookup(scope, ids)
+        out: list[tuple[str, str, str]] = []
+        for i in ids:
+            cur, p = current.get(i), previous.items[i]
+            if cur is None:
+                out.append((i, "revoked", "deleted"))
+            elif cur.status != "active":
+                out.append((i, "revoked", cur.status))
+            elif not p.same_content(cur.content_hash, cur.state_hash):
+                out.append((i, "changed", f"now v{cur.extra.get('version')}, {cur.extra.get('epistemic_status')}"))
         return out
 
     # ------------------------------------------------------------------ diff
@@ -295,9 +346,10 @@ class ReceiptStore:
             for i, r in other.items():
                 if i not in base:
                     result["added"].append(entry(i, location=r["location"], tokens=r["tokens"]))
-                elif base[i]["content_hash"] != r["content_hash"]:
+                elif base[i]["content_hash"] != r["content_hash"] or base[i]["state_hash"] != r["state_hash"]:
                     result["updated"].append(entry(i, location=r["location"], tokens=r["tokens"],
-                                                   previous_hash=base[i]["content_hash"][:12], hash=r["content_hash"][:12]))
+                                                   previous_hash=base[i]["content_hash"][:12], hash=r["content_hash"][:12],
+                                                   **_state_change(base[i]["state_hash"], r["state_hash"])))
                 else:
                     result["unchanged"].append(entry(i, location=r["location"]))
             for i, r in base.items():
@@ -310,9 +362,12 @@ class ReceiptStore:
                 cur = current.get(i)
                 if cur is None:
                     result["removed"].append(entry(i, location=r["location"], reason="no longer in the index"))
-                elif cur.content_hash != r["content_hash"]:
+                elif cur.status != "active":
+                    result["removed"].append(entry(i, location=cur.location, reason=f"memory is now {cur.status}; it no longer applies"))
+                elif cur.content_hash != r["content_hash"] or (cur.state_hash is not None and cur.state_hash != r["state_hash"]):
                     result["updated"].append(entry(i, location=cur.location, tokens=cur.tokens,
-                                                   previous_hash=r["content_hash"][:12], hash=cur.content_hash[:12]))
+                                                   previous_hash=r["content_hash"][:12], hash=cur.content_hash[:12],
+                                                   **_state_change(r["state_hash"], cur.state_hash)))
                 else:
                     result["unchanged"].append(entry(i, location=r["location"]))
             mode = f"package {package_id} -> current index state"

@@ -24,7 +24,7 @@ from ..tokens.counter import TokenCounter
 from ..util import iso, new_id, now, sha256_text
 from .dedup import DupIndex
 from .profiles import CONTENT_CATEGORIES, Profile, resolve_profile
-from .receipts import RANK, PreviousContext, ReceiptStore
+from .receipts import RANK, PreviousContext, ReceiptStore, change_notices
 from .render import RenderedItem, one_line, render_item, render_package, short_token_label
 
 _REPS = ("full", "condensed", "reference")
@@ -368,7 +368,7 @@ class AssemblyEngine:
                 continue
             prev = previous.items.get(c.item_id)
             if prev is not None:
-                if prev.same_content(c.content_hash):
+                if prev.same_content(c.content_hash, c.extra.get("state_hash")):
                     s.prev_rank = prev.rank
                     if prev.rank >= RANK["full"]:
                         drop(s, "already_supplied", f"delivered in {prev.package_id or 'a previous context'}")
@@ -467,6 +467,7 @@ class AssemblyEngine:
         usable = budget - headroom
         previous = self.receipts.resolve_previous(scope, req.previous_context_ids)
         warnings.extend(previous.warnings)
+        mem_changes = self.receipts.memory_changes(scope, previous)
 
         query = (req.focus_query or task)[:2000]
         cands, considered, retrieval_ms = self._gather(scope, req, profile, query, budget, warnings)
@@ -474,6 +475,8 @@ class AssemblyEngine:
         for c in cands:  # a provider and the search can return the same item: keep the better-scored one
             cur = uniq.get(c.item_id)
             if cur is None or c.score > cur.score:
+                if cur is not None and cur.extra.get("required"):
+                    c.extra["required"] = True  # the search hit must not shed a provider's required marker
                 uniq[c.item_id] = c
         slots = [Slot(c, self.categorize(c), self._adjust(c, profile), wrap, self.tokens) for c in uniq.values()]
         kept, dropped = self._filter(slots, previous, cfg.min_relevance)
@@ -495,6 +498,7 @@ class AssemblyEngine:
                 required_constraints=constraints,
                 items=[RenderedItem(s.category, s.rep or "reference", s.text(s.rep or "reference")) for s in ordered],
                 omitted_lines=omitted_lines, created_at=created_at, token_label=label, wrap=wrap,
+                notices=change_notices(mem_changes, {s.cand.item_id for s in items if s.rep in ("full", "condensed")}),
             )
 
         base_tokens = self.tokens.count(render([], [])) + 60  # + section headers / "not included" block
@@ -597,6 +601,7 @@ class AssemblyEngine:
             self._downgrade(min((s for s in state.placed if not s.required), key=lambda s: s.adj), state)
             text, total, omitted_lines = with_omissions()
         status = "ok" if total <= usable else "over_budget"
+        warnings.extend(change_notices(mem_changes, {s.cand.item_id for s in state.placed if s.rep in ("full", "condensed")}))
         if status == "over_budget" and not over_budget:
             warnings.append(f"package is ~{total} tokens, above the usable budget {usable}; required content could not be reduced")
         if total > budget:
@@ -652,7 +657,7 @@ class AssemblyEngine:
             lost = [s for s in kept if s.cand.extra.get("no_condense") and (s.rep is None or s.rep == "reference")]
             if lost:
                 warnings.append(
-                    f"{len(lost)} decision/constraint memory(ies) could not be included in full within the budget "
+                    f"{len(lost)} decision/constraint/protected memory(ies) could not be included in full within the budget "
                     f"({', '.join(s.cand.item_id for s in lost[:5])}); raise the budget or fetch them with memory_get"
                 )
         if not state.placed:
@@ -697,6 +702,7 @@ class AssemblyEngine:
                 "category": s.category, "representation": s.rep, "status": s.status, "content_hash": c.content_hash,
                 "location": c.location, "tokens": s.current_cost, "score": round(s.adj, 4),
                 "reason": "; ".join(c.reasons)[:300], "last_modified": c.last_modified,
+                "state_hash": c.extra.get("state_hash"),
             })
         explain = {
             "query": query,

@@ -230,6 +230,46 @@ def test_update_versions_history_and_optimistic_concurrency(svc: Services, scope
     assert mem_search(svc, scope.project_id, "make ninja").items[0].content_hash == svc.memory.load_candidates(scope, [ref])[0].content_hash
 
 
+@pytest.mark.parametrize("op", ["update", "archive"])
+def test_concurrent_writers_with_same_expected_version_one_conflicts(svc: Services, scope, monkeypatch, op):
+    import threading
+
+    m = svc.memory.create(scope, title="Writer race", content="Initial text.", kind="note")["memory"]
+    ref = m["memory_id"]
+    barrier = threading.Barrier(2)
+    real_row = svc.memory._row
+    seen: set[int] = set()
+
+    def row_then_wait(sc, r):
+        row = real_row(sc, r)
+        ident = threading.get_ident()
+        if ident not in seen:  # both writers have read version 1 before either writes
+            seen.add(ident)
+            barrier.wait(timeout=10)
+        return row
+
+    monkeypatch.setattr(svc.memory, "_row", row_then_wait)
+    results: list[object] = []
+
+    def writer(i: int) -> None:
+        try:
+            if op == "update":
+                results.append(svc.memory.update(scope, ref, content=f"Writer {i} text.", expected_version=1))
+            else:
+                results.append(svc.memory.archive(scope, ref, reason=f"writer {i}", expected_version=1))
+        except Exception as exc:  # noqa: BLE001
+            results.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    monkeypatch.undo()
+    assert sorted(type(r).__name__ for r in results) == ["VersionConflict", "dict"]
+    assert svc.memory.get(scope, ref)["version"] == 2
+
+
 def test_protected_memories_need_a_reason_and_are_never_deleted(svc: Services, scope):
     ref = svc.memory.record_decision(scope, title="Use SQLite", decision="Use SQLite for storage.")["memory"]["memory_id"]
     with pytest.raises(ProtectedMemory):
@@ -413,6 +453,54 @@ def test_assembly_includes_decisions_uncondensed_and_marks_receipts(svc: Service
         assert "100000 iterations" in tight.text
     else:
         assert any(d in w for w in tight.warnings) or any(o.get("item_id") == d for o in tight.omitted)
+
+
+def test_every_standing_memory_is_required_and_never_silently_dropped(svc: Services, project: str, scope):
+    for i in range(13):
+        svc.memory.create(scope, title=f"Standing rule {i:02d}", content=f"Keep opaque invariant sentinel_{i:02d}.",
+                          kind="constraint", importance=1, on_conflict="ignore", metadata={"always_include": True})
+    arch = svc.memory.create(scope, title="Layering", content="Handlers never import storage modules directly; sentinel_arch.",
+                             kind="architecture", metadata={"always_include": True})["memory"]
+    assert arch["protected"] is True
+    res = svc.assemble(project, AssembleRequest(task="paint interface purple", budget=20000, include_repo_map=False))
+    assert [f"sentinel_{i:02d}" for i in range(13) if f"sentinel_{i:02d}" not in res.text] == []
+    assert "sentinel_arch" in res.text and res.status == "ok"
+    # a budget too small for them all: everything required is still delivered whole and the overrun is explicit
+    tight = svc.assemble(project, AssembleRequest(task="paint interface purple", budget=600, include_repo_map=False))
+    assert all(f"sentinel_{i:02d}" in tight.text for i in range(13)) and "sentinel_arch" in tight.text
+    assert tight.status == "over_budget" and tight.budget["within_budget"] is False
+    assert any("required content" in w for w in tight.warnings)
+    assert {s.rep for s in tight.placed if s.cand.kind == "memory"} == {"full"}
+
+
+def test_protected_architecture_memories_are_never_condensed(svc: Services, scope):
+    from context_gateway.memory.source import row_to_candidate
+
+    ref = svc.memory.create(scope, title="Layering", content="Handlers never import storage modules directly.",
+                            kind="architecture")["memory"]["memory_id"]
+    row = scope.query_one("SELECT * FROM memories WHERE project_id = :project_id AND ref = :r", {"r": ref})
+    assert row_to_candidate(row, svc.settings.memory).extra.get("no_condense") is True
+
+
+def test_authority_change_and_archival_invalidate_earlier_deliveries(svc: Services, project: str, scope):
+    mid = svc.memory.create(scope, title="Blue invariant", content="Replacement blue invariant holds for every order.",
+                            epistemic_status="verified")["memory"]["memory_id"]
+    pkg = svc.assemble(project, AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False))
+    assert mid in pkg.receipt["memory_ids"]
+    svc.memory.update(scope, mid, epistemic_status="hypothesis")  # same text, weaker authority
+    d = svc.receipts.diff(scope, pkg.package_id)
+    assert d["changed"] and [(u["item_id"], u.get("state_changed")) for u in d["updated"]] == [(mid, True)]
+    follow = svc.assemble(project, AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False,
+                                                    previous_context_ids=[pkg.package_id]))
+    assert mid in follow.receipt["memory_ids"] and "UPDATED since last delivery · hypothesis" in follow.text
+    svc.memory.archive(scope, mid, reason="no longer valid")
+    d2 = svc.receipts.diff(scope, follow.package_id)
+    assert [r["item_id"] for r in d2["removed"]] == [mid] and "archived" in d2["removed"][0]["reason"]
+    after = svc.assemble(project, AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False,
+                                                   previous_context_ids=[follow.package_id]))
+    assert mid not in after.receipt["memory_ids"]
+    assert f"REVOKED - previously delivered memory(ies) no longer apply; disregard them: {mid} (archived)" in after.text
+    assert any(w.startswith("REVOKED") for w in after.warnings)
 
 
 def test_stale_memory_is_flagged_and_verification_resets_it(tmp_path: Path, repo: Path):

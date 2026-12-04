@@ -74,6 +74,18 @@ class MemoryEngine:
             raise NotFound(f"memory {ref!r} not found in project {scope.project_id!r}", hint="use memory_search or memory list to find ids")
         return r
 
+    @staticmethod
+    def _require_cas(scope: ProjectScope, ref: str, cur: sqlite3.Cursor, read_version: int) -> None:
+        """Abort the enclosing transaction when another writer changed the row after it was read (compare-and-swap)."""
+        if cur.rowcount == 1:
+            return
+        current = scope.scalar("SELECT version FROM memories WHERE project_id = :project_id AND ref = :ref", {"ref": ref})
+        raise VersionConflict(
+            f"memory {ref!r} was changed concurrently (read at version {read_version}, now {current}); "
+            "nothing was written - re-read it and retry",
+            details={"current_version": current},
+        )
+
     def view(self, r: sqlite3.Row, *, content: bool = True) -> dict[str, Any]:
         return row_view(r, self.cfg, content=content)
 
@@ -623,16 +635,19 @@ class MemoryEngine:
         t = now()
         recorded: list[dict[str, Any]] = []
         with scope.transaction():
-            scope.execute(
+            cur = scope.execute(
                 "UPDATE memories SET title = :title, content = :content, kind = :kind, level = :level, tags_json = :tags, "
                 "metadata_json = :meta, epistemic_status = :epi, confidence = :conf, importance = :imp, protected = :prot, "
                 "content_hash = :ch, normalized_hash = :nh, token_count = :tc, secret_count = :sc, version = version + 1, "
-                "updated_at = :t, last_verified_at = :ver WHERE project_id = :project_id AND ref = :ref",
+                "updated_at = :t, last_verified_at = :ver "
+                "WHERE project_id = :project_id AND ref = :ref AND version = :v0 AND status = 'active'",
                 {"title": new_title, "content": new_content, "kind": new_kind, "level": int(new_level), "tags": jdumps(tag_list),
                  "meta": jdumps(meta), "epi": epi, "conf": conf, "imp": imp, "prot": int(new_protected), "ch": chash,
                  "nh": normalized_hash(text), "tc": self.tokens.count(text), "sc": nsecret, "t": t, "ref": ref,
+                 "v0": int(r["version"]),
                  "ver": t if (verify or (epi == "verified" and epi != r["epistemic_status"])) else r["last_verified_at"]},
             )
+            self._require_cas(scope, ref, cur, int(r["version"]))
             row = self._row(scope, ref)
             self._fts_put(scope, int(row["id"]), new_title, new_content, tag_list)
             if substantive and batch is not None:
@@ -666,10 +681,11 @@ class MemoryEngine:
                 warnings.append("restored a superseded memory; its superseding memory is still active, so they may conflict")
             findings = self._detect(scope, r["title"], r["content"], exclude={ref}) if r["kind"] in self.cfg.conflict_kinds else []
             with scope.transaction():
-                scope.execute(
+                cur = scope.execute(
                     "UPDATE memories SET status = 'active', archived_at = NULL, version = version + 1, updated_at = :t "
-                    "WHERE project_id = :project_id AND ref = :ref", {"t": now(), "ref": ref},
+                    "WHERE project_id = :project_id AND ref = :ref AND version = :v0", {"t": now(), "ref": ref, "v0": int(r["version"])},
                 )
+                self._require_cas(scope, ref, cur, int(r["version"]))
                 self._write_version(scope, self._row(scope, ref), (reason or "restored"), by)
                 recorded = self._record_conflicts(scope, ref, findings)
                 scope.bump_data_version()
@@ -684,10 +700,11 @@ class MemoryEngine:
                 hint="pass reason; it stays recoverable (memory_archive with restore=true) and its history is kept",
             )
         with scope.transaction():
-            scope.execute(
+            cur = scope.execute(
                 "UPDATE memories SET status = 'archived', archived_at = :t, version = version + 1, updated_at = :t "
-                "WHERE project_id = :project_id AND ref = :ref", {"t": now(), "ref": ref},
+                "WHERE project_id = :project_id AND ref = :ref AND version = :v0", {"t": now(), "ref": ref, "v0": int(r["version"])},
             )
+            self._require_cas(scope, ref, cur, int(r["version"]))
             self._write_version(scope, self._row(scope, ref), (reason or "archived"), by)
             resolved = self._resolve_conflicts(scope, ref, "memory archived")
             scope.bump_data_version()
