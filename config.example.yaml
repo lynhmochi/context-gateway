@@ -29,13 +29,14 @@ tokens:
   chars_per_token: 4.0              # heuristic used (and labelled "estimate") when tiktoken is not in use
   default_budget: 8000
   max_budget: 200000
-  allocation:                       # fractions of a package budget per category (profiles tune these)
+  allocation:                       # SOFT targets: fractions of a package budget per category (profiles tune these); unused share rolls over
     task_instructions: 0.15
     project_knowledge: 0.20
     code: 0.35
     historical: 0.10
     constraints: 0.10
     headroom: 0.10
+  category_max: {}                  # HARD maximums in tokens, e.g. {code: 3000}; optional items never exceed them, required ones may (with a warning)
 
 indexing:
   exclude: []                       # extra gitignore-style patterns, e.g. ["vendor/", "*.min.js"]

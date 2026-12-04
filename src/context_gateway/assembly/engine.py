@@ -38,6 +38,7 @@ _REASON_TEXT = {
     "per_source_limit": "per-source chunk limit reached",
     "low_relevance": "below the relevance floor for this profile",
     "budget": "did not fit the token budget",
+    "category_max": "its category reached the configured hard maximum (tokens.category_max)",
     "required_over_budget": "required content alone exceeds the budget",
     "low_marginal_value": "compact strategy: adds little beyond what is already included",
     "source_changed": "its file changed or vanished on disk since indexing (re-index to include current content)",
@@ -569,6 +570,14 @@ class AssemblyEngine:
             caps = {c: int(v * avail / cap_sum) for c, v in caps.items()}  # fixed content ate into the allocations
         elif avail <= 0:
             caps = {c: 0 for c in caps}
+        hard_max = self.settings.tokens.category_max
+        fixed_cost = {"task_instructions": task_cost, "constraints": constraint_cost}
+
+        def within_max(cat: str, room: int) -> int:
+            """Room an optional item may use in `cat`: the soft room, never past the category's hard maximum."""
+            if cat not in hard_max:
+                return room
+            return min(room, max(0, hard_max[cat] - fixed_cost.get(cat, 0) - state.category_cost(cat)))
 
         if over_budget:
             for s in optional:
@@ -585,7 +594,7 @@ class AssemblyEngine:
                 for s in sorted((x for x in optional if x.category == cat), key=lambda x: -x.adj):
                     if gate and not gate.admit(s):
                         continue
-                    if self._try_place(s, room, state):
+                    if self._try_place(s, within_max(cat, room), state):
                         room -= s.current_cost
                         if gate:
                             gate.placed(s)
@@ -594,16 +603,22 @@ class AssemblyEngine:
                 leftover = int((usable - base_tokens - state.cost() - task_cost - constraint_cost) * 0.98)
                 if leftover <= 0:
                     break
+                room = within_max(s.category, leftover)
                 if s.rep is None:
                     if gate and not gate.admit(s):
                         continue
-                    if self._try_place(s, leftover, state) and gate:
-                        gate.placed(s)
+                    if self._try_place(s, room, state):
+                        if gate:
+                            gate.placed(s)
+                    elif room < leftover and self._try_place(s, leftover, state):  # only the hard maximum stops it
+                        state.set_rep(s, None)
+                        s.drop_reason = "category_max"
+                        s.drop_detail = f"{s.category} maximum is {hard_max[s.category]} tokens"
                 elif s.rep != "full":
                     for rep in _REPS[: _REPS.index(s.rep)]:
                         if rep == "condensed" and s.cand.extra.get("no_condense"):
                             continue
-                        if RANK[rep] > s.prev_rank and s.cost(rep) - s.current_cost <= leftover:
+                        if RANK[rep] > s.prev_rank and s.cost(rep) - s.current_cost <= room:
                             state.set_rep(s, rep)
                             if gate:
                                 gate.placed(s)
@@ -680,6 +695,12 @@ class AssemblyEngine:
                 "allocated": int(profile.fraction(cat) * budget), "used": used,
                 "items": sum(1 for s in state.placed if s.category == cat),
             }
+            if cat in hard_max:
+                cat_report[cat]["max"] = hard_max[cat]
+                if used > hard_max[cat]:
+                    cat_report[cat]["over_max_by"] = used - hard_max[cat]
+                    warnings.append(f"required content in {cat} (~{used} tokens) exceeds its configured maximum "
+                                    f"({hard_max[cat]}); required items, the task and required constraints are never dropped")
         budget_report = {
             "requested": budget, "usable": usable, "headroom": headroom, "used": total,
             "utilization": round(total / usable, 3) if usable else 0.0,

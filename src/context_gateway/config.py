@@ -56,6 +56,20 @@ class TokenSettings(_Section):
             "headroom": 0.10,
         }
     )
+    # Hard per-category maximums in tokens (the allocation fractions above are soft targets whose unused share rolls
+    # over). Optional items never push a category past its maximum; required items still do, with a warning.
+    category_max: dict[str, int] = Field(default_factory=dict)
+
+    @field_validator("category_max")
+    @classmethod
+    def _check_category_max(cls, v: dict[str, int]) -> dict[str, int]:
+        allowed = ("task_instructions", "project_knowledge", "code", "historical", "constraints")
+        for k, n in v.items():
+            if k not in allowed:
+                raise ValueError(f"unknown category {k!r} (valid: {', '.join(allowed)})")
+            if n < 0:
+                raise ValueError(f"maximum for {k!r} must be >= 0")
+        return v
 
 
 class IndexingSettings(_Section):

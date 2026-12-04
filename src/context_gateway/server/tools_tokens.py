@@ -96,7 +96,8 @@ def register(server: Any, svc: Services) -> None:
         "token_budget_check",
         "Check whether candidate content fits a token budget BEFORE assembling: pass item_ids and/or texts (optionally "
         "with a budget category) and a budget; returns fits/remaining, utilization per category under a task profile "
-        "(including headroom), and suggestions to trim when it does not fit.",
+        "(including headroom), and suggestions to trim when it does not fit. 'allocated' is a soft target (unused "
+        "budget rolls over to other categories); 'max' appears when a hard category maximum is configured.",
     )
     def token_budget_check(
         project_id: Annotated[str, Field(min_length=1, max_length=64)],
@@ -129,6 +130,8 @@ def register(server: Any, svc: Services) -> None:
             alloc = int(prof.fraction(cat) * budget)
             used = sum(r["tokens"] for r in rows if r["category"] == cat)
             cats[cat] = {"allocated": alloc, "used": used, "over_by": max(0, used - alloc)}
+            if (cap := svc.settings.tokens.category_max.get(cat)) is not None:
+                cats[cat].update({"max": cap, "over_max_by": max(0, used - cap)})
         suggestions: list[str] = []
         if total > usable:
             suggestions.append(f"over the usable budget by ~{total - usable} tokens: drop or condense the largest items, or raise the budget")
@@ -140,6 +143,10 @@ def register(server: Any, svc: Services) -> None:
                 "fits overall, but exceeds the profile's per-category allocation for: " + ", ".join(over_cats)
                 + "; context_assemble may rebalance or degrade those items"
             )
+        over_max = [c for c, v in cats.items() if v.get("over_max_by")]
+        if over_max:
+            suggestions.append("exceeds the configured hard maximum (tokens.category_max) for: " + ", ".join(over_max)
+                               + "; context_assemble leaves out optional items beyond it")
         if any(r.get("error") for r in rows):
             suggestions.append("some item ids are unknown in this project and were counted as 0 tokens")
         return BudgetCheckOut(

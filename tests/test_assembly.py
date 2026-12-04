@@ -104,6 +104,42 @@ def test_profiles_change_allocation_and_ranking(svc: Services, project: str):
         assemble(svc, project, profile="no-such-profile")
 
 
+def test_category_max_is_a_hard_ceiling_while_allocations_stay_soft(svc: Services, repo: Path):
+    for i in range(12):  # the audit's fixture: twelve similar code files compete for one category
+        (repo / f"part{i:02d}.py").write_text(f"def invoice_part_{i}(entries):\n" + "\n".join(
+            f"    amount_{j} = entries[{j}] + {i * 13 + j}" for j in range(40)) + f"\n    return amount_{i}\n",
+            encoding="utf-8", newline="\n")
+    big = "caps"
+    svc.projects.register(str(repo), project_id=big)
+    svc.index(big)
+    task = "invoice amount entries"
+    soft = assemble(svc, big, task, budget=4000, include_repo_map=False).budget
+    code = soft["categories"]["code"]
+    assert code["used"] > code["allocated"] and soft["within_budget"]  # unused targets roll over to the best items
+    assert "max" not in code
+
+    svc.settings.tokens.category_max = {"code": 600}
+    res = assemble(svc, big, task, budget=4000, include_repo_map=False)
+    code = res.budget["categories"]["code"]
+    assert code["max"] == 600 and 0 < code["used"] <= 600 and "over_max_by" not in code
+    capped = [o for o in res.omitted if o["reason"] == "category_max"]
+    assert capped and all(o["category"] == "code" for o in capped)
+    assert sum(s.current_cost for s in res.placed if s.category == "code") <= 600
+
+    scope = svc.scope(big)
+    mid = svc.memory.create(scope, title="Invoice rounding", kind="decision", metadata={"always_include": True},
+                            content="Invoice tax amounts are rounded half-even to 2 decimals per line.")["memory"]["memory_id"]
+    svc.settings.tokens.category_max = {"constraints": 5}
+    res = assemble(svc, big, task, budget=4000, include_repo_map=False)
+    assert mid in res.receipt["memory_ids"]  # required content overrides the maximum, and says so
+    cons = res.budget["categories"]["constraints"]
+    assert cons["over_max_by"] == cons["used"] - 5 > 0
+    assert any("exceeds its configured maximum" in w for w in res.warnings)
+    from context_gateway.config import TokenSettings
+    with pytest.raises(ValueError, match="unknown category"):
+        TokenSettings(category_max={"headroom": 10})
+
+
 def test_architecture_profile_adds_generated_repo_map(svc: Services, project: str):
     arch = assemble(svc, project, "explain the architecture of this application", profile="architecture")
     assert "repomap" in placed_ids(arch) and "GENERATED" in arch.text
@@ -551,3 +587,8 @@ async def test_assembly_and_token_tools_over_mcp(svc: Services, project: str, re
         tight = await c.call_tool("token_budget_check", {"project_id": project, "token_budget": 200, "texts": [{"text": "word " * 800}]})
         t = tight.structured_content
         assert t["fits"] is False and t["remaining"] < 0 and t["suggestions"]
+        svc.settings.tokens.category_max = {"constraints": 1}
+        capped = (await c.call_tool("token_budget_check", {"project_id": project, "token_budget": 5000, "texts": [{"text": "short note", "category": "constraints"}]})).structured_content
+        assert capped["categories"]["constraints"]["max"] == 1 and capped["categories"]["constraints"]["over_max_by"] > 0
+        assert any("hard maximum" in s for s in capped["suggestions"]) and "max" not in capped["categories"]["code"]
+        svc.settings.tokens.category_max = {}

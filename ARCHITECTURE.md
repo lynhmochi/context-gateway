@@ -44,7 +44,7 @@ MCP client (coordinator)
 | Lexical Search | `retrieval/lexical.py`, `storage/migrations.py` | FTS5 `porter unicode61` with an extra identifier-split `terms` column |
 | Code Intelligence | `code/` | Python `ast`, optional tree-sitter JS/JSX/TS/TSX, comment/string-masked regex symbols for other languages, lexical references with Python (`pyrefs`) and JS/TS (`jsrefs`) syntax analysis or optional warm local pylsp (Python), import graph, git diff awareness |
 | Context Assembly | `assembly/engine.py`, `assembly/profiles.py`, `assembly/render.py` | The core: gather → filter → allocate → place → verify on the rendered text |
-| Token Budget Manager | `tokens/counter.py` + budget logic in `assembly/engine.py` | per-category allocation with rollover, 10 % headroom, `over_budget` status instead of silent truncation |
+| Token Budget Manager | `tokens/counter.py` + budget logic in `assembly/engine.py` | per-category soft allocation with rollover, optional hard per-category maximums (`tokens.category_max`), 10 % headroom, `over_budget` status instead of silent truncation |
 | Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact copies, prose copies differing only in line endings or outer whitespace, and previously delivered hashes; code and config are dropped only as exact bytes; case, indentation and literal whitespace are significant, and similarity alone never discards anything |
 | Provenance | chunk/memory rows + `context_receipts`, `receipt_items`, `retrieval_log` | source type, path/URI, content hash, timestamps, epistemic status, retrieval history |
 | Usage Analytics | `analytics/usage.py` | `usage_events` recorder; ESTIMATED savings; CLI `stats` / `usage`, tool `token_usage_report` |
@@ -120,7 +120,7 @@ file) is only available through `context_retrieve(full_source=true)`, token-capp
    optional repository map.
 2. **Filter**: already supplied (`previous_context_ids`; a package id or item ids) → certain duplicates (exact bytes;
    for prose only, line-ending/outer-whitespace variants) → per-source cap → minimum relevance.
-3. **Allocate** the usable budget (`budget − 10 % headroom`) to categories per profile, with rollover.
+3. **Allocate** the usable budget (`budget − 10 % headroom`) to categories per profile, with rollover. Allocations are soft targets; a configured `tokens.category_max` is a hard ceiling for optional items (omitted with reason `category_max`). Required items, the task and required constraints are never dropped for it: the category then reports `over_max_by` with a warning.
 4. **Place** each item as `full` → `condensed` (extractive) → `reference` (pointer only) until it fits. With
    `strategy="compact"` (opt-in; default `fill`) an optional item is first checked by `_CompactGate`: it is left out
    as `low_marginal_value` if its score is below `compact_relative_floor` × the best optional score or less than
