@@ -5,6 +5,8 @@ Compact, living status of the Context Gateway MCP Server. Requirements: [docs/SP
 ## Consolidation wrap-up
 
 The [MIT license](LICENSE) is now included, matching the package metadata (copyright 2026 lynhmochi).
+The development extra requires `pytest-asyncio>=1.3.0` alongside `pytest>=9.0.3`; the former `>=0.23` floor allowed
+old pytest-asyncio releases that fail collection with pytest 9.
 Final verification and closure are pending the remaining wrap-up changes.
 
 ## Objective
