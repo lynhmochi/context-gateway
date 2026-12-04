@@ -109,6 +109,10 @@ Start the Copilot CLI from the repository root so the workspace (and `.context-g
 5. Persist findings with `memory_create`, `project_record_decision`, `project_update_state` (a completed task is also
    stored as a historical memory).
 
+Use package ids for memory deduplication: they record the delivered authority/version as well as the content hash.
+A memory reference of the form `id@content-hash` cannot identify that authority and is conservatively re-delivered.
+`context_deduplicate` also preserves authority changes and reports revocations instead of calling them unchanged.
+
 ### Tools (26)
 
 | Group | Tools |
@@ -136,6 +140,10 @@ items. `strategy="compact"` stops adding optional items once they add little: an
 `assembly.compact_relative_floor` (0.5) x the best optional score, or fewer than `assembly.compact_min_novelty` (30 %)
 of its terms are new to the package. Required constraints, decision/constraint memories and generated overviews are
 never left out by this rule; items dedup flagged as differing variants of each other are kept or left out together.
+
+Profile allocations are soft targets. Optional `tokens.category_max` entries impose hard per-category ceilings;
+required assembly content overrides them only with an explicit warning. `token_budget_check.fits` requires both
+overall-budget and hard-category compliance; its `remaining` value describes only the overall budget.
 
 ## Memory model
 
@@ -240,10 +248,14 @@ redacted like other output.
 Local-first storage; project-level isolation: scoped SQL must reference an injected `:project_id` (a syntactic guard,
 not a proof that each filter is correct; the public routes are covered by two-project tests); workspace boundaries and
 path-traversal protection (including symlinks/junctions, re-checked when a file is opened); `.env`, keys and credentials
-are never indexed; pattern-based secret detection redacts (or, per `security.memory_secret_policy`, rejects) recognised
-secrets in indexed text and in every persisted memory/task/state field (metadata keys and values, tags, source ids,
-author, links, reasons), but it cannot recognise every secret (bare numbers or unlabelled free text, e.g.
-`DB_PASSWORD=x` inside prose, can pass) and receipt task text and logged queries are stored as given; retrieved and agent-written bodies (chunks, extractive summaries, memory content/previews,
+are never indexed; pattern-based secret detection redacts indexed text by default. `security.memory_secret_policy`
+(`redact` / `reject` / `allow`) covers persisted memory/task/state fields (metadata keys and values, tags, source ids,
+author, links, reasons) and receipt task/role/explanation text, previous-context references and logged queries.
+Queries are scanned before the history-length limit is applied. Reject prevents a receipt write atomically; for
+optional retrieval history it skips the write with a warning while preserving usable search results. Allow retains
+the text with a warning. This applies to new writes, not existing receipts or backups, and does not change request
+text echoed to the caller. Detection cannot recognise every secret (bare numbers or unlabelled free text, e.g.
+`DB_PASSWORD=x` inside prose, can pass). Retrieved and agent-written bodies (chunks, extractive summaries, memory content/previews,
 task summaries/outcomes, packages) are wrapped in `<untrusted-data>` and never executed, while short structured
 fields (titles, paths, tags, signatures, doc/reference lines, the state document) are returned verbatim as data - the
 delimiters label data for the model and are not a guarantee against prompt injection; atomic transactions;

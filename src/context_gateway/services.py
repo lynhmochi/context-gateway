@@ -65,7 +65,7 @@ class Services:
             idle_s=settings.code.lsp_idle_s,
         )
         self.intel = CodeIntel(settings, self.tokens, self.reader, lsp=self.lsp)
-        self.receipts = ReceiptStore()
+        self.receipts = ReceiptStore(settings, self.secrets)
         self.assembly = AssemblyEngine(settings, self.retrieval, self.tokens, self.receipts, self.intel)
         self.memory = MemoryEngine(settings, self.tokens, self.secrets, self.embeddings)
         self.retrieval.add_source(MemorySource(settings.memory, self.embeddings))

@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..assembly.dedup import DupIndex
 from ..assembly.profiles import CONTENT_CATEGORIES, resolve_profile
-from ..assembly.receipts import RANK
+from ..assembly.receipts import RANK, change_notices
 from ..errors import InvalidInput
 from ..models import BudgetCheckOut, DedupOut, TokenEstimateOut, UsageReportOut
 from ..services import Services
@@ -97,7 +97,8 @@ def register(server: Any, svc: Services) -> None:
         "Check whether candidate content fits a token budget BEFORE assembling: pass item_ids and/or texts (optionally "
         "with a budget category) and a budget; returns fits/remaining, utilization per category under a task profile "
         "(including headroom), and suggestions to trim when it does not fit. 'allocated' is a soft target (unused "
-        "budget rolls over to other categories); 'max' appears when a hard category maximum is configured.",
+        "budget rolls over to other categories); 'max' appears when a hard category maximum is configured. "
+        "'fits' requires both overall and hard-category compliance; 'remaining' is overall budget only.",
     )
     def token_budget_check(
         project_id: Annotated[str, Field(min_length=1, max_length=64)],
@@ -151,7 +152,7 @@ def register(server: Any, svc: Services) -> None:
             suggestions.append("some item ids are unknown in this project and were counted as 0 tokens")
         return BudgetCheckOut(
             project_id=project_id, token_budget=budget, usable_budget=usable, headroom=headroom, total_tokens=total,
-            fits=total <= usable, remaining=usable - total, utilization=round(total / usable, 3) if usable else 0.0,
+            fits=total <= usable and not over_max, remaining=usable - total, utilization=round(total / usable, 3) if usable else 0.0,
             categories=cats, items=rows, suggestions=suggestions, token_method=svc.tokens.label, note=_estimate_note(svc),
         )
 
@@ -217,9 +218,9 @@ def register(server: Any, svc: Services) -> None:
         warnings: list[str] = []
         if near_duplicate_threshold != 0.88:
             warnings.append("near_duplicate_threshold is deprecated and ignored: similar texts are flagged, never dropped")
-        entries: list[tuple[str, str, str, str | None]] = []  # id, text, hash, language
+        entries: list[tuple[str, str, str, str | None, str | None]] = []  # id, text, hash, language, memory state
         for n, it in enumerate(items or []):
-            entries.append((it.id or f"text_{n}", it.text, sha256_text(it.text), (it.language or "").lower() or None))
+            entries.append((it.id or f"text_{n}", it.text, sha256_text(it.text), (it.language or "").lower() or None, None))
         if item_ids:
             wanted = list(dict.fromkeys(item_ids))
             loaded = {c.item_id: c for c in svc.load_items(scope, wanted)}
@@ -228,20 +229,22 @@ def register(server: Any, svc: Services) -> None:
                 if c is None:
                     warnings.append(f"item id {i!r} not found in this project; skipped")
                 else:
-                    entries.append((i, c.content, c.content_hash, c.language))
+                    entries.append((i, c.content, c.content_hash, c.language, c.extra.get("state_hash")))
         previous = svc.receipts.resolve_previous(scope, list(previous_context_ids or []))
         warnings.extend(previous.warnings)
+        warnings.extend(change_notices(svc.receipts.memory_changes(scope, previous), set()))
         idx = DupIndex()
         unique: list[dict[str, Any]] = []
         dups: list[dict[str, Any]] = []
         similar: list[dict[str, Any]] = []
         supplied: list[dict[str, Any]] = []
         before = after = 0
-        for ident, text, h, language in entries:
+        for ident, text, h, language, state_hash in entries:
             tok = svc.tokens.count(text)
             before += tok
             prev = previous.items.get(ident)
-            if prev is not None and prev.same_content(h) and prev.rank >= RANK["full"]:
+            state_known = not ident.startswith("mem_") or state_hash is not None
+            if prev is not None and state_known and prev.same_content(h, state_hash) and prev.rank >= RANK["full"]:
                 supplied.append({"id": ident, "tokens": tok, "delivered_in": prev.package_id})
                 continue
             verdict = idx.check(ident, text, h, language)

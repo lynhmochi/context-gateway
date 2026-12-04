@@ -9,8 +9,10 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from ..errors import InvalidInput, NotFound
+from ..config import Settings
+from ..errors import InvalidInput, NotFound, SecretRejected
 from ..log import get_logger
+from ..security.secrets import SecretScanner, secret_warning
 from ..storage.scope import ProjectScope
 from ..util import iso, jdumps, jloads, now
 
@@ -120,8 +122,10 @@ class Prev:
         is a change even when the text is identical; a receipt without a recorded state is treated as changed."""
         if current_state is not None:
             if self.prefix:
-                return current_state.startswith(self.hash)
+                return False  # id@content-hash identifies text, not the authority of the caller's delivery
             return self.state == current_state and current_hash == self.hash
+        if self.state is not None:
+            return False  # current authority is unknown; do not compare a memory receipt by text alone
         return current_hash.startswith(self.hash) if self.prefix else current_hash == self.hash
 
 
@@ -133,7 +137,9 @@ class PreviousContext:
 
 
 class ReceiptStore:
-    def __init__(self) -> None:
+    def __init__(self, settings: Settings, secrets: SecretScanner) -> None:
+        self.settings = settings
+        self.secrets = secrets
         self.resolvers: list[ItemResolver] = [ChunkResolver()]
 
     def add_resolver(self, resolver: ItemResolver) -> None:
@@ -167,14 +173,22 @@ class ReceiptStore:
         items: list[dict[str, Any]],
         created_at: float,
         query: str,
-    ) -> None:
+    ) -> str | None:
+        policy = self.settings.security.memory_secret_policy
+        clean, count, kinds = self.secrets.scrub(
+            {"task": task, "role": role, "previous_ids": previous_ids, "explain": explain, "query": query},
+            policy=policy, what="context receipt",
+        )
+        warning = f"context receipt: {secret_warning(count, kinds, policy)}" if count else None
+        if warning:
+            clean["explain"] = {**clean["explain"], "warnings": [*clean["explain"].get("warnings", []), warning]}
         with scope.transaction():
             scope.insert(
                 "context_receipts",
                 {
-                    "package_id": package_id, "task": task, "role": role, "profile": profile, "budget": budget,
+                    "package_id": package_id, "task": clean["task"], "role": clean["role"], "profile": profile, "budget": budget,
                     "package_tokens": package_tokens, "token_method": token_method,
-                    "previous_ids_json": jdumps(previous_ids), "explain_json": jdumps(explain), "created_at": created_at,
+                    "previous_ids_json": jdumps(clean["previous_ids"]), "explain_json": jdumps(clean["explain"]), "created_at": created_at,
                 },
             )
             scope.executemany(
@@ -189,13 +203,14 @@ class ReceiptStore:
                 "package_id, representation) VALUES (:project_id, :ts, 'context_assemble', :query, :item_id, :source_id, "
                 ":content_hash, :score, :package_id, :representation)",
                 [
-                    {"ts": created_at, "query": query[:500], "item_id": it["item_id"], "source_id": it["source_id"],
+                    {"ts": created_at, "query": clean["query"][:500], "item_id": it["item_id"], "source_id": it["source_id"],
                      "content_hash": it["content_hash"], "score": it["score"], "package_id": package_id,
                      "representation": it["representation"]}
                     for it in items
                     if it["item_type"] in DELIVERABLE_TYPES
                 ],
             )
+        return warning
 
     def log_retrievals(
         self, scope: ProjectScope, tool: str, query: str | None, rows: list[tuple[str, str, str, float | None, str]]
@@ -206,21 +221,25 @@ class ReceiptStore:
         if not rows:
             return None
         try:
+            policy = self.settings.security.memory_secret_policy
+            clean, count, kinds = self.secrets.scrub(
+                {"query": query or ""}, policy=policy, what="retrieval history",
+            )  # scan before truncation, including secrets that straddle the stored-query limit
             t = now()
             scope.executemany(
                 "INSERT INTO retrieval_log (project_id, ts, tool, query, item_id, source_id, content_hash, score, "
                 "representation) VALUES (:project_id, :ts, :tool, :query, :item_id, :source_id, :content_hash, :score, "
                 ":representation)",
                 [
-                    {"ts": t, "tool": tool, "query": (query or "")[:500], "item_id": i, "source_id": s,
+                    {"ts": t, "tool": tool, "query": clean["query"][:500], "item_id": i, "source_id": s,
                      "content_hash": h, "score": sc, "representation": rep}
                     for i, s, h, sc, rep in rows
                 ],
             )
-        except sqlite3.Error as e:
+        except (sqlite3.Error, SecretRejected) as e:
             log.warning("retrieval history for %s not recorded: %s", tool, e)
             return f"retrieval history was not recorded for these {len(rows)} item(s) ({type(e).__name__}: {e})"
-        return None
+        return f"retrieval history: {secret_warning(count, kinds, policy)}" if count else None
 
     def get(self, scope: ProjectScope, package_id: str) -> sqlite3.Row:
         row = scope.query_one(
@@ -308,17 +327,7 @@ class ReceiptStore:
         for raw in bare:
             ref, _, hp = raw.partition("@")
             if hp:
-                hp = hp.lower()
-                row = scope.query_one(  # the delivery this hash names also tells us the memory state it carried
-                    "SELECT content_hash, package_id, state_hash FROM receipt_items WHERE project_id = :project_id "
-                    "AND item_id = :i AND item_type IN ('chunk','memory') AND substr(content_hash, 1, length(:hp)) = :hp "
-                    "ORDER BY id DESC LIMIT 1",
-                    {"i": ref, "hp": hp},
-                )
-                if row is not None and row["state_hash"] is not None:
-                    out.items[ref] = Prev(row["content_hash"], RANK["full"], row["package_id"], state=row["state_hash"])
-                else:
-                    out.items[ref] = Prev(hash=hp, rank=RANK["full"], prefix=True)
+                out.items[ref] = Prev(hash=hp.lower(), rank=RANK["full"], prefix=True)
                 continue
             row = scope.query_one(
                 "SELECT content_hash, representation, package_id, state_hash FROM receipt_items WHERE project_id = :project_id "

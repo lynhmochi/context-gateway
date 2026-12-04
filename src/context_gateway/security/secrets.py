@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from ..errors import SecretRejected
 
 _KEY_NAMES = r"api[_-]?key|secret(?:[_-]?key)?|access[_-]?token|auth[_-]?token|password|passwd|client[_-]?secret"
 
@@ -26,6 +29,11 @@ _BUILTIN: list[tuple[str, str]] = [
 # a mapping key naming a credential (password, db_password, api-key, ...): its string value is treated as a secret
 _SECRET_KEY = re.compile(rf"(?i)(?:^|[_\-. ])(?:{_KEY_NAMES})$")
 REDACTED_MARK = re.compile(r"\[REDACTED:[A-Za-z0-9_]+\]")
+
+
+def secret_warning(count: int, kinds: list[str], policy: Literal["redact", "reject", "allow"]) -> str:
+    return f"{count} apparent secret(s) ({', '.join(kinds)}) " + (
+        "were redacted before storing" if policy == "redact" else "are stored as-is (policy: allow)")
 
 
 @dataclass(frozen=True)
@@ -58,6 +66,49 @@ class SecretScanner:
     @staticmethod
     def is_secret_key(name: str) -> bool:
         return bool(_SECRET_KEY.search(name.strip()))
+
+    def scrub(
+        self, fields: dict[str, Any], *, policy: Literal["redact", "reject", "allow"], what: str,
+    ) -> tuple[dict[str, Any], int, list[str]]:
+        """Apply the persistence policy to strings, list items, and mapping keys/values at any depth.
+        Credential-named mapping keys also protect unrecognized string values. Reject before any write."""
+        kinds: list[str] = []
+
+        def text(s: str) -> str:
+            found = self.find(s)
+            if not found:
+                return s
+            kinds.extend(f.kind for f in found)
+            return self.redact(s).text
+
+        def walk(o: Any, keyed: bool = False) -> Any:
+            if isinstance(o, str):
+                if keyed and o.strip() and not REDACTED_MARK.fullmatch(o.strip()):
+                    kinds.append("secret_field")
+                    return "[REDACTED:secret_field]"
+                return text(o)
+            if isinstance(o, dict):
+                out: dict[Any, Any] = {}
+                for k, v in o.items():
+                    nk = text(k) if isinstance(k, str) else k
+                    while nk in out:  # two redacted keys must not overwrite each other
+                        nk = f"{nk}~"
+                    out[nk] = walk(v, keyed or (isinstance(k, str) and self.is_secret_key(k)))
+                return out
+            if isinstance(o, (list, tuple)):
+                return [walk(v, keyed) for v in o]
+            return o
+
+        clean = {k: walk(v) for k, v in fields.items()}
+        found = sorted(set(kinds))
+        if not kinds or policy == "allow":
+            return dict(fields), len(kinds), found
+        if policy == "reject":
+            raise SecretRejected(
+                f"{what} contains {len(kinds)} apparent secret(s) ({', '.join(found)}); nothing was stored",
+                hint="remove the secret, or set security.memory_secret_policy to 'redact'",
+            )
+        return clean, len(kinds), found
 
     def find(self, text: str) -> list[SecretFinding]:
         spans: list[SecretFinding] = []

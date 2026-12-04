@@ -16,12 +16,11 @@ from ..errors import (
     InvalidInput,
     NotFound,
     ProtectedMemory,
-    SecretRejected,
     VersionConflict,
 )
 from ..retrieval.lexical import build_fts_query
 from ..retrieval.types import Candidate
-from ..security.secrets import REDACTED_MARK, SecretScanner
+from ..security.secrets import SecretScanner, secret_warning
 from ..storage.scope import ProjectScope
 from ..tokens.counter import TokenCounter
 from ..util import content_words, iso, jdumps, jloads, new_id, now, sha256_text
@@ -90,53 +89,10 @@ class MemoryEngine:
         return row_view(r, self.cfg, content=content)
 
     def scrub(self, fields: dict[str, Any], *, what: str = "memory") -> tuple[dict[str, Any], int, list[str]]:
-        """Apply the memory secret policy to every user-supplied value that will be persisted: strings, list items, and
-        mapping keys and values at any depth. A string stored under a credential-named key (password, db_password,
-        api_key, ...) counts as a secret even without a recognizable token format. Pattern-based: arbitrary high-entropy
-        strings are not detected. Returns (fields to store, secrets found, kinds); 'reject' raises before anything is written."""
-        kinds: list[str] = []
-
-        def text(s: str) -> str:
-            found = self.secrets.find(s)
-            if not found:
-                return s
-            kinds.extend(f.kind for f in found)
-            return self.secrets.redact(s).text
-
-        def walk(o: Any, keyed: bool = False) -> Any:
-            if isinstance(o, str):
-                if keyed and o.strip() and not REDACTED_MARK.fullmatch(o.strip()):
-                    kinds.append("secret_field")
-                    return "[REDACTED:secret_field]"
-                return text(o)
-            if isinstance(o, dict):
-                out: dict[Any, Any] = {}
-                for k, v in o.items():
-                    nk = text(k) if isinstance(k, str) else k
-                    while nk in out:  # two redacted keys must not overwrite each other
-                        nk = f"{nk}~"
-                    out[nk] = walk(v, keyed or (isinstance(k, str) and self.secrets.is_secret_key(k)))
-                return out
-            if isinstance(o, (list, tuple)):
-                return [walk(v, keyed) for v in o]
-            return o
-
-        clean = {k: walk(v) for k, v in fields.items()}
-        policy = self.settings.security.memory_secret_policy
-        found = sorted(set(kinds))
-        if not kinds or policy == "allow":
-            return dict(fields), len(kinds), found
-        if policy == "reject":
-            raise SecretRejected(
-                f"{what} contains {len(kinds)} apparent secret(s) ({', '.join(found)}); nothing was stored",
-                hint="remove the secret, or set security.memory_secret_policy to 'redact'",
-            )
-        return clean, len(kinds), found
+        return self.secrets.scrub(fields, policy=self.settings.security.memory_secret_policy, what=what)
 
     def secret_warning(self, count: int, kinds: list[str]) -> str:
-        policy = self.settings.security.memory_secret_policy
-        return f"{count} apparent secret(s) ({', '.join(kinds)}) " + (
-            "were redacted before storing" if policy == "redact" else "are stored as-is (policy: allow)")
+        return secret_warning(count, kinds, self.settings.security.memory_secret_policy)
 
     def sanitize_payload(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
         """Apply the memory secret policy to a JSON object (e.g. a project-state patch), keys included: (clean payload, secrets found)."""

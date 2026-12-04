@@ -787,11 +787,13 @@ class AssemblyEngine:
             "retrieval": {"candidates_considered": considered, "latency_ms": round(retrieval_ms, 2)},
             "source_verification": verification,
         }
-        self.receipts.save(
+        receipt_warning = self.receipts.save(
             scope, package_id=package_id, task=task, role=req.role, profile=profile.name, budget=budget,
             package_tokens=total, token_method=self.tokens.method, previous_ids=req.previous_context_ids,
             explain=explain, items=rows, created_at=created_at, query=query,
         )
+        if receipt_warning:
+            warnings.append(receipt_warning)
         return AssembleResult(
             package_id=package_id, project_id=scope.project_id, profile=profile, status=status, text=text,
             placed=sorted(state.placed, key=lambda s: -s.adj), budget=budget_report, omitted=omitted, dedup=dedup,

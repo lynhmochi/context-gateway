@@ -9,7 +9,7 @@ from mcp import Client
 
 from context_gateway.assembly.engine import AssembleRequest
 from context_gateway.assembly.profiles import profile_names, resolve_profile
-from context_gateway.errors import InvalidInput, NotFound
+from context_gateway.errors import InvalidInput, NotFound, SecretRejected
 from context_gateway.server.app import build_server
 from context_gateway.services import Services
 
@@ -157,6 +157,39 @@ def test_empty_index_returns_task_only_package(svc: Services, tmp_path: Path):
     res = assemble(svc, "empty", "do something entirely unrelated to anything here")
     assert res.status == "empty" and not res.placed and "## TASK OBJECTIVE" in res.text
     assert res.notes
+
+
+@pytest.mark.parametrize("policy", ["redact", "reject", "allow"])
+def test_receipt_secret_policy_covers_task_query_and_explanation(svc: Services, project: str, policy: str):
+    svc.settings.security.memory_secret_policy = policy
+    token = "ghp_" + "Z" * 36  # synthetic, never a credential
+    password = "SyntheticReceiptPassword123"
+    task = f"{TASK} {token} password={password}"
+    scope = svc.scope(project)
+    req = AssembleRequest(task=task, role=f"reviewer {token}", previous_context_ids=[token])
+
+    if policy == "reject":
+        with pytest.raises(SecretRejected):
+            svc.assemble(project, req)
+        for table in ("context_receipts", "receipt_items", "retrieval_log"):
+            assert svc.db.scalar(f"SELECT COUNT(*) FROM {table}") == 0
+        return
+
+    result = svc.assemble(project, req)
+    stored = svc.receipts.get(scope, result.package_id)
+    queries = svc.db.query("SELECT query FROM retrieval_log WHERE tool = 'context_assemble'")
+    assert queries and req.task == task and req.previous_context_ids == [token]
+    if policy == "allow":
+        assert stored["task"] == task and token in stored["explain_json"]
+        assert all(token in r["query"] for r in queries)
+        assert any("stored as-is" in w for w in result.warnings)
+    else:
+        tables = [r[0] for r in svc.db.query("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        dump = "\n".join(str(tuple(r)) for t in tables for r in svc.db.query(f'SELECT * FROM "{t}"'))
+        assert token not in dump and password not in dump
+        assert "[REDACTED:github_token]" in stored["task"]
+        assert "[REDACTED:generic_secret]" in stored["explain_json"]
+        assert any("redacted before storing" in w for w in result.warnings)
 
 
 def test_input_validation(svc: Services, project: str):
@@ -590,5 +623,6 @@ async def test_assembly_and_token_tools_over_mcp(svc: Services, project: str, re
         svc.settings.tokens.category_max = {"constraints": 1}
         capped = (await c.call_tool("token_budget_check", {"project_id": project, "token_budget": 5000, "texts": [{"text": "short note", "category": "constraints"}]})).structured_content
         assert capped["categories"]["constraints"]["max"] == 1 and capped["categories"]["constraints"]["over_max_by"] > 0
+        assert capped["fits"] is False and capped["remaining"] > 0
         assert any("hard maximum" in s for s in capped["suggestions"]) and "max" not in capped["categories"]["code"]
         svc.settings.tokens.category_max = {}

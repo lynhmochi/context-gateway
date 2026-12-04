@@ -366,8 +366,8 @@ class BudgetCheckOut(Out):
     usable_budget: int
     headroom: int
     total_tokens: int
-    fits: bool
-    remaining: int
+    fits: bool = Field(description="Fits the usable overall budget AND all configured hard category maxima.")
+    remaining: int = Field(description="Usable overall budget minus total_tokens; may be positive when a category exceeds its maximum.")
     utilization: float
     categories: dict[str, Any] = Field(default_factory=dict)
     items: list[dict[str, Any]] = Field(default_factory=list)
