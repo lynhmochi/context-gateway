@@ -40,12 +40,12 @@ MCP client (coordinator)
 |---|---|---|
 | Context Retrieval | `retrieval/` | FTS5 bm25 + cosine + recency + metadata, optional rerank; progressive stages `index` → `summary` → `chunk` → full source (`context_retrieve`) |
 | Project Memory | `memory/` | L0 working, L1 project, L2 historical, L3 raw sources (the indexed files themselves); versions, links, conflicts, tasks |
-| Semantic Search | `embeddings/` | `EmbeddingProvider` interface; default `HashingEmbedder`; exact cosine via Python or optional `sqlite-vec` |
+| Semantic Search | `embeddings/` | `EmbeddingProvider` interface; default `HashingEmbedder`; exact cosine via Python or optional `sqlite-vec`, experimental opt-in approximate IVF |
 | Lexical Search | `retrieval/lexical.py`, `storage/migrations.py` | FTS5 `porter unicode61` with an extra identifier-split `terms` column |
 | Code Intelligence | `code/` | Python `ast`, optional tree-sitter JS/JSX/TS/TSX, comment/string-masked regex symbols for other languages, lexical references with Python (`pyrefs`) and JS/TS (`jsrefs`) syntax analysis or optional warm local pylsp (Python), import graph, git diff awareness |
 | Context Assembly | `assembly/engine.py`, `assembly/profiles.py`, `assembly/render.py` | The core: gather → filter → allocate → place → verify on the rendered text |
 | Token Budget Manager | `tokens/counter.py` + budget logic in `assembly/engine.py` | per-category soft allocation with rollover, optional hard per-category maximums (`tokens.category_max`), 10 % headroom, `over_budget` status instead of silent truncation |
-| Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact copies, prose copies differing only in line endings or outer whitespace, and previously delivered hashes; code and config are dropped only as exact bytes; case, indentation and literal whitespace are significant, and similarity alone never discards anything |
+| Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | default: exact copies, prose copies differing only in line endings or outer whitespace, and previously delivered hashes; code and config are dropped only as exact bytes. Unsafe brace-layout equivalence is a separate default-off experiment |
 | Provenance | chunk/memory rows + `context_receipts`, `receipt_items`, `retrieval_log` | source type, path/URI, content hash, timestamps, epistemic status, retrieval history |
 | Usage Analytics | `analytics/usage.py` | `usage_events` recorder; ESTIMATED savings; CLI `stats` / `usage`, tool `token_usage_report` |
 
@@ -58,8 +58,8 @@ src/context_gateway/
                tools_project|context|memory|code|assembly|tokens.py     ← one module per tool group
   indexing/    scanner.py chunker.py indexer.py watcher.py
   retrieval/   engine.py lexical.py stages.py chunk_source.py types.py
-  embeddings/  base.py hashing.py providers.py service.py vectors.py
-  assembly/    engine.py profiles.py dedup.py receipts.py render.py
+  embeddings/  base.py hashing.py providers.py service.py vectors.py ivf.py
+  assembly/    engine.py profiles.py dedup.py receipts.py render.py layout.py bracekey.py
   memory/      engine.py conflicts.py source.py types.py
   code/        symbols.py lexmask.py jvm_members.py tree_symbols.py pyrefs.py jsrefs.py deps.py git.py intel.py lsp.py pylsp_runner.py source.py
   security/    paths.py secrets.py untrusted.py
@@ -124,7 +124,7 @@ warning. The JSON field names/metadata envelope is not counted. Results are cach
 ### Context assembly (`context_assemble`)
 1. **Gather** candidates from hybrid retrieval, accepted decisions/constraints (`MemoryAssemblyProvider`) and an
    optional repository map.
-2. **Filter**: already supplied (`previous_context_ids`; a package id or item ids) → certain duplicates (exact bytes;
+2. **Filter**: already supplied (`previous_context_ids`; a package id or item ids) → default certain duplicates (exact bytes;
    for prose only, line-ending/outer-whitespace variants) → per-source cap → minimum relevance.
 3. **Allocate** the usable budget (`budget − 10 % headroom`) to categories per profile, with rollover. Allocations are soft targets; a configured `tokens.category_max` is a hard ceiling for optional items (omitted with reason `category_max`). Required items, the task and required constraints are never dropped for it: the category then reports `over_max_by` with a warning.
 4. **Place** each item as `full` → `condensed` (extractive) → `reference` (pointer only) until it fits. With
@@ -139,6 +139,10 @@ Required material (task instruction, required constraints, standing decisions/co
 `MemoryAssemblyProvider`) is never truncated or silently dropped: if it alone does not fit, the status is
 `over_budget`, optional items are omitted with `required_over_budget`, and a warning says so. Decision, constraint and
 protected memories are never condensed (full text or a pointer, with a warning if only a pointer fits).
+
+`assembly.experimental_brace_dedup` defaults to `false`. Enabling it in assembly or `context_deduplicate` permits
+brace-language token-layout matches and returns an explicit warning: reflection, argument capture and macros can
+observe spelling, so this is not semantic equivalence. Python and config stay byte-exact with either setting.
 
 ### Memory
 `memory_create/update/archive/link` → secret policy → conflict check (heuristic, flags but never overwrites; protected
@@ -174,10 +178,13 @@ context assembly uses (`context_search` itself returns indexed sources only).
   Built in: `hashing` (default), `sentence-transformers` (optional extra), `openai-compatible` (HTTP), `none`.
   An unavailable provider degrades to lexical-only with a warning (scenario 17); a failed local model load is retried
   after 30 s rather than cached for the process lifetime.
-* **Vector backend**: both implementations share the scoped float32 `vectors` table and write path. The default
+* **Vector backend**: implementations share the scoped float32 `vectors` table and write path. The default
   caches decoded vectors in Python. `sqlite-vec` calls `vec_distance_cosine` in SQL after restricting project,
   owner type, model, dimension and optional owner IDs, before top-k. Both scan every eligible vector (the Python
-  scan uses `math.sumprod`); no `vec0` tables or ANN index are created (an IVF index was measured and removed).
+  scan uses `math.sumprod`); neither creates `vec0` tables. Explicit `embedding.vector_backend: ivf` selects the
+  experimental approximate backend in `embeddings/ivf.py`, with exact fallback while small, building or failed,
+  background builds and a bounded candidate cache. It trades recall for fewer candidates; its recorded Linux run
+  lost to exact sqlite-vec. The default remains `bruteforce`, and `Services.close()` stops the backend before the DB.
 * **Language intelligence**: `code/tree_symbols.py` walks packaged tree-sitter syntax trees for JS/JSX and TS/TSX.
   File scanning, exclusions, generated-file checks and size limits apply before parsing. Errors from syntax
   recovery are recorded on the source.
@@ -203,6 +210,6 @@ context assembly uses (`context_search` itself returns indexed sources only).
 
 ## Not implemented (deliberately honest)
 
-ANN indexing, language servers other than the optional Python pylsp adapter, neural
+Language servers other than the optional Python pylsp adapter, neural
 conflict detection, LLM-written summaries (condensed text is
 extractive), HTTP/SSE transports (stdio only), authentication (the server trusts its local client).

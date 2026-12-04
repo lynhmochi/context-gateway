@@ -1,11 +1,13 @@
 # Benchmarks
 
-Everything below was **measured by `benchmarks/run_benchmarks.py`** on one machine, in one run, and is stored with the
-machine description in [`benchmarks/results/latest.json`](../benchmarks/results/latest.json) (original run),
+These are **historical measurements**, made by `benchmarks/run_benchmarks.py` and the named oracle/experiment
+harnesses below. The original run is stored with its machine description in
+[`benchmarks/results/latest.json`](../benchmarks/results/latest.json),
 [`benchmarks/results/hardening.json`](../benchmarks/results/hardening.json) (follow-up) and
-[`benchmarks/results/compact.json`](../benchmarks/results/compact.json) (fill vs compact assembly). Nothing here is
-hard-coded or projected. Re-run it yourself; numbers will differ on your hardware and the "self" corpus changes as this
-repository changes.
+[`benchmarks/results/compact.json`](../benchmarks/results/compact.json) (fill vs compact assembly); later results and
+counterexamples are recorded in the sections below. Consolidation did not rerun these benchmarks or change their
+numerical results. Restored experiments are opt-in, not new performance claims. Re-run the harnesses yourself;
+numbers will differ on your hardware and the "self" corpus changes as this repository changes.
 
 **Token figures are ESTIMATES.** They are not provider billing numbers, and nothing here makes any claim about a
 provider's prompt-caching behaviour. "Tokens avoided" means "tokens the gateway did not put in a package compared to a
@@ -189,7 +191,7 @@ rule (`dedup` and `dedup_baseline_case_folding_2da75ae` in `hardening.json`).
 | items flagged `similar_but_different` | 21 | 51 | 45 |
 | tokens before -> after (estimated) | 50,878 -> 35,204 | 50,878 -> 44,624 | 50,878 -> 42,799 |
 
-The folding rule erased a real difference in all 10 case-changed literals (data loss). Equivalence is now claimed only
+The folding rule erased a real difference in all 10 case-changed literals (data loss). Default dedup claims equivalence only
 when certain: byte-identical; or, for prose only, identical after unifying line endings and dropping leading blank
 lines and trailing whitespace of the whole item. (At the time of this table a Python token-stream rule also applied to
 items declared Python; it was removed by the audit remediation because blank-line variants return different
@@ -233,7 +235,8 @@ embedding provider. In the follow-up, `sentence-transformers` 6.3.0 ran pretrain
 (revision `1110a243`, 384 dimensions) locally with Hub access disabled. Using the same facts, distractors and
 queries, semantic paraphrase recall@1/@3/@10 was 0.633/0.700/0.700 (MRR@10 0.661); hybrid paraphrase
 recall@10 was 0.633. Semantic keyword recall@1 was 1.000. These results concern one model and this small set;
-the OpenAI-compatible provider is still tested only with a local fake HTTP server.
+at that checkpoint the OpenAI-compatible provider had only a local fake-server check. The later real loopback HTTP
+runs are recorded below under "Real HTTP embedding provider"; no vendor endpoint was exercised.
 
 ## 7. Wire size over real stdio (self corpus)
 
@@ -281,12 +284,12 @@ wording, fewer than two shared topic terms) stays missed; `para-3` was previousl
 word appeared elsewhere in the text, an accident the clause rule removes. The fixture is small and written by the
 implementer: treat the figures as a regression floor, not as field accuracy.
 
-## 9. Brace-language layout dedup: measured, then not kept
+## 9. Brace-language layout dedup: unsafe opt-in experiment
 
 An experiment keyed JS/TS/Java/Go/Rust/C/C++/C#/Kotlin text by its token stream so that spacing, indentation and
 blank-line variants could be dropped as duplicates. Against an independent parser (acorn 8.19 on 150 real JavaScript
 files, 9,370 mutants) it dropped 3,193 of 3,255 same-AST layout variants (98 %, about 2.15 M estimated tokens) with 0
-drops of AST-changing mutants. It was removed anyway, because "same AST" is not "same meaning" for a dedup that
+drops of AST-changing mutants. It was removed at that checkpoint, because "same AST" is not "same meaning" for a dedup that
 discards text:
 
 | Observer of source layout | Reproduced result |
@@ -298,10 +301,12 @@ discards text:
 | Rust `line!()`, `stringify!` | same observation of line numbers and spelling |
 
 Whether a chunk's layout is observable depends on code outside the chunk, so no per-language rule short of a
-semantic oracle is safe; the lexer, `assembly/bracekey.py`, and its layout rules were deleted rather than layered
-with exceptions (the full experiment is kept only on the local side branch `experiment/removed-ivf-and-brace-dedup`).
-The conservative dedup drops only identical bytes and, for prose, line-ending/outer-whitespace variants. `tests/test_dedup_layout.py` keeps the adversarial pairs (the four above,
-numbers, case, literals, comments, templates, preprocessor lines, indentation) as **never dropped** for every language;
+semantic oracle is safe. Consolidation restores `assembly/bracekey.py`, its layout helper and the experiment harnesses,
+but gates their use behind `assembly.experimental_brace_dedup: false`. Opting in returns a warning and can collapse
+observably different programs; the flag does not restore Python token equivalence or relax config comparison.
+The conservative default drops only identical bytes and, for prose, line-ending/outer-whitespace variants.
+`tests/test_dedup_layout.py` keeps the adversarial pairs (the four above,
+numbers, case, literals, comments, templates, preprocessor lines, indentation) as **never dropped with the flag off**;
 reformatted but equivalent code is kept and flagged `similar_but_different`. The token cost of that safety is the
 baseline's (section 5 records it; this pass did not change it), and about 2.15 M tokens of layout-only variants in the 150-file JavaScript experiment that stay in a package when
 such variants are submitted. The Python token-stream rule had the same flaw (`sys._getframe().f_lineno` returned 3, 4
@@ -509,20 +514,23 @@ local Ollama on `http://127.0.0.1:11434/v1` serving real models on the 81-memory
 dilutes it); changing the weighting is out of scope here. Only the two public model weights were downloaded; no
 project content left the machine.
 
-**Vector backends and an approximate index** (real all-minilm vectors over loopback; the harness
-`vector_index_eval.py` survives only on the side branch). Exact scan per query: Windows 45,582 vectors, Python 375 ms vs sqlite-vec 282 ms;
+**Vector backends and an approximate index** (real all-minilm vectors over loopback; the restored harness is
+`benchmarks/vector_index_eval.py`). Exact scan per query: Windows 45,582 vectors, Python 375 ms vs sqlite-vec 282 ms;
 10,000 vectors 73 vs 52 ms; WSL2 Linux 8,714 vectors 132 vs 15.6 ms. An inverted-file (IVF) index with 25 % of the
 cells probed reached recall@10 0.968 at 184 ms (45,582 vectors; 108 s to build) and 0.951 at 25 ms (10,000 vectors), but on
 Linux the exact sqlite-vec scan (15.6 ms) beat it (27.2 ms) and with hashing vectors recall was only 0.48-0.78. It needed
 four settings and about 400 lines for a latency win that exists only against the pure-Python backend at tens of
-thousands of vectors, so it was removed. The cheap part was kept: the pure-Python exact scan now uses `math.sumprod`
-(1.66x faster, identical top-10 and scores). Both backends still scan every eligible vector.
+thousands of vectors, so it was removed at that checkpoint. Consolidation restores it as the explicitly experimental
+`embedding.vector_backend: ivf`; the default stays `bruteforce`. The cheap part was kept: the pure-Python exact scan
+uses `math.sumprod` (1.66x faster, identical top-10 and scores). The Python and sqlite-vec backends still scan every
+eligible vector; IVF trades recall for fewer candidates.
 
 **MCP SDK range.** The whole suite including the real stdio subprocess test passed on `mcp` 2.0.0, 2.0.1, 2.1.1 and
 2.2.0 (a throwaway virtual environment per release, run on an earlier tree of this branch before its final audit
-commits: 277 passed, 9 skipped of 286) and on 2.3.0 on the final tree (318 passed / 1 skipped with all extras; 299 / 10
-on a minimal install and in a Linux container). The final tree was not re-run on 2.0.0-2.2.0. `mcp` 1.30.0 cannot run the suite (different client API), so 1.x
-is unsupported. `pyproject.toml` now declares `mcp>=2.0,<3` (it was `>=2.3`). Releases after 2.3.0 were not available.
+commits: 277 passed, 9 skipped of 286) and on 2.3.0 at the third-round checkpoint (318 passed / 1 skipped with all extras; 299 / 10
+on a minimal install and in a Linux container). That checkpoint was not re-run on 2.0.0-2.2.0. `mcp` 1.30.0 cannot run the suite (different client API), so 1.x
+is unsupported. `pyproject.toml` declares `mcp>=2.0,<3` (it was `>=2.3`). Releases after 2.3.0 were not available when
+that matrix was run. Current consolidation verification is recorded separately in `PROJECT_STATE.md`.
 
 **Output tokens.** `CreateMessageResult` in mcp 2.3.0 has no usage field, so a server cannot observe model output tokens;
 this is a protocol boundary, not a missing feature.
