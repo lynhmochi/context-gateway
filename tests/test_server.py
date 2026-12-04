@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -42,32 +43,18 @@ async def test_mcp_guidance_recommends_task_scoped_compact_use(server, surface: 
             tool = next(t for t in (await c.list_tools()).tools if t.name == "context_assemble")
             text = tool.description
             previous = tool.input_schema["properties"]["previous_context_ids"]["description"]
-            assert "whose content the receiving agent already has" in previous
-            assert "Omit for a fresh agent without that content" in previous
+            assert re.search(r"receiving agent.*has.*omit.*fresh agent", previous, re.IGNORECASE)
 
     assert text
-    text = " ".join(text.split())
-    for guidance in (
-        "broad file reads",
-        "starting unfamiliar repository work",
-        "resuming a task",
-        "preparing a subagent handoff",
-        'strategy="compact"',
-        "small token budget",
-        "token_budget=3000",
-        "Skip assembly for a known file, a single symbol, or a repo-unrelated task",
-        "Open only cited files needed for the task",
-        "targeted search",
-        "package text",
-        "not just its ID",
-        "previous_context_ids",
-        "only when the receiving agent already has that package's content",
-        "a fresh agent without the package",
-        "guidance is advisory",
-        "cannot force a client to call tools",
-        "cannot shrink existing conversation history",
-    ):
-        assert guidance in text, (surface, guidance)
+    text = " ".join(text.lower().split())
+    assert 'strategy="compact"' in text and "small" in text and "token_budget=" in text
+    assert re.search(r"before broad.*unfamiliar.*resum.*handoff", text)
+    assert re.search(r"skip.*known.file.*single.symbol.*repo.unrelated", text)
+    assert re.search(r"open only.*cited files", text)
+    assert re.search(r"package text.*previous_context_ids.*only.*receiving agent.*has.*content", text)
+    assert "advisory" in text and re.search(r"cannot force.*tool calls", text)
+    assert re.search(r"cannot shrink.*conversation history", text)
+    assert re.search(r"untrusted.data", text)
 
 
 async def call(c: Client, name: str, args: dict) -> dict:
