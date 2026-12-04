@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 
 PREAMBLE = (
@@ -36,8 +37,14 @@ def neutralize(text: str) -> str:
     return _CLOSE_TAG.sub("<\\/untrusted-data", text)
 
 
+def _attr(value: str) -> str:
+    """Attribute values (titles, paths) are user-controlled: one line, quotes and angle brackets escaped."""
+    return html.escape(" ".join(str(value).split()), quote=True)
+
+
 def wrap_untrusted(content: str, *, item_id: str, source: str, kind: str, suspicious: bool = False) -> str:
-    attrs = f'id="{item_id}" source="{source}" kind="{kind}"'
+    """Label `content` as data. The delimiters are a convention for the model, not an enforcement boundary."""
+    attrs = f'id="{_attr(item_id)}" source="{_attr(source)}" kind="{_attr(kind)}"'
     if suspicious:
         attrs += ' flagged="possible-prompt-injection"'
     return f"<untrusted-data {attrs}>\n{neutralize(content)}\n</untrusted-data>"

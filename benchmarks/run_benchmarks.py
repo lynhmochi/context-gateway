@@ -45,6 +45,13 @@ from context_gateway.server.app import build_server  # noqa: E402
 from context_gateway.services import Services  # noqa: E402
 from context_gateway.tokens.counter import TokenCounter  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import jsrefs_eval  # noqa: E402
+import lsp_warm  # noqa: E402
+import ops_timing  # noqa: E402
+import refs_eval  # noqa: E402
+import secondary_eval  # noqa: E402
+
 # --------------------------------------------------------------------------------------------- corpora
 STDLIB = Path(sysconfig.get_paths()["stdlib"])
 SELF_COPY = ["src", "docs/SPEC.md", "README.md", "PROJECT_STATE.md", "ARCHITECTURE.md", "CONTRIBUTING.md", "pyproject.toml", "config.example.yaml"]
@@ -354,6 +361,33 @@ def bench_packages(work: Path, ind: TokenCounter | None, *, min_relevance: float
         svc.close()
 
 
+def bench_secondary(work: Path) -> dict[str, Any]:
+    """fill vs compact on secondary evidence (callers, tests, docs) next to the 18 primary-file labels. The corpus adds
+    tests/ to the usual 'self' corpus so the test labels are reachable; the default strategy is changed only on this evidence."""
+    corpus = work / "corpus-selfsec"
+    if corpus.exists():
+        shutil.rmtree(corpus)
+    prepare_corpus("self", work)
+    shutil.copytree(work / "corpus-self", corpus)
+    shutil.copytree(ROOT / "tests", corpus / "tests", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    out: dict[str, Any] = {"strategies": {}}
+    for strategy, floor, novelty in (("fill", None, None), ("compact", None, None), ("compact", 0.3, 0.15), ("compact", 0.4, 0.2),
+                                     ("compact", 0.0, 0.0)):
+        tag = strategy if floor is None else f"compact(floor={floor},novelty={novelty})"
+        svc = make_services(work, f"secondary-{tag}", assembly={} if floor is None else
+                            {"compact_relative_floor": floor, "compact_min_novelty": novelty})
+        try:
+            info = index_corpus(svc, corpus, "self")
+            out["files_indexed"] = info["files_indexed"]
+            out["strategies"][tag] = secondary_eval.evaluate(svc, "self", SELF_TASKS, SELF_PREFIX, strategy=strategy)
+        finally:
+            svc.close()
+    out["labels"] = {c: sum(len(s[c]) for s in secondary_eval.SECONDARY) for c in secondary_eval.CLASSES}
+    out["note"] = ("labels were written by hand before the run; recall is file-level (a labelled file counts when any of it is "
+                   "delivered); 'any' also counts reference pointers")
+    return out
+
+
 def bench_compact_sweep(work: Path) -> dict[str, Any]:
     """Size vs gold-file retention of the compact strategy across gate settings (0/0 disables both gates)."""
     corpus = prepare_corpus("self", work)
@@ -594,8 +628,11 @@ async def _memory_eval(svc: Services, pid: str) -> dict[str, Any]:
     return out
 
 
-def bench_memory(work: Path, local: bool = False) -> dict[str, Any]:
-    embedding = {}
+def bench_memory(work: Path, local: bool = False, http_model: str | None = None) -> dict[str, Any]:
+    embedding: dict[str, Any] = {}
+    if http_model:
+        embedding = {"provider": "openai-compatible", "model": http_model, "base_url": "http://127.0.0.1:11434/v1",
+                     "timeout_s": 120.0, "batch_size": 64, **json.loads(os.environ.get("CG_BENCH_EMBED_EXTRA", "{}"))}
     if local:
         path = os.environ.get("CG_TEST_SENTENCE_MODEL")
         if not path or not Path(path).is_dir():
@@ -658,6 +695,29 @@ async def _wire(work: Path) -> dict[str, Any]:
     return out
 
 
+def bench_conflicts(work: Path) -> dict[str, Any]:
+    """Precision/recall of memory conflict flags on the hand-labelled pairs in conflict_pairs.json (no services)."""
+    from context_gateway.memory.conflicts import compare
+
+    pairs = json.loads((ROOT / "benchmarks" / "conflict_pairs.json").read_text(encoding="utf-8"))["pairs"]
+    cats: dict[str, dict[str, int]] = {}
+    wrong: list[dict[str, Any]] = []
+    m = {"tp": 0, "fp": 0, "fn": 0, "tn": 0}
+    for p in pairs:
+        signals = compare(*p["a"], *p["b"])[2]
+        flagged = bool(signals)
+        cat = cats.setdefault(p["cat"], {"pairs": 0, "flagged": 0})
+        cat["pairs"] += 1
+        cat["flagged"] += flagged
+        m[("tp" if flagged else "fn") if p["conflict"] else ("fp" if flagged else "tn")] += 1
+        if flagged != p["conflict"]:
+            wrong.append({"id": p["id"], "expected": p["conflict"], "signals": [s["type"] for s in signals]})
+    tp, fp, fn, tn = m["tp"], m["fp"], m["fn"], m["tn"]
+    return {"pairs": len(pairs), **m, "precision": round(tp / (tp + fp), 3) if tp + fp else None,
+            "recall": round(tp / (tp + fn), 3) if tp + fn else None,
+            "false_positive_rate": round(fp / (fp + tn), 3) if fp + tn else None, "by_category": cats, "wrong": wrong}
+
+
 BENCHES = {
     "indexing": lambda w, ind: bench_indexing(w),
     "latency": lambda w, ind: bench_latency(w),
@@ -672,10 +732,18 @@ BENCHES = {
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     available = {**BENCHES, "latency-vec": lambda w, ind: bench_latency(w, "sqlite-vec"),
+                 "conflicts": lambda w, ind: bench_conflicts(w),
+                 "cold-cli": lambda w, ind: ops_timing.bench_cold_cli(w, ROOT),
+                 "watcher": lambda w, ind: ops_timing.bench_watcher(w),
+                 "refs": lambda w, ind: refs_eval.bench_refs(w, ROOT),
+                 "lsp-warm": lambda w, ind: lsp_warm.bench_lsp_warm(w, ROOT),
+                 "js-refs": lambda w, ind: jsrefs_eval.bench_js_refs(w),
                  "packages-strict": lambda w, ind: bench_packages(w, ind, min_relevance=0.65),
                  "packages-compact": lambda w, ind: bench_packages(w, ind, strategy="compact"),
                  "packages-compact-sweep": lambda w, ind: bench_compact_sweep(w),
-                 "memory-local": lambda w, ind: bench_memory(w, local=True)}
+                 "packages-secondary": lambda w, ind: bench_secondary(w),
+                 "memory-local": lambda w, ind: bench_memory(w, local=True),
+                 "memory-http": lambda w, ind: bench_memory(w, http_model=os.environ.get("CG_BENCH_OLLAMA_MODEL", "all-minilm"))}
     ap.add_argument("--only", help="comma separated subset of: " + ",".join(available))
     ap.add_argument("--work-dir", default=str(ROOT / "logs" / "bench"))
     ap.add_argument("--out", default=str(ROOT / "benchmarks" / "results" / "latest.json"))

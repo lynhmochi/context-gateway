@@ -83,6 +83,7 @@ def render_package(
     created_at: float,
     token_label: str,
     wrap: bool,
+    notices: list[str] | None = None,
 ) -> str:
     meta = f"project: {project_id} · profile: {profile}"
     if role:
@@ -92,6 +93,8 @@ def render_package(
     if wrap:
         parts.append(PREAMBLE)
     parts.append(f"## TASK OBJECTIVE\n{task.strip()}")
+    if notices:
+        parts.append("## CHANGES TO EARLIER DELIVERIES\n" + "\n".join(f"- {n}" for n in notices))
     if required_constraints:
         bullets = "\n".join(f"- {c.strip()}" for c in required_constraints)
         parts.append(f"## REQUIRED CONSTRAINTS (from the coordinator; authoritative, never truncated)\n{bullets}")

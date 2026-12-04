@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..assembly.dedup import DupIndex
 from ..assembly.profiles import CONTENT_CATEGORIES, resolve_profile
-from ..assembly.receipts import RANK
+from ..assembly.receipts import RANK, change_notices
 from ..errors import InvalidInput
 from ..models import BudgetCheckOut, DedupOut, TokenEstimateOut, UsageReportOut
 from ..services import Services
@@ -21,13 +21,13 @@ _KIND_CATEGORY = {"code": "code", "config": "code", "doc": "project_knowledge", 
 
 
 class TextItem(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
     text: str = Field(max_length=2_000_000)
     id: str | None = Field(default=None, max_length=200, description="Label for this text in the results.")
     category: str | None = Field(default=None, description="Budget category: " + ", ".join(CONTENT_CATEGORIES))
     language: str | None = Field(default=None, max_length=32, description=(
-        "Source language, if known. 'python' also collapses copies whose Python tokens are identical "
-        "(only spacing/blank lines differ); other values are compared as plain text."))
+        "Source language, if known. Code and config (any value other than markdown, rst or text) is compared byte "
+        "for byte; text without a language is treated as prose."))
 
 
 def _estimate_note(svc: Services) -> str:
@@ -96,7 +96,9 @@ def register(server: Any, svc: Services) -> None:
         "token_budget_check",
         "Check whether candidate content fits a token budget BEFORE assembling: pass item_ids and/or texts (optionally "
         "with a budget category) and a budget; returns fits/remaining, utilization per category under a task profile "
-        "(including headroom), and suggestions to trim when it does not fit.",
+        "(including headroom), and suggestions to trim when it does not fit. 'allocated' is a soft target (unused "
+        "budget rolls over to other categories); 'max' appears when a hard category maximum is configured. "
+        "'fits' requires both overall and hard-category compliance; 'remaining' is overall budget only.",
     )
     def token_budget_check(
         project_id: Annotated[str, Field(min_length=1, max_length=64)],
@@ -129,6 +131,8 @@ def register(server: Any, svc: Services) -> None:
             alloc = int(prof.fraction(cat) * budget)
             used = sum(r["tokens"] for r in rows if r["category"] == cat)
             cats[cat] = {"allocated": alloc, "used": used, "over_by": max(0, used - alloc)}
+            if (cap := svc.settings.tokens.category_max.get(cat)) is not None:
+                cats[cat].update({"max": cap, "over_max_by": max(0, used - cap)})
         suggestions: list[str] = []
         if total > usable:
             suggestions.append(f"over the usable budget by ~{total - usable} tokens: drop or condense the largest items, or raise the budget")
@@ -140,11 +144,15 @@ def register(server: Any, svc: Services) -> None:
                 "fits overall, but exceeds the profile's per-category allocation for: " + ", ".join(over_cats)
                 + "; context_assemble may rebalance or degrade those items"
             )
+        over_max = [c for c, v in cats.items() if v.get("over_max_by")]
+        if over_max:
+            suggestions.append("exceeds the configured hard maximum (tokens.category_max) for: " + ", ".join(over_max)
+                               + "; context_assemble leaves out optional items beyond it")
         if any(r.get("error") for r in rows):
             suggestions.append("some item ids are unknown in this project and were counted as 0 tokens")
         return BudgetCheckOut(
             project_id=project_id, token_budget=budget, usable_budget=usable, headroom=headroom, total_tokens=total,
-            fits=total <= usable, remaining=usable - total, utilization=round(total / usable, 3) if usable else 0.0,
+            fits=total <= usable and not over_max, remaining=usable - total, utilization=round(total / usable, 3) if usable else 0.0,
             categories=cats, items=rows, suggestions=suggestions, token_method=svc.tokens.label, note=_estimate_note(svc),
         )
 
@@ -190,9 +198,9 @@ def register(server: Any, svc: Services) -> None:
         svc,
         "context_deduplicate",
         "Remove redundancy from a candidate set before sending it. Only certain copies are dropped (first occurrence "
-        "wins): exact copies, copies differing only in line endings or outer whitespace, and, for items marked "
-        "language='python' or indexed Python chunks, copies with identical Python tokens. Case, indentation and inner "
-        "whitespace count as content. Similar texts are KEPT and flagged similar_but_different; items already "
+        "wins): exact copies and, for prose (memories, markdown/rst/text, or texts without a language), copies "
+        "differing only in line endings or outer whitespace. Code is compared byte for byte because line positions "
+        "and spelling are observable. Case, indentation and inner whitespace count as content. Similar texts are KEPT and flagged similar_but_different; items already "
         "delivered (previous_context_ids) are listed as already_supplied. Pass raw items and/or indexed item_ids. "
         "Returns tokens saved (estimate).",
     )
@@ -210,9 +218,9 @@ def register(server: Any, svc: Services) -> None:
         warnings: list[str] = []
         if near_duplicate_threshold != 0.88:
             warnings.append("near_duplicate_threshold is deprecated and ignored: similar texts are flagged, never dropped")
-        entries: list[tuple[str, str, str, str | None]] = []  # id, text, hash, language
+        entries: list[tuple[str, str, str, str | None, str | None]] = []  # id, text, hash, language, memory state
         for n, it in enumerate(items or []):
-            entries.append((it.id or f"text_{n}", it.text, sha256_text(it.text), (it.language or "").lower() or None))
+            entries.append((it.id or f"text_{n}", it.text, sha256_text(it.text), (it.language or "").lower() or None, None))
         if item_ids:
             wanted = list(dict.fromkeys(item_ids))
             loaded = {c.item_id: c for c in svc.load_items(scope, wanted)}
@@ -221,20 +229,22 @@ def register(server: Any, svc: Services) -> None:
                 if c is None:
                     warnings.append(f"item id {i!r} not found in this project; skipped")
                 else:
-                    entries.append((i, c.content, c.content_hash, c.language))
+                    entries.append((i, c.content, c.content_hash, c.language, c.extra.get("state_hash")))
         previous = svc.receipts.resolve_previous(scope, list(previous_context_ids or []))
         warnings.extend(previous.warnings)
+        warnings.extend(change_notices(svc.receipts.memory_changes(scope, previous), set()))
         idx = DupIndex()
         unique: list[dict[str, Any]] = []
         dups: list[dict[str, Any]] = []
         similar: list[dict[str, Any]] = []
         supplied: list[dict[str, Any]] = []
         before = after = 0
-        for ident, text, h, language in entries:
+        for ident, text, h, language, state_hash in entries:
             tok = svc.tokens.count(text)
             before += tok
             prev = previous.items.get(ident)
-            if prev is not None and prev.same_content(h) and prev.rank >= RANK["full"]:
+            state_known = not ident.startswith("mem_") or state_hash is not None
+            if prev is not None and state_known and prev.same_content(h, state_hash) and prev.rank >= RANK["full"]:
                 supplied.append({"id": ident, "tokens": tok, "delivered_in": prev.package_id})
                 continue
             verdict = idx.check(ident, text, h, language)

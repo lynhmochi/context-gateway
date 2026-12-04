@@ -29,13 +29,14 @@ tokens:
   chars_per_token: 4.0              # heuristic used (and labelled "estimate") when tiktoken is not in use
   default_budget: 8000
   max_budget: 200000
-  allocation:                       # fractions of a package budget per category (profiles tune these)
+  allocation:                       # SOFT targets: fractions of a package budget per category (profiles tune these); unused share rolls over
     task_instructions: 0.15
     project_knowledge: 0.20
     code: 0.35
     historical: 0.10
     constraints: 0.10
     headroom: 0.10
+  category_max: {}                  # HARD maximums in tokens, e.g. {code: 3000}; optional items never exceed them, required ones may (with a warning)
 
 indexing:
   exclude: []                       # extra gitignore-style patterns, e.g. ["vendor/", "*.min.js"]
@@ -95,6 +96,7 @@ analytics:
 code:
   lsp: "off"                        # off | pylsp: local python-lsp-server for position-based Python references (lsp extra)
   lsp_timeout_s: 30.0               # per request; on timeout or error references fall back to the lexical search
+  lsp_idle_s: 120.0                 # keep one warm pylsp per project root this long after its last request; 0 = one process per request
 
 assembly:
   max_chunks_per_source: 3
@@ -103,7 +105,8 @@ assembly:
   max_references: 8
   pool_size: 12
   profiles: {}                      # override/extend task profiles: {name: {allocation: {...}, kind_boost: {...}, weights: {...}}}
-  verify_sources: true              # reserved; currently ignored (assembly uses indexed content)
+  verify_sources: true              # re-hash candidate files before assembly; changed/missing optional items are omitted (source_changed), required ones kept with a warning
+                                   # costs one read+hash per candidate file, not just files delivered in the package
   strategy: fill                    # fill | compact: stop adding optional items with low marginal score or mostly repeated terms
   compact_relative_floor: 0.5       # compact: skip optional items scoring below this fraction of the best optional item
   compact_min_novelty: 0.3          # compact: skip optional items with fewer new terms than this share of their terms

@@ -8,12 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Settings
-from ..errors import InvalidInput, NotFound
+from ..errors import GatewayError, InvalidInput, NotFound
 from ..security.paths import PathGuard
 from ..security.secrets import SecretScanner
 from ..storage.scope import ProjectScope
 from ..tokens.counter import TokenCounter
-from ..util import sha256_bytes
+from ..util import sha256_bytes, sha256_text
 
 
 @dataclass
@@ -28,7 +28,8 @@ class SourceSlice:
     served_from: str  # disk | index
     truncated: bool = False
     redacted: int = 0
-    content_hash: str = ""
+    content_hash: str = ""  # sha256 of the whole source file the slice was cut from (live bytes when served from disk)
+    index_hash: str = ""  # sha256 of the file as recorded at index time
     notes: list[str] = field(default_factory=list)
 
 
@@ -63,14 +64,9 @@ class SourceReader:
         return row
 
     def freshness(self, root: Path, row) -> tuple[str, bytes | None]:
-        """Return (fresh|stale|missing, file bytes when they had to be read)."""
+        """Return (fresh|stale|missing, the current file bytes). Always compares content hashes: equal mtime and size do
+        not prove equal bytes (a same-size edit with a restored mtime would otherwise look fresh)."""
         abs_path = self.guard.resolve_in_project(root, row["path"])
-        try:
-            st = abs_path.stat()
-        except OSError:
-            return "missing", None
-        if st.st_mtime_ns == row["mtime_ns"] and st.st_size == row["size"]:
-            return "fresh", None
         try:
             data = abs_path.read_bytes()
         except OSError:
@@ -104,6 +100,7 @@ class SourceReader:
         if e < s:
             raise InvalidInput("end_line must be >= start_line")
         notes: list[str] = []
+        source_hash = row["content_hash"]
         if state == "missing":
             rows = scope.query(
                 "SELECT c.content, c.start_line, c.end_line FROM chunks c WHERE c.project_id = :project_id "
@@ -116,10 +113,12 @@ class SourceReader:
             notes.append("source file is missing on disk; served the indexed copy (may be outdated)")
             served = "index"
         else:
-            if data is None:
-                data = self.guard.resolve_in_project(root, row["path"]).read_bytes()
+            assert data is not None
+            source_hash = sha256_bytes(data)
             lines = decode_bytes(data).split("\n")
             total = len(lines)
+            if start is None and end is None:
+                e = total  # whole file: the live line count, not the (possibly older) indexed one
             s = min(s, total)
             e = min(e, total)
             text = "\n".join(lines[s - 1 : e])
@@ -132,17 +131,23 @@ class SourceReader:
         return SourceSlice(
             path=row["path"], start_line=s, end_line=e, total_lines=total, content=text, token_count=tok,
             freshness=state, served_from=served, truncated=truncated, redacted=redacted,
-            content_hash=row["content_hash"], notes=notes,
+            content_hash=source_hash, index_hash=row["content_hash"], notes=notes,
         )
 
     def chunk_freshness(self, scope: ProjectScope, root: Path, paths: list[str]) -> dict[str, str]:
-        """Cheap per-file staleness for a set of indexed paths."""
+        """Per-file staleness for a set of indexed paths (reads and hashes each file once)."""
         out: dict[str, str] = {}
         for p in dict.fromkeys(paths):
             rows = scope.query(
                 "SELECT path, content_hash, mtime_ns, size FROM sources WHERE project_id = :project_id AND path = :p", {"p": p}
             )
-            out[p] = self.freshness(root, rows[0])[0] if rows else "missing"
+            if not rows:
+                out[p] = "missing"
+                continue
+            try:
+                out[p] = self.freshness(root, rows[0])[0]
+            except GatewayError:  # e.g. the path now resolves outside the project: it cannot be served
+                out[p] = "missing"
         return out
 
 
@@ -150,5 +155,6 @@ def describe_slice(sl: SourceSlice) -> dict[str, Any]:
     return {
         "path": sl.path, "start_line": sl.start_line, "end_line": sl.end_line, "total_lines": sl.total_lines,
         "freshness": sl.freshness, "served_from": sl.served_from, "truncated": sl.truncated,
-        "redacted_secrets": sl.redacted, "token_estimate": sl.token_count, "notes": sl.notes,
+        "redacted_secrets": sl.redacted, "token_estimate": sl.token_count, "index_hash": sl.index_hash,
+        "slice_hash": sha256_text(sl.content), "notes": sl.notes,
     }

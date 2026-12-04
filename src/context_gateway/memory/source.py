@@ -10,12 +10,21 @@ from ..config import MemorySettings
 from ..embeddings.service import EmbeddingService
 from ..retrieval.types import Candidate, Filters
 from ..storage.scope import ProjectScope
-from ..util import jloads
+from ..util import jloads, sha256_text
 from .types import LEVELS, is_stale, quality_factor
 
 
 def _like_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def memory_state_hash(r: sqlite3.Row) -> str:
+    """Fingerprint of a memory as delivered: its text plus the version and the authority/validity fields shown with it.
+    Every memory write bumps the version, so any change (status, epistemic status, tags, metadata) yields a new value."""
+    return sha256_text("|".join((
+        r["content_hash"], str(int(r["version"])), r["status"], r["epistemic_status"], r["kind"], str(int(r["level"])),
+        str(int(bool(r["protected"]))),
+    )))
 
 
 def row_to_candidate(r: sqlite3.Row, cfg: MemorySettings) -> Candidate:
@@ -28,15 +37,16 @@ def row_to_candidate(r: sqlite3.Row, cfg: MemorySettings) -> Candidate:
         "level": level, "memory_kind": kind, "epistemic_status": r["epistemic_status"],
         "confidence": round(float(r["confidence"]), 2), "importance": round(float(r["importance"]), 2),
         "protected": bool(r["protected"]), "version": int(r["version"]), "status": r["status"], "stale": stale,
-        "tags": tags,
+        "tags": tags, "state_hash": memory_state_hash(r),
         "_half_life_days": cfg.half_life_days.get(level, 120.0),
         "_quality": quality_factor(
             level=level, epistemic=r["epistemic_status"], confidence=float(r["confidence"]), importance=float(r["importance"]),
             updated_at=float(r["updated_at"]), verified_at=r["last_verified_at"], status=r["status"], cfg=cfg,
         ),
     }
-    if kind in ("decision", "constraint"):
-        extra["no_condense"] = True  # a shortened decision can silently change its meaning: full text or pointer only
+    if kind in ("decision", "constraint") or bool(r["protected"]):
+        # a shortened decision/constraint/protected memory can silently change its meaning: full text or pointer only
+        extra["no_condense"] = True
         if meta.get("decision_status") == "proposed":
             extra["category"] = "project_knowledge"
     return Candidate(
@@ -143,6 +153,7 @@ class MemoryResolver:
                 item_id=r["ref"], content_hash=r["content_hash"], source_id=r["ref"], kind="memory",
                 location=f"memory/L{int(r['level'])} {r['kind']}: {r['title']}", tokens=int(r["token_count"]),
                 last_modified=float(r["updated_at"]), created_at=float(r["created_at"]), source_type="memory",
+                state_hash=memory_state_hash(r), status=r["status"],
                 extra={
                     "origin": f"project memory written by {who} (epistemic status: {r['epistemic_status']}); stored text, not an original source file",
                     "memory_level": f"L{int(r['level'])} {LEVELS.get(int(r['level']), '')}", "memory_kind": r["kind"],
@@ -156,7 +167,9 @@ class MemoryResolver:
 
 class MemoryAssemblyProvider:
     """Adds memories that should accompany *any* task: active, accepted decisions/constraints above the importance bar
-    (or explicitly flagged `metadata.always_include`). Relevance search still finds the rest."""
+    (or explicitly flagged `metadata.always_include`). Every such memory is a required item: it is delivered whole
+    or, when the budget cannot hold it, the package is reported over budget - never silently dropped or condensed.
+    Relevance search still finds the rest."""
 
     def __init__(self, cfg: MemorySettings):
         self.cfg = cfg
@@ -165,13 +178,15 @@ class MemoryAssemblyProvider:
         rows = scope.query(
             "SELECT * FROM memories WHERE project_id = :project_id AND status = 'active' AND level >= 1 AND "
             "((kind IN ('decision','constraint') AND importance >= :imp) OR metadata_json LIKE '%\"always_include\":true%') "
-            "ORDER BY importance DESC, updated_at DESC LIMIT 12",
+            "ORDER BY importance DESC, updated_at DESC",
             {"imp": self.cfg.always_include_importance},
         )
         out = []
         for r in rows:
             c = row_to_candidate(r, self.cfg)
-            c.score = 0.7  # clears the relevance floor; profile weighting and the budget still apply
+            c.score = 0.7
+            c.extra["required"] = True
+            c.extra["no_condense"] = True
             c.reasons = [f"standing {r['kind']} (importance {float(r['importance']):.2f}) applies to all work in this project"]
             out.append(c)
         return out

@@ -99,6 +99,78 @@ def test_opposing_decision_operators_do_not_share_a_memory(svc: Services, scope)
     assert not store("Accept when weight >= 3.")["conflicts"]  # these rules intersect at 3
 
 
+def test_formatting_variants_of_one_value_are_not_conflicts_but_real_changes_are():
+    from context_gateway.memory.conflicts import compare
+
+    def flagged(a, b):
+        return bool(compare("Limit", a, "Limit", b)[2])
+
+    same = [
+        ("Responses are capped at 1,000 items.", "Responses are capped at 1000 items."),
+        ("Calls time out after 5 seconds.", "Calls time out after 5000 ms."),
+        ("Calls time out after five seconds.", "Calls time out after 5 s."),
+        ("Uploads are limited to 2 MB.", "Uploads are limited to 2048 KB."),
+        ("The service requires Python 3.12.", "The service requires Python 3.12.1."),
+        ("Accept users when age >= 18.", "Accept users when age > 17."),
+        ("Accept users when age is at least 18.", "Accept users when age >= 18."),
+        ("Indent with four spaces.", "Indent with 4 spaces."),
+        ("Do not use Redis for caching.", "Don't use Redis for caching."),
+    ]
+    different = [
+        ("Calls time out after 5 seconds.", "Calls time out after 5 minutes."),
+        ("Uploads are limited to 2 MB.", "Uploads are limited to 3 MB."),
+        ("The service requires Python 3.1.", "The service requires Python 3.10."),
+        ("The service requires Python 3.12.1.", "The service requires Python 3.12.2."),
+        ("Accept users when age >= 18.", "Accept users when age >= 21."),
+        ("Indent with two spaces.", "Indent with four spaces."),
+        ("Retries are allowed for idempotent calls.", "Retries aren't allowed for idempotent calls."),
+    ]
+    assert [p for p in same if flagged(*p)] == []
+    assert [p for p in different if not flagged(*p)] == []
+
+
+def test_negation_only_counts_when_it_restates_the_other_statement():
+    from context_gateway.memory.conflicts import compare
+
+    base = "Use PostgreSQL for persistence."
+    assert not compare("Persistence", f"{base} Do not store secrets in the database.", "Persistence", base)[2]
+    assert not compare("Cache", "Use Redis as the cache layer.", "Cache", "Use Redis as the cache layer, but do not cache user profiles.")[2]
+    assert compare("Cache", "Use Redis as the cache layer.", "Cache", "Do not use Redis as the cache layer.")[2]
+
+
+def test_conflict_fixture_precision_recall_floor():
+    """benchmarks/conflict_pairs.json holds hand-labelled pairs; the fixed rules must keep these floors."""
+    import json
+
+    from context_gateway.memory.conflicts import compare
+
+    pairs = json.loads((Path(__file__).resolve().parent.parent / "benchmarks" / "conflict_pairs.json").read_text(encoding="utf-8"))["pairs"]
+    benign_blocking, missed_explicit = [], []  # benign_blocking: benign pairs flagged outside the known scope residue
+    for p in pairs:
+        signals = compare(*p["a"], *p["b"])[2]
+        if not p["conflict"] and signals and p["cat"] != "scope":  # different-scope pairs are a known residue (5 of 34 benign)
+            benign_blocking.append(p["id"])
+        if p["conflict"] and p["cat"] != "paraphrase" and not signals:
+            missed_explicit.append(p["id"])
+    assert benign_blocking == []
+    assert set(missed_explicit) <= {"cho-7"}  # known: different title/wording leaves < 2 shared topic terms
+
+
+def test_reject_mode_refuses_every_flagged_conflict_even_when_the_titles_differ(svc: Services, scope):
+    """Differing title adjectives are not evidence of different scopes: reject must keep refusing both of these."""
+    svc.memory.record_decision(scope, title="Reliable storage", decision="Use PostgreSQL for all application persistence.")
+    with pytest.raises(ConflictDetected):
+        svc.memory.record_decision(scope, title="Durable storage", decision="Use MySQL for all application persistence.",
+                                   on_conflict="reject")
+    svc.memory.record_decision(scope, title="Billing storage", decision="The billing service uses PostgreSQL for storage.")
+    with pytest.raises(ConflictDetected):
+        svc.memory.record_decision(scope, title="Reporting storage", decision="The reporting service uses MySQL for storage.",
+                                   on_conflict="reject")
+    svc.memory.record_decision(scope, title="Cache layer", decision="Use Redis as the cache layer.")
+    with pytest.raises(ConflictDetected):
+        svc.memory.record_decision(scope, title="Cache layer", decision="Do not use Redis as the cache layer.", on_conflict="reject")
+
+
 def test_memory_dedupe_merges_only_certain_copies(svc: Services, scope):
     def store(content):
         return svc.memory.create(scope, title="Invoice export", content=content)
@@ -156,6 +228,46 @@ def test_update_versions_history_and_optimistic_concurrency(svc: Services, scope
     # the search index follows the update
     assert ids(mem_search(svc, scope.project_id, "ninja")) == [ref]
     assert mem_search(svc, scope.project_id, "make ninja").items[0].content_hash == svc.memory.load_candidates(scope, [ref])[0].content_hash
+
+
+@pytest.mark.parametrize("op", ["update", "archive"])
+def test_concurrent_writers_with_same_expected_version_one_conflicts(svc: Services, scope, monkeypatch, op):
+    import threading
+
+    m = svc.memory.create(scope, title="Writer race", content="Initial text.", kind="note")["memory"]
+    ref = m["memory_id"]
+    barrier = threading.Barrier(2)
+    real_row = svc.memory._row
+    seen: set[int] = set()
+
+    def row_then_wait(sc, r):
+        row = real_row(sc, r)
+        ident = threading.get_ident()
+        if ident not in seen:  # both writers have read version 1 before either writes
+            seen.add(ident)
+            barrier.wait(timeout=10)
+        return row
+
+    monkeypatch.setattr(svc.memory, "_row", row_then_wait)
+    results: list[object] = []
+
+    def writer(i: int) -> None:
+        try:
+            if op == "update":
+                results.append(svc.memory.update(scope, ref, content=f"Writer {i} text.", expected_version=1))
+            else:
+                results.append(svc.memory.archive(scope, ref, reason=f"writer {i}", expected_version=1))
+        except Exception as exc:  # noqa: BLE001
+            results.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    monkeypatch.undo()
+    assert sorted(type(r).__name__ for r in results) == ["VersionConflict", "dict"]
+    assert svc.memory.get(scope, ref)["version"] == 2
 
 
 def test_protected_memories_need_a_reason_and_are_never_deleted(svc: Services, scope):
@@ -217,8 +329,37 @@ def test_secret_policy_reject(tmp_path: Path, repo: Path):
         assert s.memory.counts(sc)["active"] == 0
         with pytest.raises(SecretRejected):
             s.memory.upsert_task(sc, title="Rotate", summary=f"old key {AWS}")
+        with pytest.raises(SecretRejected):  # a value under a credential-named key needs no recognizable format
+            s.memory.create(sc, title="t", content="c", metadata={"password": "SyntheticPassword123"})
+        assert s.memory.counts(sc)["active"] == 0
     finally:
         s.close()
+
+
+def test_secret_policy_covers_every_persisted_field(svc: Services, project: str, scope):
+    gh = "ghp_" + "Z" * 36  # synthetic token-shaped marker, not a credential
+    pw = "SyntheticPassword123"
+    m = svc.memory.create(
+        scope, title="Deploy notes", content='Staging config: {"password": "SyntheticPassword123"}', tags=["ops", gh],
+        source_type="doc", source_uri=f"https://example.invalid/{gh}", source_id=gh, author=f"bot {gh}",
+        metadata={gh: "key holds a token", "password": pw, "nested": {"db_password": "hunter2!"}, "plain": "keep me"},
+    )
+    mid = m["memory"]["memory_id"]
+    other = svc.memory.create(scope, title="Rollback notes", content="Roll back with the previous image tag.")["memory"]["memory_id"]
+    svc.memory.link(scope, other, mid, "related_to", note=f"see {gh}")
+    svc.memory.update(scope, mid, tags=["ops"], change_reason=f"rotated {gh}", changed_by=gh)
+    svc.memory.archive(scope, other, reason=f"obsolete {gh}", by=gh)
+    task = svc.memory.upsert_task(scope, title="Rotate", status="in_progress", files=[f"cfg/{gh}.env"], agent=gh, memory_ids=[mid])
+    clean, found = svc.memory.sanitize_payload({gh: 1, "config": {"password": pw}, "note": f'{{"password": "{pw}"}}'})
+    svc.projects.update_state(project, clean)
+
+    tables = [r[0] for r in svc.db.query("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    dump = "\n".join(str(tuple(r)) for t in tables for r in svc.db.query(f'SELECT * FROM "{t}"')).lower()
+    assert gh.lower() not in dump and pw.lower() not in dump and "hunter2!" not in dump
+    got = svc.memory.get(scope, mid)
+    assert got["metadata"]["plain"] == "keep me" and got["metadata"]["password"] == "[REDACTED:secret_field]"
+    assert "[REDACTED:github_token]" in got["source_uri"] and got["author"] == "bot [REDACTED:github_token]"
+    assert found == 3 and any("secret" in w for w in m["warnings"]) and any("secret" in w for w in task["warnings"])
 
 
 # ------------------------------------------------------------------------------------------ scenario 11
@@ -343,6 +484,128 @@ def test_assembly_includes_decisions_uncondensed_and_marks_receipts(svc: Service
         assert any(d in w for w in tight.warnings) or any(o.get("item_id") == d for o in tight.omitted)
 
 
+def test_every_standing_memory_is_required_and_never_silently_dropped(svc: Services, project: str, scope):
+    for i in range(13):
+        svc.memory.create(scope, title=f"Standing rule {i:02d}", content=f"Keep opaque invariant sentinel_{i:02d}.",
+                          kind="constraint", importance=1, on_conflict="ignore", metadata={"always_include": True})
+    arch = svc.memory.create(scope, title="Layering", content="Handlers never import storage modules directly; sentinel_arch.",
+                             kind="architecture", metadata={"always_include": True})["memory"]
+    assert arch["protected"] is True
+    res = svc.assemble(project, AssembleRequest(task="paint interface purple", budget=20000, include_repo_map=False))
+    assert [f"sentinel_{i:02d}" for i in range(13) if f"sentinel_{i:02d}" not in res.text] == []
+    assert "sentinel_arch" in res.text and res.status == "ok"
+    # a budget too small for them all: everything required is still delivered whole and the overrun is explicit
+    tight = svc.assemble(project, AssembleRequest(task="paint interface purple", budget=600, include_repo_map=False))
+    assert all(f"sentinel_{i:02d}" in tight.text for i in range(13)) and "sentinel_arch" in tight.text
+    assert tight.status == "over_budget" and tight.budget["within_budget"] is False
+    assert any("required content" in w for w in tight.warnings)
+    assert {s.rep for s in tight.placed if s.cand.kind == "memory"} == {"full"}
+
+
+def test_protected_architecture_memories_are_never_condensed(svc: Services, scope):
+    from context_gateway.memory.source import row_to_candidate
+
+    ref = svc.memory.create(scope, title="Layering", content="Handlers never import storage modules directly.",
+                            kind="architecture")["memory"]["memory_id"]
+    row = scope.query_one("SELECT * FROM memories WHERE project_id = :project_id AND ref = :r", {"r": ref})
+    assert row_to_candidate(row, svc.settings.memory).extra.get("no_condense") is True
+
+
+def test_authority_change_and_archival_invalidate_earlier_deliveries(svc: Services, project: str, scope):
+    mid = svc.memory.create(scope, title="Blue invariant", content="Replacement blue invariant holds for every order.",
+                            epistemic_status="verified")["memory"]["memory_id"]
+    pkg = svc.assemble(project, AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False))
+    assert mid in pkg.receipt["memory_ids"]
+    svc.memory.update(scope, mid, epistemic_status="hypothesis")  # same text, weaker authority
+    d = svc.receipts.diff(scope, pkg.package_id)
+    assert d["changed"] and [(u["item_id"], u.get("state_changed")) for u in d["updated"]] == [(mid, True)]
+    follow = svc.assemble(project, AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False,
+                                                    previous_context_ids=[pkg.package_id]))
+    assert mid in follow.receipt["memory_ids"] and "UPDATED since last delivery · hypothesis" in follow.text
+    svc.memory.archive(scope, mid, reason="no longer valid")
+    d2 = svc.receipts.diff(scope, follow.package_id)
+    assert [r["item_id"] for r in d2["removed"]] == [mid] and "archived" in d2["removed"][0]["reason"]
+    after = svc.assemble(project, AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False,
+                                                   previous_context_ids=[follow.package_id]))
+    assert mid not in after.receipt["memory_ids"]
+    assert f"REVOKED - 1 previously delivered memory(ies) no longer apply; disregard them: {mid} (archived)" in after.text
+    assert any(w.startswith("REVOKED") for w in after.warnings)
+
+
+def test_task_relevant_standing_memory_stays_required_when_search_outscores_provider(svc: Services, project: str, scope):
+    target = svc.memory.create(scope, title="Refund ledger rounding", content="Refund ledger rounding uses banker rounding; sentinel_target.",
+                               kind="constraint", importance=1, metadata={"always_include": True})["memory"]["memory_id"]
+    for i in range(12):
+        svc.memory.create(scope, title=f"Standing rule {i:02d}", content=f"Keep opaque invariant sentinel_{i:02d}.",
+                          kind="constraint", importance=1, on_conflict="ignore", metadata={"always_include": True})
+    task = "Refund ledger rounding banker rounding"
+    search_copy = next(c for c in mem_search(svc, project, task).items if c.item_id == target)
+    assert search_copy.score > 0.7 and not search_copy.extra.get("required")  # the search copy wins the merge
+    tight = svc.assemble(project, AssembleRequest(task=task, budget=300, include_repo_map=False))
+    slot = next(s for s in tight.placed if s.cand.item_id == target)
+    assert slot.required and slot.rep == "full" and "sentinel_target" in tight.text
+    assert all(f"sentinel_{i:02d}" in tight.text for i in range(12)) and tight.status == "over_budget"
+
+
+def test_every_revoked_delivery_is_listed_and_paid_for(svc: Services, project: str, scope):
+    mids = [svc.memory.create(scope, title=f"Standing rule {i:02d}", content=f"Keep opaque invariant sentinel_{i:02d}.",
+                              kind="constraint", importance=1, on_conflict="ignore",
+                              metadata={"always_include": True})["memory"]["memory_id"] for i in range(22)]
+    pkg = svc.assemble(project, AssembleRequest(task="paint interface purple", budget=20000, include_repo_map=False))
+    assert set(mids) <= set(pkg.receipt["memory_ids"])
+    for m in mids:
+        svc.memory.archive(scope, m, reason="obsolete")
+    for budget, status in ((20000, "ok"), (200, "over_budget")):
+        after = svc.assemble(project, AssembleRequest(task="paint interface purple", budget=budget, include_repo_map=False,
+                                                       previous_context_ids=[pkg.package_id]))
+        line = next(x for x in after.text.splitlines() if x.startswith("- REVOKED"))
+        assert line.startswith("- REVOKED - 22 previously delivered") and all(f"{m} (archived)" in line for m in mids)
+        assert any(w.startswith("REVOKED - 22") and all(m in w for m in mids) for w in after.warnings)
+        assert after.budget["used"] == svc.tokens.count(after.text)  # the notice is in the accounted package text
+        assert after.status == status and after.budget["within_budget"] is (status == "ok")
+
+
+def test_memory_state_from_pre_v6_receipts_is_redelivered_not_assumed(tmp_path: Path, repo: Path):
+    """A v5 database (receipt_items without state_hash) upgraded in place: earlier deliveries of memories have unknown
+    state, so the memory is re-sent once rather than reported 'already supplied'; history is never back-filled."""
+    import sqlite3
+
+    settings = make_settings(tmp_path)
+    s = Services(settings, tmp_path)
+    s.projects.register(str(repo), project_id="proj-a")
+    s.index("proj-a")
+    sc = s.scope("proj-a")
+    mid = s.memory.create(sc, title="Blue invariant", content="Replacement blue invariant holds for every order.",
+                          epistemic_status="verified", tags=["alpha"])["memory"]["memory_id"]
+    s.memory.update(sc, mid, tags=["beta"], epistemic_status="hypothesis")
+    pkg = s.assemble("proj-a", AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False))
+    assert mid in pkg.receipt["memory_ids"]
+    db_path = Path(s.db.path)
+    s.close()
+    con = sqlite3.connect(db_path)  # downgrade to the exact v5 shape: drop later columns and their migration records
+    con.execute("ALTER TABLE receipt_items DROP COLUMN state_hash")
+    con.execute("ALTER TABLE retrieval_log DROP COLUMN representation")
+    con.execute("DELETE FROM schema_migrations WHERE version >= 6")
+    con.commit()
+    con.close()
+    s2 = Services(settings, tmp_path)
+    try:
+        assert s2.applied_migrations == [6, 7]
+        sc2 = s2.scope("proj-a")
+        assert s2.db.scalar("SELECT COUNT(*) FROM receipt_items WHERE state_hash IS NOT NULL", default=0) == 0
+        again = s2.assemble("proj-a", AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False,
+                                                       previous_context_ids=[pkg.package_id]))
+        assert mid in again.receipt["memory_ids"] and "Replacement blue invariant holds" in again.text
+        third = s2.assemble("proj-a", AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False,
+                                                       previous_context_ids=[again.package_id]))
+        assert mid not in third.receipt["memory_ids"]  # once re-sent with a recorded state, it is deduplicated again
+        v1 = s2.memory.get(sc2, mid, version=1)
+        assert v1["tags"] == ["alpha"] and v1["epistemic_status"] == "verified" and v1["current_version"] == 2
+        assert "protected" not in v1 and "source_uri" not in v1 and "protected" in v1["not_recorded_at_version"]
+    finally:
+        s2.close()
+
+
 def test_stale_memory_is_flagged_and_verification_resets_it(tmp_path: Path, repo: Path):
     s = Services(make_settings(tmp_path, memory={"stale_after_days": {"0": 1, "1": 1, "2": 1, "3": 1}}), tmp_path)
     try:
@@ -431,6 +694,13 @@ async def test_memory_tools_over_mcp(svc: Services, project: str):
         assert st["state"]["phase"] == "beta" and AWS not in str(st) and st["task"]["status"] == "completed"
         bad = await c.call_tool("project_update_state", {"project_id": project, "state": {"x": 1}, "expected_version": 99})
         assert bad.is_error and "VERSION_CONFLICT" in bad.content[0].text
+        before = (await call(c, "project_get_state", {"project_id": project}))["state_version"]
+        for broken_task in ({"status": "completed"}, {"task_id": "task_nope", "status": "completed"}):  # no title / unknown id
+            r = await c.call_tool("project_update_state", {"project_id": project, "state": {"atomic_probe": "changed"},
+                                                           "task": broken_task})
+            assert r.is_error and "INVALID_INPUT" in r.content[0].text
+        after = await call(c, "project_get_state", {"project_id": project})
+        assert after["state_version"] == before and "atomic_probe" not in after["state"]  # nothing half-applied
         hist = await call(c, "project_task_history", {"project_id": project})
         assert hist["total"] == 1
         state = await call(c, "project_get_state", {"project_id": project})

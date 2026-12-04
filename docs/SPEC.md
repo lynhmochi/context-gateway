@@ -1,4 +1,7 @@
-# Context Gateway MCP — Requirements (condensed verbatim from the user's request; all requirements retained)
+# Context Gateway MCP — Requirements (condensed from the user's request)
+
+> The original request is authoritative. This condensation omits its closing section (U13: the seven deliverables
+> requested in the first response), so it does not retain every requirement.
 
 Build a production-quality **Context Gateway MCP Server**: a token-aware context management and retrieval layer between AI agents and their information sources. NOT a simple document-search server. Model-agnostic; usable by GitHub Copilot and any MCP client. Runs locally, no cloud required; external APIs optional.
 

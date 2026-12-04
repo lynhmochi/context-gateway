@@ -61,16 +61,19 @@ class Services:
         self.retrieval = RetrievalEngine(settings, self.embeddings)
         self.reader = SourceReader(settings, self.tokens, self.secrets, self.guard)
         self.lsp: LspAdapter = lsp or make_lsp_adapter(
-            settings.code.lsp, work_dir=self.data_dir / "lsp", timeout_s=settings.code.lsp_timeout_s
+            settings.code.lsp, work_dir=self.data_dir / "lsp", timeout_s=settings.code.lsp_timeout_s,
+            idle_s=settings.code.lsp_idle_s,
         )
         self.intel = CodeIntel(settings, self.tokens, self.reader, lsp=self.lsp)
-        self.receipts = ReceiptStore()
+        self.receipts = ReceiptStore(settings, self.secrets)
         self.assembly = AssemblyEngine(settings, self.retrieval, self.tokens, self.receipts, self.intel)
         self.memory = MemoryEngine(settings, self.tokens, self.secrets, self.embeddings)
         self.retrieval.add_source(MemorySource(settings.memory, self.embeddings))
         self.receipts.add_resolver(MemoryResolver(settings.memory))
         self.assembly.add_provider(MemoryAssemblyProvider(settings.memory))
         self.assembly.memory = self.memory
+        self.assembly.source_check = lambda scope, paths: self.reader.chunk_freshness(
+            scope, self.projects.root_of(scope.project_id), paths)
         self.usage = UsageRecorder(settings, self.db, self.tokens, self.projects.scope)
         self.usage.prune()
         self.watchers = WatcherManager(self)
@@ -183,4 +186,7 @@ class Services:
 
     def close(self) -> None:
         self.watchers.stop_all()
-        self.db.close()
+        try:
+            self.lsp.close()
+        finally:
+            self.db.close()

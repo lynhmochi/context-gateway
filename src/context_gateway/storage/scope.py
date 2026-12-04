@@ -1,8 +1,10 @@
 """The single enforcement point for project isolation.
 
-Every repository/engine receives a ProjectScope, never a raw Database. All SQL executed through a scope must
-reference the `:project_id` named parameter and the value is always injected from the scope itself, so a caller
-cannot read or write another project's rows by construction (scenario 14).
+Project-data engines receive a ProjectScope, not a raw Database (the project registry, migrations and doctor use the
+Database directly). All SQL executed through a scope must reference the `:project_id` named parameter and the value is
+always injected from the scope itself, so a caller cannot choose another project's id. This is a syntactic check, not
+a proof that the statement filters correctly (`:project_id IS NOT NULL` would pass); isolation of the public routes is
+evidenced by the two-project tests (scenario 14).
 """
 
 from __future__ import annotations

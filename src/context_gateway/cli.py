@@ -259,7 +259,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             changed_only=args.changed, modified_after=args.since,
         )
         resp = svc.search(pid, args.query, limit=args.limit, filters=filters, mode=args.mode, via="cli_search")
-        out = search_response(svc, pid, args.query, resp, args.stage, None, warns).model_dump()
+        out = search_response(svc, pid, args.query, resp, args.stage, None, warns, tool="cli_search").model_dump()
     finally:
         svc.close()
     lines = [f"{out['count']} result(s) for {args.query!r} [mode={out['mode']}, confidence={out['confidence']}, "

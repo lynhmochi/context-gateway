@@ -9,7 +9,7 @@ from mcp import Client
 
 from context_gateway.assembly.engine import AssembleRequest
 from context_gateway.assembly.profiles import profile_names, resolve_profile
-from context_gateway.errors import InvalidInput, NotFound
+from context_gateway.errors import InvalidInput, NotFound, SecretRejected
 from context_gateway.server.app import build_server
 from context_gateway.services import Services
 
@@ -65,6 +65,26 @@ def test_scenario_08_assemble_task_specific_context(svc: Services, project: str)
     assert res.receipt["item_ids"] and res.receipt["token_estimates"]["_package_total"] == res.budget["used"]
 
 
+def test_assembly_verifies_sources_and_omits_changed_files(svc: Services, project: str, repo: Path):
+    import os
+
+    req = AssembleRequest(task="calculate invoice total", budget=4000, include_repo_map=False)
+    assert any(s.cand.path == "app/billing.py" for s in svc.assemble(project, req).placed)
+    p = repo / "app" / "billing.py"
+    st, old = p.stat(), p.read_bytes()
+    p.write_bytes(old.replace(b"total", b"tota1", 1))  # same size, restored mtime: only a content hash notices
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    res = svc.assemble(project, req)
+    assert not any(s.cand.path == "app/billing.py" for s in res.placed)
+    stale = [o for o in res.omitted if o["reason"] == "source_changed"]
+    assert stale and all(o["location"].startswith("app/billing.py") for o in stale)
+    assert any("source_changed" in w and "app/billing.py" in w for w in res.warnings)
+    svc.settings.assembly.verify_sources = False  # opting out serves the index copy, and says so
+    off = svc.assemble(project, req)
+    assert any(s.cand.path == "app/billing.py" for s in off.placed)
+    assert any("not re-verified" in n for n in off.notes)
+
+
 def test_profiles_change_allocation_and_ranking(svc: Services, project: str):
     assert {"general", "coding", "debugging", "architecture", "testing", "documentation", "research"} <= set(profile_names(svc.settings))
     coding = resolve_profile("coding", svc.settings)
@@ -84,6 +104,42 @@ def test_profiles_change_allocation_and_ranking(svc: Services, project: str):
         assemble(svc, project, profile="no-such-profile")
 
 
+def test_category_max_is_a_hard_ceiling_while_allocations_stay_soft(svc: Services, repo: Path):
+    for i in range(12):  # the audit's fixture: twelve similar code files compete for one category
+        (repo / f"part{i:02d}.py").write_text(f"def invoice_part_{i}(entries):\n" + "\n".join(
+            f"    amount_{j} = entries[{j}] + {i * 13 + j}" for j in range(40)) + f"\n    return amount_{i}\n",
+            encoding="utf-8", newline="\n")
+    big = "caps"
+    svc.projects.register(str(repo), project_id=big)
+    svc.index(big)
+    task = "invoice amount entries"
+    soft = assemble(svc, big, task, budget=4000, include_repo_map=False).budget
+    code = soft["categories"]["code"]
+    assert code["used"] > code["allocated"] and soft["within_budget"]  # unused targets roll over to the best items
+    assert "max" not in code
+
+    svc.settings.tokens.category_max = {"code": 600}
+    res = assemble(svc, big, task, budget=4000, include_repo_map=False)
+    code = res.budget["categories"]["code"]
+    assert code["max"] == 600 and 0 < code["used"] <= 600 and "over_max_by" not in code
+    capped = [o for o in res.omitted if o["reason"] == "category_max"]
+    assert capped and all(o["category"] == "code" for o in capped)
+    assert sum(s.current_cost for s in res.placed if s.category == "code") <= 600
+
+    scope = svc.scope(big)
+    mid = svc.memory.create(scope, title="Invoice rounding", kind="decision", metadata={"always_include": True},
+                            content="Invoice tax amounts are rounded half-even to 2 decimals per line.")["memory"]["memory_id"]
+    svc.settings.tokens.category_max = {"constraints": 5}
+    res = assemble(svc, big, task, budget=4000, include_repo_map=False)
+    assert mid in res.receipt["memory_ids"]  # required content overrides the maximum, and says so
+    cons = res.budget["categories"]["constraints"]
+    assert cons["over_max_by"] == cons["used"] - 5 > 0
+    assert any("exceeds its configured maximum" in w for w in res.warnings)
+    from context_gateway.config import TokenSettings
+    with pytest.raises(ValueError, match="unknown category"):
+        TokenSettings(category_max={"headroom": 10})
+
+
 def test_architecture_profile_adds_generated_repo_map(svc: Services, project: str):
     arch = assemble(svc, project, "explain the architecture of this application", profile="architecture")
     assert "repomap" in placed_ids(arch) and "GENERATED" in arch.text
@@ -101,6 +157,39 @@ def test_empty_index_returns_task_only_package(svc: Services, tmp_path: Path):
     res = assemble(svc, "empty", "do something entirely unrelated to anything here")
     assert res.status == "empty" and not res.placed and "## TASK OBJECTIVE" in res.text
     assert res.notes
+
+
+@pytest.mark.parametrize("policy", ["redact", "reject", "allow"])
+def test_receipt_secret_policy_covers_task_query_and_explanation(svc: Services, project: str, policy: str):
+    svc.settings.security.memory_secret_policy = policy
+    token = "ghp_" + "Z" * 36  # synthetic, never a credential
+    password = "SyntheticReceiptPassword123"
+    task = f"{TASK} {token} password={password}"
+    scope = svc.scope(project)
+    req = AssembleRequest(task=task, role=f"reviewer {token}", previous_context_ids=[token])
+
+    if policy == "reject":
+        with pytest.raises(SecretRejected):
+            svc.assemble(project, req)
+        for table in ("context_receipts", "receipt_items", "retrieval_log"):
+            assert svc.db.scalar(f"SELECT COUNT(*) FROM {table}") == 0
+        return
+
+    result = svc.assemble(project, req)
+    stored = svc.receipts.get(scope, result.package_id)
+    queries = svc.db.query("SELECT query FROM retrieval_log WHERE tool = 'context_assemble'")
+    assert queries and req.task == task and req.previous_context_ids == [token]
+    if policy == "allow":
+        assert stored["task"] == task and token in stored["explain_json"]
+        assert all(token in r["query"] for r in queries)
+        assert any("stored as-is" in w for w in result.warnings)
+    else:
+        tables = [r[0] for r in svc.db.query("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        dump = "\n".join(str(tuple(r)) for t in tables for r in svc.db.query(f'SELECT * FROM "{t}"'))
+        assert token not in dump and password not in dump
+        assert "[REDACTED:github_token]" in stored["task"]
+        assert "[REDACTED:generic_secret]" in stored["explain_json"]
+        assert any("redacted before storing" in w for w in result.warnings)
 
 
 def test_input_validation(svc: Services, project: str):
@@ -330,11 +419,13 @@ def test_only_certain_copies_collapse(svc: Services, repo: Path):
     svc.index("dups")
     res = assemble(svc, "dups", "sqlite connection pool get_connection close_all")
     pools = [s for s in res.placed if "get_connection" in s.cand.content and "_POOL" in s.cand.content]
-    assert len([s for s in pools if s.cand.path != "app/db_case.py"]) == 1
+    # byte copies collapse; reformatted code is kept because its line numbers and spelling are observable
+    assert len([s for s in pools if s.cand.path in ("app/db.py", "app/db_copy.py")]) == 1
+    assert any(s.cand.path == "app/db_spaced.py" for s in pools)
     case = next(s for s in pools if s.cand.path == "app/db_case.py")
     assert case.similar_to and "APP.db" in " ".join(case.similar_to["differs_in"])
-    assert {"exact_duplicate", "near_duplicate"} <= set(res.dedup["by_reason"])
-    assert set(res.dedup["by_reason"]) <= {"exact_duplicate", "normalized_duplicate", "near_duplicate", "per_source_limit", "already_supplied"}
+    assert "exact_duplicate" in res.dedup["by_reason"]
+    assert set(res.dedup["by_reason"]) <= {"exact_duplicate", "normalized_duplicate", "per_source_limit", "already_supplied"}
 
 
 async def test_context_deduplicate_keeps_similar_but_different(svc: Services, project: str):
@@ -407,10 +498,8 @@ async def test_deduplicate_keeps_case_indentation_and_literal_whitespace(svc: Se
     async with Client(build_server(svc)) as c:
         out = (await c.call_tool("context_deduplicate", {"project_id": project, "items": items,
                                                          "near_duplicate_threshold": 0.9})).structured_content
-    assert {(d["id"], d["kind"], d["duplicate_of"]) for d in out["duplicates"]} == {
-        ("reformatted", "near_duplicate", "base"), ("crlf", "normalized_duplicate", "base")}
-    assert [u["id"] for u in out["unique"]] == ["base", "case", "literal_ws", "literal_padding", "indent", "fstring",
-                                                 "fstring_spaced", "reformatted_untyped"]
+    assert not out["duplicates"]  # code is dropped only as exact bytes; a CRLF copy of Python code is not the same file
+    assert [u["id"] for u in out["unique"]] == list(texts)
     flagged = {s["id"]: s["differs_in"] for s in out["similar_but_different"]}
     assert '"usd"' in flagged["case"][1] and "Total: (net)" in flagged["literal_ws"][1]
     assert any("deprecated" in w for w in out["warnings"])
@@ -531,3 +620,9 @@ async def test_assembly_and_token_tools_over_mcp(svc: Services, project: str, re
         tight = await c.call_tool("token_budget_check", {"project_id": project, "token_budget": 200, "texts": [{"text": "word " * 800}]})
         t = tight.structured_content
         assert t["fits"] is False and t["remaining"] < 0 and t["suggestions"]
+        svc.settings.tokens.category_max = {"constraints": 1}
+        capped = (await c.call_tool("token_budget_check", {"project_id": project, "token_budget": 5000, "texts": [{"text": "short note", "category": "constraints"}]})).structured_content
+        assert capped["categories"]["constraints"]["max"] == 1 and capped["categories"]["constraints"]["over_max_by"] > 0
+        assert capped["fits"] is False and capped["remaining"] > 0
+        assert any("hard maximum" in s for s in capped["suggestions"]) and "max" not in capped["categories"]["code"]
+        svc.settings.tokens.category_max = {}

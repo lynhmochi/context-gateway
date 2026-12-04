@@ -42,10 +42,10 @@ MCP client (coordinator)
 | Project Memory | `memory/` | L0 working, L1 project, L2 historical, L3 raw sources (the indexed files themselves); versions, links, conflicts, tasks |
 | Semantic Search | `embeddings/` | `EmbeddingProvider` interface; default `HashingEmbedder`; exact cosine via Python or optional `sqlite-vec` |
 | Lexical Search | `retrieval/lexical.py`, `storage/migrations.py` | FTS5 `porter unicode61` with an extra identifier-split `terms` column |
-| Code Intelligence | `code/` | Python `ast`, optional tree-sitter JS/JSX/TS/TSX, regex fallback, lexical references or optional local pylsp (Python, position-based), import graph, git diff awareness |
+| Code Intelligence | `code/` | Python `ast`, optional tree-sitter JS/JSX/TS/TSX, comment/string-masked regex symbols for other languages, lexical references with Python (`pyrefs`) and JS/TS (`jsrefs`) syntax analysis or optional warm local pylsp (Python), import graph, git diff awareness |
 | Context Assembly | `assembly/engine.py`, `assembly/profiles.py`, `assembly/render.py` | The core: gather → filter → allocate → place → verify on the rendered text |
-| Token Budget Manager | `tokens/counter.py` + budget logic in `assembly/engine.py` | per-category allocation with rollover, 10 % headroom, `over_budget` status instead of silent truncation |
-| Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact copies, copies differing only in line endings or outer whitespace, Python token-identical code, and previously delivered hashes; case, indentation and literal whitespace are significant, and similarity alone never discards anything |
+| Token Budget Manager | `tokens/counter.py` + budget logic in `assembly/engine.py` | per-category soft allocation with rollover, optional hard per-category maximums (`tokens.category_max`), 10 % headroom, `over_budget` status instead of silent truncation |
+| Deduplication | `assembly/dedup.py`, `assembly/receipts.py` | exact copies, prose copies differing only in line endings or outer whitespace, and previously delivered hashes; code and config are dropped only as exact bytes; case, indentation and literal whitespace are significant, and similarity alone never discards anything |
 | Provenance | chunk/memory rows + `context_receipts`, `receipt_items`, `retrieval_log` | source type, path/URI, content hash, timestamps, epistemic status, retrieval history |
 | Usage Analytics | `analytics/usage.py` | `usage_events` recorder; ESTIMATED savings; CLI `stats` / `usage`, tool `token_usage_report` |
 
@@ -61,7 +61,7 @@ src/context_gateway/
   embeddings/  base.py hashing.py providers.py service.py vectors.py
   assembly/    engine.py profiles.py dedup.py receipts.py render.py
   memory/      engine.py conflicts.py source.py types.py
-  code/        symbols.py tree_symbols.py deps.py git.py intel.py lsp.py pylsp_runner.py source.py
+  code/        symbols.py lexmask.py jvm_members.py tree_symbols.py pyrefs.py jsrefs.py deps.py git.py intel.py lsp.py pylsp_runner.py source.py
   security/    paths.py secrets.py untrusted.py
   storage/     db.py migrations.py scope.py backup.py
   tokens/      counter.py
@@ -77,10 +77,12 @@ classes; engines receive their collaborators through the constructor. Tools and 
 One SQLite database per workspace (`<workspace>/.context-gateway/gateway.db`, WAL, `busy_timeout`, foreign keys on).
 Many projects live in the same file; **every row carries `project_id`**.
 
-* **Single enforcement point.** All project-scoped SQL goes through `storage/scope.py::ProjectScope`. The SQL text
-  must reference `:project_id` and the caller cannot supply that parameter, so a query that forgets the filter is
-  rejected rather than leaking. Cross-project reads need an explicit directional grant (`project grant`, CLI-only).
-* **Migrations** (`storage/migrations.py`, versions 1–5, `schema_migrations`): `projects`, `project_grants`,
+* **Single enforcement point.** Project-data SQL goes through `storage/scope.py::ProjectScope` (the project registry,
+  migrations and `doctor` use the database directly). The SQL text must reference `:project_id` and the caller cannot
+  supply that parameter, so a query that omits the placeholder is rejected. The check is syntactic: it cannot prove
+  that a statement filters correctly (`:project_id IS NOT NULL` would pass), so isolation of the public routes rests on
+  that convention plus the two-project tests. Cross-project reads need an explicit directional grant (`project grant`, CLI-only).
+* **Migrations** (`storage/migrations.py`, versions 1–7, `schema_migrations`): `projects`, `project_grants`,
   `sources`, `chunks`, `chunks_fts`, `symbols`, `deps`, `index_runs`, `vectors`, `embedding_cache`,
   `context_receipts`, `receipt_items`, `retrieval_log`, `memories`, `memory_versions`, `memory_links`,
   `memory_conflicts`, `memories_fts`, `tasks`, `usage_events`. A copy of the database is made before a migration is
@@ -103,7 +105,8 @@ Many projects live in the same file; **every row carries `project_id`**.
 
 ### Indexing
 `scanner` (gitignore + config exclusions + generated/dependency dirs + sensitive-file patterns + path/junction
-containment) → `indexer` (hash/mtime skip; per-file transaction) → `chunker` (symbol-aware, ≤ 2400 chars) + `code/symbols`
+containment) → `indexer` (size/mtime pre-check, then a content hash before a file counts as unchanged; the file is
+re-opened without following links; per-file transaction) → `chunker` (symbol-aware, ≤ 2400 chars) + `code/symbols`
 + `code/deps` → secrets redacted → FTS rows → embeddings (inline; a provider failure never fails the run, `backfill`
 repairs later). Files that disappeared are removed from the index. `watcher.py` (optional, `serve --watch`) debounces
 filesystem events into the same incremental run.
@@ -113,14 +116,17 @@ filesystem events into the same incremental run.
 (cosine, verified by `shares_features` for the hashing embedder) → weighted merge with recency and metadata →
 optional rerank → stage shaping. Every result carries `retrieval_reason`, `score`, `token_estimate`,
 `last_modified`. Progressive retrieval: stages 1–3 are `context_search(stage=index|summary|chunk)`; stage 4 (whole
-file) is only available through `context_retrieve(full_source=true)`, token-capped. Results are cached per process, keyed by the DB `data_version`, so any write invalidates them.
+file) is only available through `context_retrieve(full_source=true)`, token-capped. A chunk-stage or retrieve cap
+bounds everything `tokens_returned` counts (chunk text including its untrusted-data wrapper, pointers at their index
+cost); results that no longer fit even as pointers are reported as a count (`unlisted_results`/`unlisted_items`) with a
+warning. The JSON field names/metadata envelope is not counted. Results are cached per process, keyed by the DB `data_version`, so any write invalidates them.
 
 ### Context assembly (`context_assemble`)
 1. **Gather** candidates from hybrid retrieval, accepted decisions/constraints (`MemoryAssemblyProvider`) and an
    optional repository map.
-2. **Filter**: already supplied (`previous_context_ids`; a package id or item ids) → certain duplicates (exact bytes,
-   line-ending/outer-whitespace only, identical Python tokens) → per-source cap → minimum relevance.
-3. **Allocate** the usable budget (`budget − 10 % headroom`) to categories per profile, with rollover.
+2. **Filter**: already supplied (`previous_context_ids`; a package id or item ids) → certain duplicates (exact bytes;
+   for prose only, line-ending/outer-whitespace variants) → per-source cap → minimum relevance.
+3. **Allocate** the usable budget (`budget − 10 % headroom`) to categories per profile, with rollover. Allocations are soft targets; a configured `tokens.category_max` is a hard ceiling for optional items (omitted with reason `category_max`). Required items, the task and required constraints are never dropped for it: the category then reports `over_max_by` with a warning.
 4. **Place** each item as `full` → `condensed` (extractive) → `reference` (pointer only) until it fits. With
    `strategy="compact"` (opt-in; default `fill`) an optional item is first checked by `_CompactGate`: it is left out
    as `low_marginal_value` if its score is below `compact_relative_floor` × the best optional score or less than
@@ -129,8 +135,10 @@ file) is only available through `context_retrieve(full_source=true)`, token-capp
 5. **Verify** on the *rendered* package text with the token counter and downgrade until `used ≤ usable`.
 6. **Receipt**: package id, item ids, hashes, token estimates, timestamp, what was omitted and why.
 
-Required material (task instruction, required constraints, protected decisions) is never truncated: if it alone does
-not fit, the status is `over_budget` and a warning says so.
+Required material (task instruction, required constraints, standing decisions/constraints from
+`MemoryAssemblyProvider`) is never truncated or silently dropped: if it alone does not fit, the status is
+`over_budget`, optional items are omitted with `required_over_budget`, and a warning says so. Decision, constraint and
+protected memories are never condensed (full text or a pointer, with a warning if only a pointer fits).
 
 ### Memory
 `memory_create/update/archive/link` → secret policy → conflict check (heuristic, flags but never overwrites; protected
@@ -140,7 +148,7 @@ context assembly uses (`context_search` itself returns indexed sources only).
 
 ## MCP surface
 
-* **26 tools** (SPEC §4 enumerates 26 names, not the 28 in the original brief) registered by `server/tools_*.py`
+* **26 tools** (the original request and SPEC §4 enumerate 26 names; an earlier "28" was a miscount) registered by `server/tools_*.py`
   through `gateway_tool`, which runs the synchronous engine code in a worker thread, converts `GatewayError` to a
   clean `ToolError("[CODE] message Hint: …")`, and records a `tool_call` analytics event.
 * **4 resources** (`server/resources.py`): `context-gateway://projects` and
@@ -154,9 +162,9 @@ context assembly uses (`context_search` itself returns indexed sources only).
 |---|---|
 | Path traversal / workspace escape | `security/paths.py` resolves and checks containment for every file access; the scanner also rejects symlinks and Windows junctions that resolve outside the root |
 | Sensitive files | `.env`, keys, certificates, credential files are never read or indexed (`indexing.sensitive_patterns`) |
-| Secrets in content | detected and redacted at index time and in memory/state writes (`security.memory_secret_policy`: redact / reject / allow); extra regexes configurable |
-| Untrusted retrieved text | wrapped in `<untrusted-data>` blocks with a security note; closing tags inside content are neutralised; the gateway never executes anything it retrieves |
-| Project isolation | `ProjectScope` + explicit grants (see Storage) |
+| Secrets in content | pattern-based detection, redacted at index time and, per `security.memory_secret_policy` (redact / reject / allow), in persisted memory/task/state fields (content, title, metadata keys and values including any string value under a credential-named key, tags, source ids, author, links, reasons) and receipt task/role/explanation text, previous references and logged queries. The shared `SecretScanner.scrub` runs before writes and query truncation. Rejected receipt writes are atomic; rejected optional history yields a warning with the usable result. Existing rows/backups are not retroactively scrubbed; request echoes are unchanged. Extra regexes are configurable; arbitrary secrets (bare numbers, unlabelled free text) remain undetectable |
+| Untrusted retrieved text | bodies on every route (chunks, extractive summaries, symbol bodies, memory content/previews, task summaries/outcomes, packages) are wrapped in `<untrusted-data>` blocks (security note in packages); closing tags inside content are neutralised and attribute values (titles, paths) escaped; titles, paths, tags, signatures, doc/reference lines and the state document stay verbatim structured data; the delimiters are labels, not an injection guarantee; the gateway never executes anything it retrieves |
+| Project isolation | `ProjectScope` (syntactic `:project_id` guard, see Storage) + two-project tests + explicit grants |
 | Registered roots | `security.allowed_roots` (empty = any existing directory) |
 | Integrity | transactions, optimistic concurrency (`expected_version`), versioned migrations, backup/restore |
 
@@ -164,26 +172,37 @@ context assembly uses (`context_search` itself returns indexed sources only).
 
 * **Embeddings**: implement `EmbeddingProvider` (`embeddings/base.py`) and register it in `embeddings/providers.py`.
   Built in: `hashing` (default), `sentence-transformers` (optional extra), `openai-compatible` (HTTP), `none`.
-  An unavailable provider degrades to lexical-only with a warning (scenario 17).
+  An unavailable provider degrades to lexical-only with a warning (scenario 17); a failed local model load is retried
+  after 30 s rather than cached for the process lifetime.
 * **Vector backend**: both implementations share the scoped float32 `vectors` table and write path. The default
   caches decoded vectors in Python. `sqlite-vec` calls `vec_distance_cosine` in SQL after restricting project,
-  owner type, model, dimension and optional owner IDs, before top-k. No `vec0` tables or ANN index are created.
+  owner type, model, dimension and optional owner IDs, before top-k. Both scan every eligible vector (the Python
+  scan uses `math.sumprod`); no `vec0` tables or ANN index are created (an IVF index was measured and removed).
 * **Language intelligence**: `code/tree_symbols.py` walks packaged tree-sitter syntax trees for JS/JSX and TS/TSX.
   File scanning, exclusions, generated-file checks and size limits apply before parsing. Errors from syntax
   recovery are recorded on the source.
 * **Language server (references)**: `code/lsp.py` holds a minimal stdio JSON-RPC client and the `LspAdapter`
-  protocol. `PylspAdapter` (`code.lsp: pylsp`, `lsp` extra) starts `code/pylsp_runner.py` per request with the
+  protocol. `PylspAdapter` (`code.lsp: pylsp`, `lsp` extra) starts `code/pylsp_runner.py` with the
   gateway's interpreter in isolated mode (`-I`), a gateway-owned working directory and a scrubbed environment
   (`VIRTUAL_ENV`, `CONDA_PREFIX`, `PYTHON*` removed). The runner registers only pylsp's built-in Jedi
-  references/definition plugins, never imports third-party pylsp entry points, keeps parso trees in memory, and
+  references/definition plugins, never imports third-party pylsp entry points, keeps parso trees in memory (cleared on every `didOpen`, because parso
+  trusts file mtimes and would otherwise serve a stale tree after a same-mtime rewrite), and
   refuses to initialize if any other plugin is registered; the client sends `configurationSources: []`.
   `CodeIntel.find_references` validates the requested position against an indexed source, then keeps only returned
   locations that resolve under the project root and are indexed sources, applies `path_prefix`/`include_tests`,
   and redacts line text. Unavailable/failed/unsupported cases return the lexical result with `lsp_fallback_reason`.
+  Sessions are warm (`code.lsp_idle_s`, `0` = per-request process): `_Session` holds one server per project root
+  (LRU, max 2, max age 30 min, idle reaper thread, per-session lock, one retry when a warm server died, none on a
+  cold-start failure); `CodeIntel._lsp_references` passes an index epoch (`COUNT/MAX(indexed_at)/SUM(size)` of
+  indexed Python sources) to `refresh()`, which retires the session on change; every request re-sends the file's
+  text with an increasing `didOpen` version and closes it. `Services.close()` stops the adapter; no `atexit`
+  hook is needed since pylsp exits on stdin EOF. Without a position, `_unique_definition_position` resolves the
+  symbol from the index (unique definition, or `Class.name`/`module.name` qualifier) and falls back with a reason
+  when ambiguous or stale.
 * **Profiles**: override or add task profiles in `assembly.profiles` (config).
 
 ## Not implemented (deliberately honest)
 
-ANN indexing, language servers other than the optional Python pylsp adapter (and any persistent/warm server), neural
+ANN indexing, language servers other than the optional Python pylsp adapter, neural
 conflict detection, LLM-written summaries (condensed text is
 extractive), HTTP/SSE transports (stdio only), authentication (the server trusts its local client).

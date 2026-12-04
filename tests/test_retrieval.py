@@ -220,6 +220,42 @@ def test_local_sentence_transformer_document_and_query(monkeypatch):
     assert scores[0] == pytest.approx(1.0, abs=1e-5) and scores[1] < scores[0]
 
 
+def test_local_model_failure_is_retried_after_interval_not_cached_forever(monkeypatch):
+    import sys
+    import types
+
+    from context_gateway.embeddings import providers
+    from context_gateway.embeddings.providers import SentenceTransformersProvider
+
+    class FakeModel:
+        def __init__(self, name):
+            fake.attempts += 1
+            if fake.offline:
+                raise OSError("offline: cannot reach model hub")
+
+        def get_sentence_embedding_dimension(self):
+            return 3
+
+        def encode(self, texts, **kw):
+            return [[1.0, 0.0, 0.0] for _ in texts]
+
+    fake = types.ModuleType("sentence_transformers")
+    fake.SentenceTransformer, fake.offline, fake.attempts = FakeModel, False, 0
+    clock = [1000.0]
+    monkeypatch.setattr(providers, "time", types.SimpleNamespace(monotonic=lambda: clock[0]), raising=False)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)  # dependency missing: import raises ImportError
+    prov = SentenceTransformersProvider("local-model")
+    assert not prov.check().available and "not installed" in prov.check().reason
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake)  # installed later; offline at first
+    fake.offline = True
+    assert not prov.check().available and fake.attempts == 0  # within the retry interval: cached failure, no reload
+    clock[0] += 3600
+    assert not prov.check().available and "offline" in prov.check().reason and fake.attempts == 1
+    fake.offline = False
+    clock[0] += 3600
+    assert prov.check().available and prov.embed(["x"]) == [[1.0, 0.0, 0.0]] and fake.attempts == 2
+
+
 # ------------------------------------------------------------------------------------------ filters, cache, stages
 def test_filters(svc: Services, project: str, repo: Path):
     assert set(paths(svc.search(project, "user", filters=Filters(languages=["javascript"])))) <= {"web/ui.js", "web/util.js"}
@@ -244,6 +280,22 @@ def test_query_cache_and_invalidation(svc: Services, project: str, repo: Path):
     assert not third.cache_hit and paths(third) == ["app/billing.py"]
 
 
+@pytest.mark.parametrize("change", ["binary", "oversize"])
+def test_file_that_becomes_unindexable_invalidates_cached_results(svc: Services, project: str, repo: Path, change: str):
+    q = "calculate invoice total"
+    assert "app/billing.py" in paths(svc.search(project, q)) and svc.search(project, q).cache_hit
+    v0 = svc.scope(project).data_version()
+    p = repo / "app" / "billing.py"
+    if change == "binary":
+        p.write_bytes(b"\x00\x01\x02 calculate invoice total \x00" * 10)
+    else:
+        p.write_text("# calculate invoice total\n" + "x = 1\n" * (svc.settings.indexing.max_file_bytes // 6 + 1), encoding="utf-8")
+    svc.index(project)
+    assert svc.scope(project).data_version() > v0
+    after = svc.search(project, q)
+    assert not after.cache_hit and "app/billing.py" not in paths(after)
+
+
 async def test_progressive_stages_cost_more_tokens(svc: Services, project: str):
     async with Client(build_server(svc)) as c:
         toks = {}
@@ -257,8 +309,35 @@ async def test_progressive_stages_cost_more_tokens(svc: Services, project: str):
         assert toks["index"] < toks["summary"] < toks["chunk"]
         capped = await call(c, "context_search", {"project_id": project, "query": "session token", "stage": "chunk",
                                                   "limit": 10, "max_response_tokens": 150})
-        assert capped["tokens_returned"] <= 200
+        assert capped["tokens_returned"] <= 150
         assert capped["omitted_item_ids"] or capped["count"] <= 2  # budget reached -> pointers, never silent drops
+
+
+async def test_response_caps_bound_everything_the_counter_reports(svc: Services, project: str, repo: Path):
+    for i in range(12):  # the audit's fixture: twelve similar files, one tight cap
+        (repo / f"part{i:02d}.py").write_text(f"def invoice_part_{i}(entries):\n" + "\n".join(
+            f"    amount_{j} = entries[{j}] + {i * 13 + j}" for j in range(40)) + f"\n    return amount_{i}\n",
+            encoding="utf-8", newline="\n")
+    svc.index(project)
+    q = {"project_id": project, "query": "invoice amount entries", "limit": 12}
+    async with Client(build_server(svc)) as c:
+        total = (await call(c, "context_search", {**q, "stage": "index"}))["count"]
+        for cap in (100, 400):
+            out = await call(c, "context_search", {**q, "stage": "chunk", "max_response_tokens": cap})
+            assert out["tokens_returned"] <= cap  # chunks + wrappers + pointers, by the gateway's own counter
+            assert out["tokens_returned"] == sum(r["token_estimate"] for r in out["results"])
+            for r in out["results"]:
+                if r["representation"] == "chunk":
+                    assert r["token_estimate"] == svc.tokens.count(r["content"])  # the wrapper is counted
+            assert out["count"] + out["unlisted_results"] == total  # every result is returned, pointed to or counted
+            assert out["unlisted_results"] == 0 or any("not listed" in w for w in out["warnings"])
+        ids = [r["item_id"] for r in out["results"] if r["representation"] == "chunk"]
+        got = await call(c, "context_retrieve", {"project_id": project, "item_ids": ids, "max_tokens": 100})
+        assert got["tokens_returned"] <= 100 and got["tokens_returned"] == sum(i["token_estimate"] for i in got["items"])
+        assert len(got["items"]) + got["unlisted_items"] == len(ids)
+        whole = await call(c, "context_retrieve", {"project_id": project, "path": "part00.py", "full_source": True, "max_tokens": 100})
+        item = whole["items"][0]
+        assert whole["tokens_returned"] <= 100 and item["truncated"] and item["token_estimate"] == svc.tokens.count(item["content"])
 
 
 async def test_chunk_stage_is_wrapped_as_untrusted_data(svc: Services, project: str, repo: Path):
@@ -321,6 +400,21 @@ async def test_retrieve_freshness_stale_missing_and_redaction(svc: Services, pro
         gone = await call(c, "context_retrieve", {"project_id": project, "path": "app/billing.py", "start_line": 1, "end_line": 30})
         assert gone["items"][0]["freshness"] == "missing" and gone["items"][0]["served_from"] == "index"
         assert "calculate_invoice_total" in gone["items"][0]["content"]
+
+
+async def test_live_slice_hashes_describe_the_served_bytes(svc: Services, project: str, repo: Path):
+    import hashlib
+
+    p = repo / "app" / "db.py"
+    indexed = hashlib.sha256(p.read_bytes()).hexdigest()
+    p.write_bytes(p.read_bytes() + b"\nEXTRA_MARKER = 1\n")
+    live = hashlib.sha256(p.read_bytes()).hexdigest()
+    async with Client(build_server(svc)) as c:
+        it = (await call(c, "context_retrieve", {"project_id": project, "path": "app/db.py", "full_source": True}))["items"][0]
+        part = (await call(c, "context_retrieve", {"project_id": project, "path": "app/db.py", "start_line": 1, "end_line": 3}))["items"][0]
+    assert "EXTRA_MARKER" in it["content"] and it["freshness"] == "stale" and it["served_from"] == "disk"
+    assert it["content_hash"] == live and it["index_hash"] == indexed and it["slice_hash"] == live  # whole, unredacted
+    assert part["content_hash"] == live and part["slice_hash"] != live  # a range: file hash and slice hash differ
 
 
 # ------------------------------------------------------------------------------------------ isolation / grants

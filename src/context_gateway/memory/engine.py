@@ -16,12 +16,11 @@ from ..errors import (
     InvalidInput,
     NotFound,
     ProtectedMemory,
-    SecretRejected,
     VersionConflict,
 )
 from ..retrieval.lexical import build_fts_query
 from ..retrieval.types import Candidate
-from ..security.secrets import SecretScanner
+from ..security.secrets import SecretScanner, secret_warning
 from ..storage.scope import ProjectScope
 from ..tokens.counter import TokenCounter
 from ..util import content_words, iso, jdumps, jloads, new_id, now, sha256_text
@@ -73,46 +72,31 @@ class MemoryEngine:
             raise NotFound(f"memory {ref!r} not found in project {scope.project_id!r}", hint="use memory_search or memory list to find ids")
         return r
 
+    @staticmethod
+    def _require_cas(scope: ProjectScope, ref: str, cur: sqlite3.Cursor, read_version: int) -> None:
+        """Abort the enclosing transaction when another writer changed the row after it was read (compare-and-swap)."""
+        if cur.rowcount == 1:
+            return
+        current = scope.scalar("SELECT version FROM memories WHERE project_id = :project_id AND ref = :ref", {"ref": ref})
+        raise VersionConflict(
+            f"memory {ref!r} was changed concurrently (read at version {read_version}, now {current}); "
+            "nothing was written - re-read it and retry",
+            details={"current_version": current},
+        )
+
     def view(self, r: sqlite3.Row, *, content: bool = True) -> dict[str, Any]:
         return row_view(r, self.cfg, content=content)
 
-    def _sanitize(self, title: str, content: str, metadata: dict[str, Any]) -> tuple[str, str, dict[str, Any], int, list[str]]:
-        policy = self.settings.security.memory_secret_policy
-        found = self.secrets.find(title) + self.secrets.find(content)
-        leaves: list[str] = []
+    def scrub(self, fields: dict[str, Any], *, what: str = "memory") -> tuple[dict[str, Any], int, list[str]]:
+        return self.secrets.scrub(fields, policy=self.settings.security.memory_secret_policy, what=what)
 
-        def walk(o: Any, fn: Any) -> Any:
-            if isinstance(o, str):
-                return fn(o)
-            if isinstance(o, dict):
-                return {k: walk(v, fn) for k, v in o.items()}
-            if isinstance(o, list):
-                return [walk(v, fn) for v in o]
-            return o
-
-        walk(metadata, lambda s: leaves.append(s) or s)
-        for leaf in leaves:
-            found += self.secrets.find(leaf)
-        kinds = sorted({f.kind for f in found})
-        if not found or policy == "allow":
-            return title, content, metadata, len(found), kinds
-        if policy == "reject":
-            raise SecretRejected(
-                f"memory contains {len(found)} apparent secret(s) ({', '.join(kinds)}); nothing was stored",
-                hint="remove the secret, or set security.memory_secret_policy to 'redact'",
-            )
-        return (
-            self.secrets.redact(title).text,
-            self.secrets.redact(content).text,
-            walk(metadata, lambda s: self.secrets.redact(s).text),
-            len(found),
-            kinds,
-        )
+    def secret_warning(self, count: int, kinds: list[str]) -> str:
+        return secret_warning(count, kinds, self.settings.security.memory_secret_policy)
 
     def sanitize_payload(self, payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
-        """Apply the memory secret policy to a JSON object (e.g. a project-state patch): (clean payload, secrets found)."""
-        _, _, clean, count, _ = self._sanitize("", "", payload)
-        return clean, count
+        """Apply the memory secret policy to a JSON object (e.g. a project-state patch), keys included: (clean payload, secrets found)."""
+        clean, count, _ = self.scrub({"payload": payload}, what="the state patch")
+        return clean["payload"], count
 
     @staticmethod
     def _terms(title: str, content: str) -> str:
@@ -253,6 +237,8 @@ class MemoryEngine:
             raise NotFound(f"conflict {conflict_id} not found in project {scope.project_id!r}")
         if r["status"] != "open":
             raise InvalidInput(f"conflict {conflict_id} is already {r['status']}")
+        clean, _, _ = self.scrub({"resolution": resolution, "by": by})
+        resolution, by = clean["resolution"], clean["by"]
         a, b = r["ref_a"], r["ref_b"]
         with scope.transaction():
             if action == "dismiss":
@@ -315,13 +301,14 @@ class MemoryEngine:
         meta = dict(metadata or {})
         if len(jdumps(meta)) > 8000:
             raise InvalidInput("metadata is limited to 8000 characters")
-        title, content, meta, nsecret, skinds = self._sanitize(title, content, meta)
-        warnings: list[str] = []
-        if nsecret:
-            policy = self.settings.security.memory_secret_policy
-            warnings.append(
-                f"{nsecret} apparent secret(s) ({', '.join(skinds)}) " + ("were redacted before storing" if policy == "redact" else "are stored as-is (policy: allow)")
-            )
+        clean, nsecret, skinds = self.scrub({
+            "title": title, "content": content, "metadata": meta, "tags": list(tags or []), "source_type": source_type,
+            "source_uri": source_uri, "source_id": source_id, "author": author, "links": list(links or []),
+        })
+        title, content, meta, links = clean["title"], clean["content"], clean["metadata"], clean["links"]
+        source_type, source_uri, source_id, author = clean["source_type"], clean["source_uri"], clean["source_id"], clean["author"]
+        tag_list = _clean_tags(clean["tags"])
+        warnings: list[str] = [self.secret_warning(nsecret, skinds)] if nsecret else []
         is_protected = (kind in self.cfg.protected_kinds and level >= self.cfg.protected_min_level) if protected is None else protected
 
         text = f"{title}\n{content}"
@@ -428,6 +415,7 @@ class MemoryEngine:
         return added
 
     def link(self, scope: ProjectScope, frm: str, to: str, relation: str, *, note: str | None = None, remove: bool = False) -> dict[str, Any]:
+        note = self.scrub({"note": note})[0]["note"]
         with scope.transaction():
             if remove:
                 self._row(scope, frm)
@@ -479,9 +467,7 @@ class MemoryEngine:
             )
             if v is None:
                 raise NotFound(f"memory {ref!r} has no version {version}")
-            out.update({"viewing_version": int(v["version"]), "title": v["title"], "content": v["content"], "kind": v["kind"],
-                        "level": int(v["level"]), "status_at_version": v["status"],
-                        "note": f"showing historical version {version}; the current version is {int(r['version'])}"})
+            out = self._version_view(r, v)
         out["links"] = self._links(scope, ref)
         out["open_conflicts"] = self.list_conflicts(scope, status="open", ref=ref, limit=20)
         if include_history:
@@ -495,6 +481,23 @@ class MemoryEngine:
                 for h in rows
             ]
         return out
+
+    _UNRECORDED_AT_VERSION = ("protected", "source_type", "source_uri", "source_id", "author", "last_verified_at", "stale")
+
+    def _version_view(self, r: sqlite3.Row, v: sqlite3.Row) -> dict[str, Any]:
+        """A historical version built only from its snapshot, so hash and authority match the text shown."""
+        text = f"{v['title']}\n{v['content']}"
+        return {
+            "memory_id": r["ref"], "version": int(v["version"]), "viewing_version": int(v["version"]),
+            "current_version": int(r["version"]), "level": int(v["level"]), "level_name": LEVELS.get(int(v["level"]), "?"),
+            "kind": v["kind"], "title": v["title"], "tags": jloads(v["tags_json"], []), "metadata": jloads(v["metadata_json"], {}),
+            "epistemic_status": v["epistemic_status"], "confidence": round(float(v["confidence"]), 3),
+            "importance": round(float(v["importance"]), 3), "status": v["status"], "status_at_version": v["status"],
+            "token_count": self.tokens.count(text), "content_hash": v["content_hash"][:16], "recorded_at": iso(v["created_at"]),
+            "change_reason": v["change_reason"], "changed_by": v["changed_by"], "content": v["content"],
+            "not_recorded_at_version": list(self._UNRECORDED_AT_VERSION),
+            "note": f"showing historical version {int(v['version'])} from its snapshot; the current version is {int(r['version'])}",
+        }
 
     def list(
         self, scope: ProjectScope, *, levels: list[int] | None = None, kinds: list[str] | None = None,
@@ -586,7 +589,14 @@ class MemoryEngine:
             else:
                 meta[k] = v
         tag_list = _clean_tags(tags) if tags is not None else jloads(r["tags_json"], [])
-        new_title, new_content, meta, nsecret, skinds = self._sanitize(new_title, new_content, meta)
+        clean, nsecret, skinds = self.scrub({
+            "title": new_title, "content": new_content, "metadata": meta, "tags": list(tags) if tags is not None else None,
+            "change_reason": change_reason, "changed_by": changed_by,
+        })
+        new_title, new_content, meta, change_reason, changed_by = (
+            clean["title"], clean["content"], clean["metadata"], clean["change_reason"], clean["changed_by"])
+        if tags is not None:
+            tag_list = _clean_tags(clean["tags"])
 
         substantive = (new_title, new_content, new_kind, int(new_level)) != (r["title"], r["content"], r["kind"], int(r["level"]))
         if bool(r["protected"]) and (substantive or protected is False) and not (change_reason or "").strip():
@@ -603,7 +613,7 @@ class MemoryEngine:
         if not changed:
             return {"memory": self.view(r), "changed": False, "conflicts": [], "warnings": ["nothing to change"]}
         if nsecret:
-            warnings.append(f"{nsecret} apparent secret(s) ({', '.join(skinds)}) handled per policy {self.settings.security.memory_secret_policy!r}")
+            warnings.append(self.secret_warning(nsecret, skinds))
 
         findings: list[ConflictFinding] = []
         if substantive and on_conflict != "ignore" and new_kind in self.cfg.conflict_kinds:
@@ -622,16 +632,19 @@ class MemoryEngine:
         t = now()
         recorded: list[dict[str, Any]] = []
         with scope.transaction():
-            scope.execute(
+            cur = scope.execute(
                 "UPDATE memories SET title = :title, content = :content, kind = :kind, level = :level, tags_json = :tags, "
                 "metadata_json = :meta, epistemic_status = :epi, confidence = :conf, importance = :imp, protected = :prot, "
                 "content_hash = :ch, normalized_hash = :nh, token_count = :tc, secret_count = :sc, version = version + 1, "
-                "updated_at = :t, last_verified_at = :ver WHERE project_id = :project_id AND ref = :ref",
+                "updated_at = :t, last_verified_at = :ver "
+                "WHERE project_id = :project_id AND ref = :ref AND version = :v0 AND status = 'active'",
                 {"title": new_title, "content": new_content, "kind": new_kind, "level": int(new_level), "tags": jdumps(tag_list),
                  "meta": jdumps(meta), "epi": epi, "conf": conf, "imp": imp, "prot": int(new_protected), "ch": chash,
                  "nh": normalized_hash(text), "tc": self.tokens.count(text), "sc": nsecret, "t": t, "ref": ref,
+                 "v0": int(r["version"]),
                  "ver": t if (verify or (epi == "verified" and epi != r["epistemic_status"])) else r["last_verified_at"]},
             )
+            self._require_cas(scope, ref, cur, int(r["version"]))
             row = self._row(scope, ref)
             self._fts_put(scope, int(row["id"]), new_title, new_content, tag_list)
             if substantive and batch is not None:
@@ -657,7 +670,9 @@ class MemoryEngine:
         if expected_version is not None and int(r["version"]) != expected_version:
             raise VersionConflict(f"memory {ref!r} is at version {int(r['version'])}, not {expected_version}",
                                   details={"current_version": int(r["version"])})
-        warnings: list[str] = []
+        clean, nsecret, skinds = self.scrub({"reason": reason, "by": by})
+        reason, by = clean["reason"], clean["by"]
+        warnings: list[str] = [self.secret_warning(nsecret, skinds)] if nsecret else []
         if restore:
             if r["status"] == "active":
                 return {"memory": self.view(r, content=False), "changed": False, "warnings": ["memory is already active"], "conflicts": []}
@@ -665,10 +680,11 @@ class MemoryEngine:
                 warnings.append("restored a superseded memory; its superseding memory is still active, so they may conflict")
             findings = self._detect(scope, r["title"], r["content"], exclude={ref}) if r["kind"] in self.cfg.conflict_kinds else []
             with scope.transaction():
-                scope.execute(
+                cur = scope.execute(
                     "UPDATE memories SET status = 'active', archived_at = NULL, version = version + 1, updated_at = :t "
-                    "WHERE project_id = :project_id AND ref = :ref", {"t": now(), "ref": ref},
+                    "WHERE project_id = :project_id AND ref = :ref AND version = :v0", {"t": now(), "ref": ref, "v0": int(r["version"])},
                 )
+                self._require_cas(scope, ref, cur, int(r["version"]))
                 self._write_version(scope, self._row(scope, ref), (reason or "restored"), by)
                 recorded = self._record_conflicts(scope, ref, findings)
                 scope.bump_data_version()
@@ -683,10 +699,11 @@ class MemoryEngine:
                 hint="pass reason; it stays recoverable (memory_archive with restore=true) and its history is kept",
             )
         with scope.transaction():
-            scope.execute(
+            cur = scope.execute(
                 "UPDATE memories SET status = 'archived', archived_at = :t, version = version + 1, updated_at = :t "
-                "WHERE project_id = :project_id AND ref = :ref", {"t": now(), "ref": ref},
+                "WHERE project_id = :project_id AND ref = :ref AND version = :v0", {"t": now(), "ref": ref, "v0": int(r["version"])},
             )
+            self._require_cas(scope, ref, cur, int(r["version"]))
             self._write_version(scope, self._row(scope, ref), (reason or "archived"), by)
             resolved = self._resolve_conflicts(scope, ref, "memory archived")
             scope.bump_data_version()
@@ -750,11 +767,14 @@ class MemoryEngine:
         existing = scope.query_one("SELECT * FROM tasks WHERE project_id = :project_id AND ref = :ref", {"ref": task_id}) if task_id else None
         if existing is None and not (title or "").strip():
             raise InvalidInput("a new task needs a title" if not task_id else f"task {task_id!r} not found; give a title to create it")
-        san = lambda s: None if s is None else self._sanitize(s, "x", {})[0]  # noqa: E731
-        title_c, summary_c, outcome_c = san(title and title.strip()), san(summary), san(outcome)
+        clean, nsecret, skinds = self.scrub(
+            {"title": title and title.strip(), "summary": summary, "outcome": outcome, "memory_ids": memory_ids,
+             "files": files, "agent": agent}, what="the task")
+        title_c, summary_c, outcome_c = clean["title"], clean["summary"], clean["outcome"]
+        memory_ids, files, agent = clean["memory_ids"], clean["files"], clean["agent"]
         t = now()
         completed = status in ("completed", "failed", "abandoned")
-        warnings: list[str] = []
+        warnings: list[str] = [self.secret_warning(nsecret, skinds)] if nsecret else []
         with scope.transaction():
             if existing is None:
                 ref = task_id or new_id("task")

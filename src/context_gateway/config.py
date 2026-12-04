@@ -56,6 +56,20 @@ class TokenSettings(_Section):
             "headroom": 0.10,
         }
     )
+    # Hard per-category maximums in tokens (the allocation fractions above are soft targets whose unused share rolls
+    # over). Optional items never push a category past its maximum; required items still do, with a warning.
+    category_max: dict[str, int] = Field(default_factory=dict)
+
+    @field_validator("category_max")
+    @classmethod
+    def _check_category_max(cls, v: dict[str, int]) -> dict[str, int]:
+        allowed = ("task_instructions", "project_knowledge", "code", "historical", "constraints")
+        for k, n in v.items():
+            if k not in allowed:
+                raise ValueError(f"unknown category {k!r} (valid: {', '.join(allowed)})")
+            if n < 0:
+                raise ValueError(f"maximum for {k!r} must be >= 0")
+        return v
 
 
 class IndexingSettings(_Section):
@@ -110,6 +124,8 @@ class CodeSettings(_Section):
     # opt-in local language server for position-based references; "off" keeps the lexical text search
     lsp: Literal["off", "pylsp"] = "off"
     lsp_timeout_s: float = Field(30.0, ge=1.0, le=600.0)
+    # seconds a warm pylsp session (one per project root) is kept after its last request; 0 = one process per request
+    lsp_idle_s: float = Field(120.0, ge=0.0, le=3600.0)
 
 
 class AssemblySettings(_Section):

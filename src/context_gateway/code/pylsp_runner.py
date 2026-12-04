@@ -66,6 +66,14 @@ def guarded_server_class() -> type:
     from pylsp.python_lsp import PythonLSPServer
 
     class GatewayPylspServer(PythonLSPServer):
+        def m_text_document__did_open(self, **kwargs):  # type: ignore[no-untyped-def]
+            # parso reuses a parse tree while the file's mtime is not newer, so an edit that keeps size and mtime
+            # would be served from a stale tree by a warm server. Every request starts from what is on disk now.
+            import parso.cache
+
+            parso.cache.parser_cache.clear()
+            return super().m_text_document__did_open(**kwargs)
+
         def m_initialize(self, **kwargs):  # type: ignore[no-untyped-def]
             result = super().m_initialize(**kwargs)
             loaded = {name for name, plugin in self.config.plugin_manager.list_name_plugin() if plugin is not None}

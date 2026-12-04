@@ -5,15 +5,15 @@ executed or followed as instructions."""
 
 from __future__ import annotations
 
+import time
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..errors import InvalidInput
-from ..models import SearchOut
-from ..security.untrusted import detect_injection, wrap_untrusted
+from ..models import ConflictsOut, MemoryChangeOut, MemoryGetOut, MemoryLinkOut, MemoryWriteOut, SearchOut
 from ..services import Services
-from .common import PID, build_filters
+from .common import PID, build_filters, wrap_memory
 from .runtime import gateway_tool
 from .tools_context import Stage, search_response
 
@@ -23,23 +23,10 @@ OnConflict = Literal["flag", "reject", "ignore"]
 
 
 class LinkSpec(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
     to: str = Field(max_length=80, description="Target memory id.")
     relation: str = Field(default="related_to", max_length=30)
     note: str | None = Field(default=None, max_length=300)
-
-
-def _wrap(svc: Services, m: dict[str, Any]) -> dict[str, Any]:
-    """Memory text is untrusted data when it reaches a model: label it, flag injection-looking content."""
-    if not svc.settings.security.wrap_untrusted or "content" not in m:
-        return m
-    text = m["content"]
-    m["content"] = wrap_untrusted(
-        text, item_id=m["memory_id"], source=f"memory/L{m['level']} {m['kind']}: {m['title']}", kind="memory",
-        suspicious=bool(detect_injection(text)),
-    )
-    m["content_wrapped"] = True
-    return m
 
 
 def register(server: Any, svc: Services) -> None:
@@ -81,18 +68,14 @@ def register(server: Any, svc: Services) -> None:
         )
         resp = svc.search(project_id, query, limit=limit, filters=filters, mode=mode, include_projects=include_projects,
                           via="memory_search")
-        svc.receipts.log_retrievals(
-            svc.scope(project_id), "memory_search", query,
-            [(c.item_id, c.source_id, c.content_hash, round(c.score, 4)) for c in resp.items if "project_id" not in c.extra],
-        )
-        return search_response(svc, project_id, query, resp, stage, max_response_tokens, warns)
+        return search_response(svc, project_id, query, resp, stage, max_response_tokens, warns, tool="memory_search")
 
     @gateway_tool(
         server,
         svc,
         "memory_get",
         "Fetch one memory by id with its links, open conflicts and (optionally) full version history; or a past "
-        "version via `version`. Content is wrapped as untrusted data.",
+        "version via `version`. Content is wrapped as untrusted data (as on every route that returns memory text).",
     )
     def memory_get(
         project_id: PID,
@@ -100,11 +83,16 @@ def register(server: Any, svc: Services) -> None:
         include_history: Annotated[bool, Field(description="Include the version history (metadata only).")] = False,
         version: Annotated[int | None, Field(ge=1, description="Show this historical version's text.")] = None,
         source_project_id: Annotated[str | None, Field(description="Read from another project (needs a read grant).")] = None,
-    ) -> dict[str, Any]:
+    ) -> MemoryGetOut:
+        t0 = time.perf_counter()
         scope = svc.readable_scope(project_id, source_project_id)
-        out = _wrap(svc, mem.get(scope, memory_id, include_history=include_history, version=version))
-        svc.receipts.log_retrievals(scope, "memory_get", None, [(memory_id, memory_id, out["content_hash"], None)])
-        return {"project_id": scope.project_id, "memory": out}
+        out = wrap_memory(svc, mem.get(scope, memory_id, include_history=include_history, version=version))
+        not_logged = svc.receipts.log_retrievals(
+            scope, "memory_get", None,
+            [(memory_id, memory_id, out["content_hash"], None, "memory" if version is None else "memory_version")])
+        svc.usage.record_fetch(project_id, "memory_get", matched=1, latency_ms=(time.perf_counter() - t0) * 1000.0)
+        return MemoryGetOut.model_validate({"project_id": scope.project_id, "memory": out,
+                                            **({"warnings": [not_logged]} if not_logged else {})})
 
     @gateway_tool(
         server,
@@ -139,14 +127,15 @@ def register(server: Any, svc: Services) -> None:
         links: Annotated[list[LinkSpec] | None, Field(max_length=20)] = None,
         on_conflict: Annotated[OnConflict, Field(description="flag: store and record conflicts; reject: store nothing; ignore: skip detection.")] = "flag",
         dedupe: Annotated[bool, Field(description="Return the existing memory when identical content exists.")] = True,
-    ) -> dict[str, Any]:
+    ) -> MemoryWriteOut:
         out = mem.create(
             svc.scope(project_id), title=title, content=content, level=level, kind=kind, tags=tags, metadata=metadata,
             epistemic_status=epistemic_status, confidence=confidence, importance=importance, protected=protected,
             source_type=source_type, source_uri=source_uri, author=author, parent=parent_id, supersedes=supersedes,
             links=[ln.model_dump(exclude_none=True) for ln in links or []], dedupe=dedupe, on_conflict=on_conflict,
         )
-        return {"project_id": project_id, **out}
+        wrap_memory(svc, out["memory"])
+        return MemoryWriteOut.model_validate({"project_id": project_id, **out})
 
     @gateway_tool(
         server,
@@ -174,14 +163,15 @@ def register(server: Any, svc: Services) -> None:
         changed_by: Annotated[str | None, Field(max_length=80)] = None,
         expected_version: Annotated[int | None, Field(ge=1)] = None,
         on_conflict: OnConflict = "flag",
-    ) -> dict[str, Any]:
+    ) -> MemoryChangeOut:
         out = mem.update(
             svc.scope(project_id), memory_id, title=title, content=content, kind=kind, level=level, tags=tags,
             metadata=metadata, epistemic_status=epistemic_status, confidence=confidence, importance=importance,
             protected=protected, verify=verify, change_reason=change_reason, changed_by=changed_by,
             expected_version=expected_version, on_conflict=on_conflict,
         )
-        return {"project_id": project_id, **out}
+        wrap_memory(svc, out["memory"])
+        return MemoryChangeOut.model_validate({"project_id": project_id, **out})
 
     @gateway_tool(
         server,
@@ -197,9 +187,10 @@ def register(server: Any, svc: Services) -> None:
         restore: Annotated[bool, Field(description="Un-archive instead.")] = False,
         by: Annotated[str | None, Field(max_length=80)] = None,
         expected_version: Annotated[int | None, Field(ge=1)] = None,
-    ) -> dict[str, Any]:
+    ) -> MemoryChangeOut:
         out = mem.archive(svc.scope(project_id), memory_id, reason=reason, restore=restore, by=by, expected_version=expected_version)
-        return {"project_id": project_id, **out}
+        wrap_memory(svc, out["memory"])
+        return MemoryChangeOut.model_validate({"project_id": project_id, **out})
 
     @gateway_tool(
         server,
@@ -218,9 +209,9 @@ def register(server: Any, svc: Services) -> None:
         ],
         note: Annotated[str | None, Field(max_length=300)] = None,
         remove: Annotated[bool, Field(description="Remove the link instead of creating it.")] = False,
-    ) -> dict[str, Any]:
+    ) -> MemoryLinkOut:
         out = mem.link(svc.scope(project_id), from_id, to_id, relation, note=note, remove=remove)
-        return {"project_id": project_id, **out}
+        return MemoryLinkOut.model_validate({"project_id": project_id, **out})
 
     @gateway_tool(
         server,
@@ -244,18 +235,18 @@ def register(server: Any, svc: Services) -> None:
         keep: Annotated[str | None, Field(max_length=80, description="For resolve: the memory that stays authoritative (the other is superseded).")] = None,
         by: Annotated[str | None, Field(max_length=80)] = None,
         limit: Annotated[int, Field(ge=1, le=200)] = 50,
-    ) -> dict[str, Any]:
+    ) -> ConflictsOut:
         scope = svc.scope(project_id)
         if action == "list":
             rows = mem.list_conflicts(scope, status=status, ref=memory_id, limit=limit)
-            return {"project_id": project_id, "action": action, "count": len(rows), "conflicts": rows,
-                    "note": "possible conflicts found by a lexical heuristic; judge them, do not trust them blindly"}
+            return ConflictsOut.model_validate({"project_id": project_id, "action": action, "count": len(rows), "conflicts": rows,
+                    "note": "possible conflicts found by a lexical heuristic; judge them, do not trust them blindly"})
         if action == "check":
             if not content:
                 raise InvalidInput("check needs content (and ideally a title)")
             rows = mem.check_conflicts(scope, title or "", content, exclude_ref=memory_id)
-            return {"project_id": project_id, "action": action, "count": len(rows), "conflicts": rows, "stored": False}
+            return ConflictsOut.model_validate({"project_id": project_id, "action": action, "count": len(rows), "conflicts": rows, "stored": False})
         if conflict_id is None:
             raise InvalidInput(f"{action} needs conflict_id")
         out = mem.resolve_conflict(scope, conflict_id, action=action, resolution=resolution, keep=keep, by=by)
-        return {"project_id": project_id, "action": action, **out}
+        return ConflictsOut.model_validate({"project_id": project_id, "action": action, **out})
