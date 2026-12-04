@@ -21,7 +21,6 @@ _ENCODING_FILES = {
     "p50k_base": f"{_BASE}/p50k_base.tiktoken",
     "r50k_base": f"{_BASE}/r50k_base.tiktoken",
 }
-_HUGE_TEXT = 2_000_000  # beyond this, tiktoken is skipped for speed and the heuristic is used
 
 
 def tiktoken_cache_file(encoding: str) -> Path | None:
@@ -87,11 +86,8 @@ class TokenCounter:
     def count(self, text: str) -> int:
         if not text:
             return 0
-        if self._enc is not None and len(text) <= _HUGE_TEXT:
-            try:
-                return len(self._enc.encode(text, disallowed_special=()))
-            except Exception:  # pragma: no cover - defensive; fall through to the heuristic
-                pass
+        if self._enc is not None:  # every size: the label must stay true (tiktoken: ~0.06 s per million chars)
+            return len(self._enc.encode(text, disallowed_special=()))
         return math.ceil(len(text) / self.chars_per_token)
 
     def count_many(self, texts: list[str]) -> list[int]:

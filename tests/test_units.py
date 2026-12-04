@@ -104,6 +104,16 @@ def test_token_counter_is_labelled_estimate_and_deterministic():
     assert truncated and tc.count(cut) <= 10
 
 
+def test_tiktoken_count_and_label_stay_true_for_huge_texts():
+    tc = TokenCounter(mode="offline")
+    if not tc.uses_tiktoken:
+        import pytest
+        pytest.skip("tiktoken encoding not cached locally")
+    text = "hi " * 666667  # 2,000,001 chars: the audit's boundary case
+    assert tc.count(text) == len(tc._enc.encode(text, disallowed_special=())) == 666668
+    assert "tiktoken" in tc.label and tc.method == "tiktoken:cl100k_base"
+
+
 def test_config_env_overlay_and_validation(tmp_path):
     s = load_settings(base=tmp_path, env={"CG_TOKENS__TIKTOKEN_MODE": "off", "CG_RETRIEVAL__DEFAULT_LIMIT": "7", "CG_SECURITY__REDACT_SECRETS": "false"})
     assert s.tokens.tiktoken_mode == "off" and s.retrieval.default_limit == 7 and s.security.redact_secrets is False

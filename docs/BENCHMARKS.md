@@ -165,8 +165,12 @@ about.
   code: on 400 stdlib chunks the ratio heuristic/tiktoken has mean 1.089 but p5 0.67 and p95 1.355 (ratio < 1 means the
   heuristic *under*-counts, the risky direction), i.e. per-chunk error is about -33% to +36%.
 * Consequence: with the default heuristic a package can exceed the requested budget by up to about 7% on dense code
-  (measured 1.074x worst case on stdlib). **For a hard guarantee set `tokens.tiktoken_mode: auto`** (needs a one-time
-  encoding download or a populated `TIKTOKEN_CACHE_DIR`); with it every package in the sweep was within budget.
+  (measured 1.074x worst case on stdlib). **For budgets counted with a real tokenizer set `tokens.tiktoken_mode: auto`**
+  (needs a one-time encoding download or a populated `TIKTOKEN_CACHE_DIR`); with it every package in the sweep was within
+  budget. That count is exact only for models using the configured encoding (default cl100k_base); for other models it
+  is still an estimate, and it never includes the MCP/JSON envelope or provider billing.
+* tiktoken counts every text whatever its size (the former 2,000,000-character cut-over to chars/4, which kept the
+  tiktoken label, was removed; measured ~0.12 s for 2,000,001 chars and ~1 s for 8.1M chars of code).
 * Every output labels token counts as `estimate` / names the counter used.
 
 ## 5. Deduplication (`context_deduplicate`, 160 items built from real stdlib chunks)
