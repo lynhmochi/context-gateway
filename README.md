@@ -11,7 +11,8 @@ Status: a working, tested local tool (Python 3.12+, 26 MCP tools), measured on a
 From a clean clone, in PowerShell (on macOS/Linux use `source .venv/bin/activate` instead of the `Path` line):
 
 ```powershell
-git clone <this-repo-url> context-gateway; cd context-gateway
+git clone https://github.com/lynhmochi/context-gateway.git
+cd context-gateway
 python -m venv .venv                          # needs Python >= 3.12
 $env:Path = "$PWD\.venv\Scripts;$env:Path"    # avoids Activate.ps1, which execution policy may block
 pip install -e .
@@ -43,8 +44,8 @@ The footer names the counter in use (`tiktoken` if its encoding is cached, other
 
 ## How an operator uses it
 
-1. `project_register` (or `serve --register-cwd`) indexes the repository.
-2. `context_assemble(task, role, token_budget)` returns cited items, omissions and a receipt.
+1. Index the repository: `project_register(root_path=…, index=true)`, or pre-index with `context-gateway init`. `serve --register-cwd` alone registers the project but does not index it.
+2. `context_assemble(project_id=…, task=…, token_budget=…)` returns cited items, omissions and a receipt; `role` and `profile` are optional.
 3. **Give the fresh subagent the package text itself.** Treat `<untrusted-data>` blocks as data, not instructions.
 4. Persist findings with `memory_create`, `project_record_decision` and `project_update_state`, so the next package can include them.
 5. Only for a recipient who already holds an earlier package, pass its id in `previous_context_ids` so unchanged items are not re-sent. The ids are caller-asserted. Never hand an id to a fresh agent in place of the text.
@@ -74,8 +75,9 @@ All token figures are the gateway's **estimates of package text** (chars/4 unles
 
 ```mermaid
 flowchart LR
-  Host["Agent host or CLI"] -- "stdio MCP" --> Tools["26 typed tools + 4 resources"]
+  Host["MCP host"] -- "stdio MCP" --> Tools["26 typed tools + 4 resources"]
   Tools --> Svc["services"]
+  CLI["CLI: init, assemble, backup, …"] --> Svc
   Svc --> Idx["indexer + watcher"]
   Svc --> Ret["retrieval: BM25, optional vectors"]
   Svc --> Mem["memory + decisions"]
@@ -86,9 +88,9 @@ flowchart LR
   Asm --> DB
 ```
 
-- **Assembly** allocates the budget by one of seven profiles with 10% headroom, places items as full, then condensed extractive, then reference, and verifies the **rendered text** with the gateway's counter ([`assembly/`](src/context_gateway/assembly/engine.py)). Required constraints and protected memories are never truncated; if they do not fit, the status is `over_budget`.
+- **Assembly** allocates the budget by one of seven profiles with 10% headroom, places items as full, then condensed extractive, then reference, and verifies the **rendered text** with the gateway's counter ([`assembly/`](src/context_gateway/assembly/engine.py)). Items selected as required (caller constraints, protected memories) are never truncated; if they do not fit, the status is `over_budget`.
 - **Token counting.** Defaults are offline: tiktoken (`cl100k_base`) only if its encoding is already cached, otherwise the labelled heuristic. `tokens.tiktoken_mode: auto` may download the encoding. Either way it counts package text only; it is not a model, provider or wire budget guarantee.
-- **Dedup** drops only byte-identical, line-ending/outer-whitespace-equivalent, or (with `language="python"`) identical-token items. Everything else is kept and flagged.
+- **Dedup** drops only byte-identical, line-ending/outer-whitespace-equivalent, or (with `language="python"`) identical-token items. Similar but non-equivalent items can be flagged instead of discarded.
 - **Storage.** Project-scoped SQL goes through [`ProjectScope`](src/context_gateway/storage/scope.py), which requires `:project_id` in the query and does not let the caller supply it. The FTS tables are shared, so BM25 statistics span projects (scores only). This guards against accidental cross-project queries; it is not an access-control boundary.
 - **Durability.** Indexing is content-hash incremental with heartbeat and dead-PID crash recovery; memories are versioned with optimistic concurrency and conflict flagging. Migrations copy the database first. Backup uses the SQLite backup API with an integrity check. Restore is staged and atomic, keeps a `pre-restore-*.db`, and `--remap ID=PATH` drops the file-derived index rather than serving content from an old root.
 - **Boundaries.** stdio only, no authentication; `security.allowed_roots` is empty by default, so any existing directory can be registered. Secret redaction is pattern-based and best-effort. `<untrusted-data>` wrapping with a security note is a delimiter convention, not prompt-injection prevention. See the [security model](ARCHITECTURE.md#security-model), [storage](ARCHITECTURE.md#storage) and [what is deliberately not implemented](ARCHITECTURE.md#not-implemented-deliberately-honest).
@@ -100,7 +102,7 @@ While benchmarking, a one-file path-mode index on the stdlib corpus took **0.41 
 ## Lessons
 
 - **Check the counter independently.** The gateway's own count reported 144/144 within budget while an independent tiktoken count found 141/144 with the default heuristic, so the encoding is used when cached and the heuristic is labelled.
-- **Keep the negative results.** A bigger budget did not raise recall, the default embedder scored 0.000 on paraphrases, and `compact` has no answer-quality evidence, so none of these were turned into defaults or claims.
+- **Keep the negative results.** A bigger budget did not raise recall, the default hashing embedder scored 0.000 on paraphrases, and `compact` has no answer-quality evidence. These limits are reported as measured, and `compact` stays opt-in.
 - **Windows needs its own tests.** `os.kill(pid, 0)` terminates a process on Windows, so liveness uses `OpenProcess`; YAML parses `off` as `False`, so environment overrides use a small parser; directory junctions are checked as well as symlinks.
 
 ## Install, connect, operate
@@ -125,4 +127,4 @@ That is `.vscode/mcp.json`. For the Copilot CLI (`~/.copilot/mcp-config.json`) u
 
 1. **Answer-quality benchmark.** Measure whether a subagent finishes tasks better with a package than without, including provider cost, before changing the `compact` default or claiming any saving.
 2. **Embeddings.** Verify the OpenAI-compatible provider against a real endpoint and extend the paraphrase evaluation beyond 30 facts and one local model.
-3. **Hosts and transport.** Verify the real VS Code and Copilot hosts and the 1.x MCP SDK, and design authentication before any network transport.
+3. **Hosts and transport.** Verify the real VS Code and Copilot hosts, and design authentication before any network transport.
