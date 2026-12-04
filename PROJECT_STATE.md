@@ -2,6 +2,11 @@
 
 Compact, living status of the Context Gateway MCP Server. Requirements: [docs/SPEC.md](docs/SPEC.md).
 
+## Consolidation wrap-up
+
+The [MIT license](LICENSE) is now included, matching the package metadata (copyright 2026 lynhmochi).
+Final verification and closure are pending the remaining wrap-up changes.
+
 ## Objective
 Token-aware context management/retrieval MCP server for coordinator/subagent architectures (8 engines, 4 memory
 levels, **26 MCP tools**: the original request and SPEC §4 enumerate 26 names; an earlier "28" was a miscount, not a requirement - no padding tools were added).
