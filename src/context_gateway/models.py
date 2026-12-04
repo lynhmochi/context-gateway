@@ -193,6 +193,7 @@ class MemoryChangeOut(Sparse):
 class MemoryGetOut(Sparse):
     project_id: str
     memory: MemoryView
+    warnings: list[str] | None = None
 
 
 class MemoryLinkOut(Sparse):

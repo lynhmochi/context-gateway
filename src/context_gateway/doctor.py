@@ -132,7 +132,9 @@ def format_usage(rep: dict[str, Any]) -> str:
     util = "n/a" if a["avg_budget_utilization"] is None else f"{a['avg_budget_utilization']:.0%}"
     lines = [
         f"Usage report for '{rep['project_id']}' ({w['events']} events, {w['first_event']} .. {w['last_event']}); tokens: {rep['token_method']}",
-        f"Retrieval: {r['requests']} requests ({r['by_entry_point']}), {r['documents_retrieved']} documents, {r['zero_result_requests']} empty, "
+        f"Retrieval: {r['requests']} requests ({r['by_entry_point']}), {r['items_returned']} items returned "
+        f"({r['bodies_delivered']} bodies, {r['pointers_returned']} pointers) from {r['documents_retrieved']} documents, "
+        f"{r['zero_result_requests']} empty, "
         f"cache hits {r['cache_hits']} ({hit}), latency avg/p50/p95/max {_n(lat['avg'])}/{_n(lat['p50'])}/{_n(lat['p95'])}/{_n(lat['max'])} ms",
         f"Assembly: {a['packages']} packages, {a['total_package_tokens_estimate']} tokens total (avg {_n(a['avg_package_tokens_estimate'])}), "
         f"avg budget {_n(a['avg_budget'])}, utilization {util}, {a['over_budget_packages']} over budget, {a['empty_packages']} empty",

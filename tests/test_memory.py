@@ -582,14 +582,15 @@ def test_memory_state_from_pre_v6_receipts_is_redelivered_not_assumed(tmp_path: 
     assert mid in pkg.receipt["memory_ids"]
     db_path = Path(s.db.path)
     s.close()
-    con = sqlite3.connect(db_path)  # downgrade to the exact v5 shape: drop the v6 column and its migration record
+    con = sqlite3.connect(db_path)  # downgrade to the exact v5 shape: drop later columns and their migration records
     con.execute("ALTER TABLE receipt_items DROP COLUMN state_hash")
+    con.execute("ALTER TABLE retrieval_log DROP COLUMN representation")
     con.execute("DELETE FROM schema_migrations WHERE version >= 6")
     con.commit()
     con.close()
     s2 = Services(settings, tmp_path)
     try:
-        assert s2.applied_migrations == [6]
+        assert s2.applied_migrations == [6, 7]
         sc2 = s2.scope("proj-a")
         assert s2.db.scalar("SELECT COUNT(*) FROM receipt_items WHERE state_hash IS NOT NULL", default=0) == 0
         again = s2.assemble("proj-a", AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False,

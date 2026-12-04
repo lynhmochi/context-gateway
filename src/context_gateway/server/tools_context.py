@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
@@ -22,11 +23,18 @@ Stage = Literal["index", "summary", "chunk"]
 
 
 def search_response(
-    svc: Services, project_id: str, query: str, resp: Any, stage: str, max_response_tokens: int | None, extra_warnings: list[str]
+    svc: Services, project_id: str, query: str, resp: Any, stage: str, max_response_tokens: int | None, extra_warnings: list[str],
+    *, tool: str,
 ) -> SearchOut:
     cap = max_response_tokens or svc.settings.retrieval.max_response_tokens
     items, meta = render(
         resp.items, stage, svc.tokens, wrap=svc.settings.security.wrap_untrusted, max_response_tokens=cap
+    )
+    by_id = {c.item_id: c for c in resp.items}
+    not_logged = svc.receipts.log_retrievals(  # what was returned (and how), not every ranked candidate
+        svc.scope(project_id), tool, query,
+        [(it["item_id"], it["source_id"], it["content_hash"], round(by_id[it["item_id"]].score, 4), it["representation"])
+         for it in items if "project_id" not in by_id[it["item_id"]].extra],
     )
     return SearchOut(
         project_id=project_id,
@@ -43,7 +51,8 @@ def search_response(
         tokens_returned=meta["tokens_returned"],
         warnings=[*extra_warnings, *resp.warnings, *([
             f"{meta['unlisted']} lower-ranked results were not listed: max_response_tokens ({cap}) was reached; re-run "
-            "with stage='index' to list them, or raise max_response_tokens"] if meta["unlisted"] else [])],
+            "with stage='index' to list them, or raise max_response_tokens"] if meta["unlisted"] else []),
+            *([not_logged] if not_logged else [])],
         notes=resp.notes,
         omitted_item_ids=meta["omitted_item_ids"],
         unlisted_results=meta["unlisted"],
@@ -85,11 +94,7 @@ def register(server: Any, svc: Services) -> None:
         )
         resp = svc.search(project_id, query, limit=limit, filters=filters, mode=mode, include_projects=include_projects,
                           via="context_search")
-        svc.receipts.log_retrievals(
-            svc.scope(project_id), "context_search", query,
-            [(c.item_id, c.source_id, c.content_hash, round(c.score, 4)) for c in resp.items if "project_id" not in c.extra],
-        )
-        return search_response(svc, project_id, query, resp, stage, max_response_tokens, warns)
+        return search_response(svc, project_id, query, resp, stage, max_response_tokens, warns, tool="context_search")
 
     @gateway_tool(
         server,
@@ -114,6 +119,7 @@ def register(server: Any, svc: Services) -> None:
             raise InvalidInput("provide exactly one of item_ids or path")
         if full_source and not path:
             raise InvalidInput("full_source requires path")
+        t0 = time.perf_counter()
         scope = svc.readable_scope(project_id, source_project_id)
         root = svc.projects.root_of(scope.project_id)
         cfg = svc.settings.retrieval
@@ -123,9 +129,7 @@ def register(server: Any, svc: Services) -> None:
         items: list[dict[str, Any]] = []
         if item_ids:
             cands = ChunkSource.load(scope, list(dict.fromkeys(item_ids)))
-            svc.receipts.log_retrievals(
-                scope, "context_retrieve", None, [(c.item_id, c.source_id, c.content_hash, None) for c in cands]
-            )
+            matched = len(cands)
             found = {c.item_id for c in cands}
             not_found = [i for i in item_ids if i not in found]
             if any(i.startswith("mem_") for i in not_found):
@@ -143,6 +147,7 @@ def register(server: Any, svc: Services) -> None:
                 if it["freshness"] != "fresh":
                     warnings.append(f"{c.item_id}: source file is {it['freshness']} relative to the index (re-index to refresh)")
             items = rendered
+            logged = [(it["item_id"], it["source_id"], it["content_hash"], None, it["representation"]) for it in items]
             used = meta["tokens_returned"]
             if meta["omitted_item_ids"]:
                 warnings.append("response token budget reached; omitted items are returned as pointers (see 'omitted')")
@@ -183,6 +188,12 @@ def register(server: Any, svc: Services) -> None:
             }]
             warnings.extend(sl.notes)
             used = items[0]["token_estimate"]
+            matched = 1
+            logged = [(items[0]["item_id"], items[0]["source_id"], sl.content_hash, None, items[0]["representation"])]
+        not_logged = svc.receipts.log_retrievals(scope, "context_retrieve", None, logged)
+        if not_logged:
+            warnings.append(not_logged)
+        svc.usage.record_fetch(project_id, "context_retrieve", matched=matched, latency_ms=(time.perf_counter() - t0) * 1000.0)
         out = RetrieveOut(
             project_id=scope.project_id, stage="full" if full_source else stage, items=items, not_found=not_found,
             tokens_returned=used, token_method=svc.tokens.label, warnings=warnings, unlisted_items=unlisted,

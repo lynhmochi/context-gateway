@@ -10,9 +10,11 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from ..errors import InvalidInput, NotFound
+from ..log import get_logger
 from ..storage.scope import ProjectScope
 from ..util import iso, jdumps, jloads, now
 
+log = get_logger("receipts")
 RANK = {"reference": 1, "condensed": 2, "full": 3}  # detail level; higher = more content delivered
 DELIVERABLE_TYPES = ("chunk", "memory")
 _MAX_PREVIOUS = 500
@@ -184,33 +186,41 @@ class ReceiptStore:
             )
             scope.executemany(
                 "INSERT INTO retrieval_log (project_id, ts, tool, query, item_id, source_id, content_hash, score, "
-                "package_id) VALUES (:project_id, :ts, 'context_assemble', :query, :item_id, :source_id, "
-                ":content_hash, :score, :package_id)",
+                "package_id, representation) VALUES (:project_id, :ts, 'context_assemble', :query, :item_id, :source_id, "
+                ":content_hash, :score, :package_id, :representation)",
                 [
                     {"ts": created_at, "query": query[:500], "item_id": it["item_id"], "source_id": it["source_id"],
-                     "content_hash": it["content_hash"], "score": it["score"], "package_id": package_id}
+                     "content_hash": it["content_hash"], "score": it["score"], "package_id": package_id,
+                     "representation": it["representation"]}
                     for it in items
                     if it["item_type"] in DELIVERABLE_TYPES
                 ],
             )
 
-    def log_retrievals(self, scope: ProjectScope, tool: str, query: str | None, rows: list[tuple[str, str, str, float | None]]) -> None:
-        """rows: (item_id, source_id, content_hash, score). Best-effort provenance trail; never raises."""
+    def log_retrievals(
+        self, scope: ProjectScope, tool: str, query: str | None, rows: list[tuple[str, str, str, float | None, str]]
+    ) -> str | None:
+        """rows: (item_id, source_id, content_hash, score, representation) for the items actually returned. Never
+        raises - the caller's result stays usable - but a failed write is logged and returned as a warning for the
+        caller to pass on, so a gap in the history is visible."""
         if not rows:
-            return
+            return None
         try:
             t = now()
             scope.executemany(
-                "INSERT INTO retrieval_log (project_id, ts, tool, query, item_id, source_id, content_hash, score) "
-                "VALUES (:project_id, :ts, :tool, :query, :item_id, :source_id, :content_hash, :score)",
+                "INSERT INTO retrieval_log (project_id, ts, tool, query, item_id, source_id, content_hash, score, "
+                "representation) VALUES (:project_id, :ts, :tool, :query, :item_id, :source_id, :content_hash, :score, "
+                ":representation)",
                 [
                     {"ts": t, "tool": tool, "query": (query or "")[:500], "item_id": i, "source_id": s,
-                     "content_hash": h, "score": sc}
-                    for i, s, h, sc in rows
+                     "content_hash": h, "score": sc, "representation": rep}
+                    for i, s, h, sc, rep in rows
                 ],
             )
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as e:
+            log.warning("retrieval history for %s not recorded: %s", tool, e)
+            return f"retrieval history was not recorded for these {len(rows)} item(s) ({type(e).__name__}: {e})"
+        return None
 
     def get(self, scope: ProjectScope, package_id: str) -> sqlite3.Row:
         row = scope.query_one(
@@ -230,13 +240,14 @@ class ReceiptStore:
 
     def history(self, scope: ProjectScope, item_id: str, limit: int = 20) -> list[dict[str, Any]]:
         rows = scope.query(
-            "SELECT ts, tool, query, score, package_id, content_hash FROM retrieval_log "
+            "SELECT ts, tool, query, score, package_id, content_hash, representation FROM retrieval_log "
             "WHERE project_id = :project_id AND item_id = :i ORDER BY id DESC LIMIT :n",
             {"i": item_id, "n": limit},
         )
         return [
             {"at": iso(r["ts"]), "tool": r["tool"], "query": r["query"], "score": r["score"],
-             "package_id": r["package_id"], "content_hash": (r["content_hash"] or "")[:12]}
+             "package_id": r["package_id"], "content_hash": (r["content_hash"] or "")[:12],
+             "representation": r["representation"]}
             for r in rows
         ]
 

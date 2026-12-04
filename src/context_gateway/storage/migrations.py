@@ -329,6 +329,10 @@ M6_RECEIPT_STATE = """
 ALTER TABLE receipt_items ADD COLUMN state_hash TEXT;
 """
 
+M7_RETRIEVAL_REPRESENTATION = """
+ALTER TABLE retrieval_log ADD COLUMN representation TEXT;
+"""
+
 MIGRATIONS: list[Migration] = [
     Migration(1, "core: projects, sources, chunks, fts, symbols, deps, index_runs", M1_CORE),
     Migration(2, "vectors and embedding cache", M2_VECTORS),
@@ -336,6 +340,8 @@ MIGRATIONS: list[Migration] = [
     Migration(4, "memories, versions, links, conflicts, tasks", M4_MEMORY),
     Migration(5, "usage analytics events", M5_USAGE),
     Migration(6, "receipt items record the delivered memory state (version/status/authority)", M6_RECEIPT_STATE),
+    Migration(7, "retrieval log records how each item was returned (pointer, chunk, lines, memory...)",
+              M7_RETRIEVAL_REPRESENTATION),
 ]
 
 

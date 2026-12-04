@@ -97,6 +97,11 @@ class UsageRecorder:
             detail={"mode": resp.mode, "candidates": resp.candidates_considered, "confidence": resp.confidence},
         )
 
+    def record_fetch(self, project_id: str, tool: str, *, matched: int, latency_ms: float) -> None:
+        """An explicit fetch (context_retrieve, memory_get) is a retrieval request too; it never uses the query cache,
+        so cache_hit stays NULL and the hit rate is computed over cacheable searches only."""
+        self._insert(project_id, tool, "retrieval", latency_ms=latency_ms, items=matched, detail={"fetch": True})
+
     def record_assembly(self, scope: ProjectScope, res: Any) -> None:
         if not self.enabled:
             return
@@ -186,19 +191,31 @@ class UsageRecorder:
 
         lat = sorted(float(r[0]) for r in scope.query(
             f"SELECT latency_ms {base} AND kind = 'retrieval' ORDER BY ts DESC LIMIT {_MAX_LATENCY_ROWS}", win))
-        r = row(f"SELECT COUNT(*) AS n, COALESCE(SUM(cache_hit), 0) AS hits, COALESCE(SUM(items), 0) AS items, "
+        r = row(f"SELECT COUNT(*) AS n, COUNT(cache_hit) AS cacheable, COALESCE(SUM(cache_hit), 0) AS hits, "
+                f"COALESCE(SUM(items), 0) AS items, COALESCE(SUM(json_extract(detail_json, '$.candidates')), 0) AS cands, "
                 f"COALESCE(SUM(CASE WHEN items = 0 THEN 1 ELSE 0 END), 0) AS empty {base} AND kind = 'retrieval'")
-        n_ret = int(r["n"])
+        n_ret, cacheable = int(r["n"]), int(r["cacheable"])
         by_tool = {x["tool"]: int(x["n"]) for x in scope.query(
             f"SELECT tool, COUNT(*) AS n {base} AND kind = 'retrieval' GROUP BY tool", win)}
+        g = scope.query_one(  # per-item retrieval history: what was actually handed back, and how
+            "SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN representation = 'index' THEN 1 ELSE 0 END), 0) AS pointers, "
+            "COALESCE(SUM(CASE WHEN representation IS NULL THEN 1 ELSE 0 END), 0) AS unknown, "
+            "COUNT(DISTINCT source_id) AS docs FROM retrieval_log WHERE project_id = :project_id "
+            "AND tool != 'context_assemble' AND ts >= :since AND ts <= :until", win)
+        assert g is not None
         retrieval = {
             "requests": n_ret, "by_entry_point": by_tool, "cache_hits": int(r["hits"]),
-            "cache_hit_rate": round(int(r["hits"]) / n_ret, 3) if n_ret else None,
-            "documents_retrieved": int(r["items"]), "avg_results": round(int(r["items"]) / n_ret, 2) if n_ret else None,
+            "cache_hit_rate": round(int(r["hits"]) / cacheable, 3) if cacheable else None,
+            "candidates_considered": int(r["cands"]), "results_matched": int(r["items"]),
+            "items_returned": int(g["n"]), "bodies_delivered": int(g["n"]) - int(g["pointers"]) - int(g["unknown"]),
+            "pointers_returned": int(g["pointers"]), "documents_retrieved": int(g["docs"]),
+            "avg_results": round(int(r["items"]) / n_ret, 2) if n_ret else None,
             "zero_result_requests": int(r["empty"]),
             "latency_ms": {"avg": round(sum(lat) / len(lat), 2) if lat else None, "p50": _percentile(lat, 0.5),
                            "p95": _percentile(lat, 0.95), "max": round(lat[-1], 2) if lat else None},
         }
+        if int(g["unknown"]):
+            retrieval["items_representation_unrecorded"] = int(g["unknown"])  # history written before schema v7
 
         a = row(
             "SELECT COUNT(*) AS n, COALESCE(SUM(package_tokens), 0) AS pkg, COALESCE(AVG(package_tokens), 0) AS avg_pkg, "
@@ -301,6 +318,11 @@ class UsageRecorder:
             "notes": [
                 "retrieval and tool_call counts are different views of the same traffic (a context_search call is one "
                 "tool call and one retrieval request); do not add them",
+                "retrieval units: candidates_considered (scored by search requests) >= the ranked search results in "
+                "results_matched, which also counts each resolved fetch (context_retrieve/memory_get) and is measured "
+                "before response-size shaping; items_returned (= bodies_delivered + pointers_returned) comes from the "
+                "per-item retrieval history of what was actually handed back; documents_retrieved counts distinct "
+                "source files/memories among items returned; sources_used covers context_assemble packages only",
                 "cache hits cover query-result cache hits for context/memory/code search, not retrieval done inside context_assemble",
                 "all token figures are ESTIMATES (" + self._tokens.label + ")",
                 f"events older than {self._cfg.retention_days} days are pruned" if self._cfg.retention_days > 0

@@ -5,6 +5,7 @@ executed or followed as instructions."""
 
 from __future__ import annotations
 
+import time
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -81,11 +82,7 @@ def register(server: Any, svc: Services) -> None:
         )
         resp = svc.search(project_id, query, limit=limit, filters=filters, mode=mode, include_projects=include_projects,
                           via="memory_search")
-        svc.receipts.log_retrievals(
-            svc.scope(project_id), "memory_search", query,
-            [(c.item_id, c.source_id, c.content_hash, round(c.score, 4)) for c in resp.items if "project_id" not in c.extra],
-        )
-        return search_response(svc, project_id, query, resp, stage, max_response_tokens, warns)
+        return search_response(svc, project_id, query, resp, stage, max_response_tokens, warns, tool="memory_search")
 
     @gateway_tool(
         server,
@@ -101,10 +98,15 @@ def register(server: Any, svc: Services) -> None:
         version: Annotated[int | None, Field(ge=1, description="Show this historical version's text.")] = None,
         source_project_id: Annotated[str | None, Field(description="Read from another project (needs a read grant).")] = None,
     ) -> MemoryGetOut:
+        t0 = time.perf_counter()
         scope = svc.readable_scope(project_id, source_project_id)
         out = _wrap(svc, mem.get(scope, memory_id, include_history=include_history, version=version))
-        svc.receipts.log_retrievals(scope, "memory_get", None, [(memory_id, memory_id, out["content_hash"], None)])
-        return MemoryGetOut.model_validate({"project_id": scope.project_id, "memory": out})
+        not_logged = svc.receipts.log_retrievals(
+            scope, "memory_get", None,
+            [(memory_id, memory_id, out["content_hash"], None, "memory" if version is None else "memory_version")])
+        svc.usage.record_fetch(project_id, "memory_get", matched=1, latency_ms=(time.perf_counter() - t0) * 1000.0)
+        return MemoryGetOut.model_validate({"project_id": scope.project_id, "memory": out,
+                                            **({"warnings": [not_logged]} if not_logged else {})})
 
     @gateway_tool(
         server,

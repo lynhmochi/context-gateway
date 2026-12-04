@@ -35,7 +35,7 @@ def test_retrieval_events_and_cache_hits(svc: Services, project: str):
     assert rep["requests"] == 3 and rep["by_entry_point"] == {"context_search": 2, "code_search": 1}
     assert rep["cache_hits"] == int(r1.cache_hit) + int(r2.cache_hit) and r2.cache_hit
     assert rep["cache_hit_rate"] == round(rep["cache_hits"] / 3, 3)
-    assert rep["documents_retrieved"] == len(r1.items) + len(r2.items) and rep["zero_result_requests"] == 1
+    assert rep["results_matched"] == len(r1.items) + len(r2.items) and rep["zero_result_requests"] == 1
     lat = rep["latency_ms"]
     assert lat["avg"] > 0 and lat["p50"] <= lat["p95"] <= lat["max"]
 
@@ -179,6 +179,63 @@ async def test_mcp_report_roundtrip(server, svc: Services, project: str):
         assert r.is_error and "INVALID_INPUT" in r.content[0].text
         r = await c.call_tool("token_usage_report", {"project_id": "missing"})
         assert r.is_error and "PROJECT_NOT_FOUND" in r.content[0].text
+
+
+async def test_every_retrieval_route_records_what_it_actually_returned(server, svc: Services, project: str):
+    scope = svc.scope(project)
+
+    def logged(tool: str) -> list[tuple]:
+        return [tuple(r) for r in scope.query(
+            "SELECT item_id, source_id, representation FROM retrieval_log WHERE project_id = :project_id AND tool = :t "
+            "ORDER BY id", {"t": tool})]
+
+    async with Client(server) as c:
+        full = await call(c, "context_retrieve", {"project_id": project, "path": "app/billing.py", "full_source": True,
+                                                  "max_tokens": 100})
+        returned = full["items"][0]["item_id"]
+        assert logged("context_retrieve") == [(returned, "file:app/billing.py", "full_source")]
+        exp = await call(c, "context_explain", {"project_id": project, "item_id": returned})  # the id it handed out
+        assert [r["tool"] for r in exp["item"]["retrievals"]] == ["context_retrieve"] and exp["item"]["current"] is None
+
+        s = await call(c, "context_search", {"project_id": project, "query": "password login invoice payment connection",
+                                             "stage": "chunk", "limit": 20, "max_response_tokens": 100})
+        assert s["unlisted_results"] > 0  # ranked but never returned: must not appear as retrieved
+        assert logged("context_search") == [(r["item_id"], r["source_id"], r["representation"]) for r in s["results"]]
+        ix = await call(c, "code_search", {"project_id": project, "query": "invoice", "stage": "index"})
+        assert ix["results"] and {r["representation"] for r in ix["results"]} == {"index"}
+        assert logged("code_search") == [(r["item_id"], r["source_id"], "index") for r in ix["results"]]
+
+        m = await call(c, "memory_create", {"project_id": project, "title": "Billing rounding",
+                                            "content": "Invoices round half up to cents."})
+        mid = m["memory"]["memory_id"]
+        await call(c, "memory_get", {"project_id": project, "memory_id": mid})
+        assert logged("memory_get") == [(mid, mid, "memory")]
+        rep = (await call(c, "token_usage_report", {"project_id": project}))["retrieval"]
+        assert rep["by_entry_point"] == {"context_retrieve": 1, "context_search": 1, "code_search": 1, "memory_get": 1}
+        assert rep["items_returned"] == 1 + s["count"] + ix["count"] + 1
+        pointers = sum(r["representation"] == "index" for r in s["results"] + ix["results"])
+        assert rep["pointers_returned"] == pointers >= ix["count"] > 0
+        assert rep["bodies_delivered"] == rep["items_returned"] - pointers
+        docs = {"file:app/billing.py", mid} | {r["source_id"] for r in s["results"] + ix["results"]}
+        assert rep["documents_retrieved"] == len(docs) < rep["items_returned"]
+        fetches = 2  # context_retrieve + memory_get: resolved, never scored as search candidates
+        assert rep["candidates_considered"] >= rep["results_matched"] - fetches
+        assert rep["results_matched"] > rep["items_returned"]  # the unlisted ranked results were not returned
+        assert rep["cache_hit_rate"] == 0.0  # only search requests can hit the query cache
+
+
+async def test_failed_retrieval_history_write_is_reported_not_hidden(server, svc: Services, project: str):
+    svc.db.execute("ALTER TABLE retrieval_log RENAME TO retrieval_log_moved")
+    try:
+        async with Client(server) as c:
+            s = await call(c, "context_search", {"project_id": project, "query": "hash password"})
+            r = await call(c, "context_retrieve", {"project_id": project, "path": "app/auth.py", "start_line": 1,
+                                                   "end_line": 3})
+    finally:
+        svc.db.execute("ALTER TABLE retrieval_log_moved RENAME TO retrieval_log")
+    assert s["results"] and r["items"]  # the useful result is intact
+    for out in (s, r):
+        assert any("retrieval history was not recorded" in w for w in out["warnings"]), out["warnings"]
 
 
 async def test_project_register_call_is_attributed_to_the_new_project(server, svc: Services, repo: Path):

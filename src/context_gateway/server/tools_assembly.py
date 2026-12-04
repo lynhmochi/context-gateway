@@ -143,16 +143,18 @@ def register(server: Any, svc: Services) -> None:
         if item_id:
             info = svc.receipts.lookup(scope, [item_id]).get(item_id)
             deliveries = svc.receipts.deliveries(scope, item_id)
-            if info is None and not deliveries:
+            retrievals = svc.receipts.history(scope, item_id)
+            if info is None and not deliveries and not retrievals:
                 raise InvalidInput(f"unknown item {item_id!r} in this project")
             item: dict[str, Any] = {
                 "item_id": item_id,
                 "current": info.provenance() if info else None,
                 "deliveries": deliveries,
-                "retrievals": svc.receipts.history(scope, item_id),
+                "retrievals": retrievals,
             }
             if info is None:
-                out.warnings.append("item no longer exists in the index; showing delivery history only")
+                out.warnings.append("item is not in the current index (a file-slice id from context_retrieve, or "
+                                    "removed since); showing recorded delivery/retrieval history only")
             if package_id:
                 rows = [r for r in svc.receipts.package_items(scope, package_id) if r["item_id"] == item_id]
                 item["in_package"] = (
