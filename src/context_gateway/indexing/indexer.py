@@ -14,7 +14,7 @@ from typing import Any, Protocol
 from ..code.deps import ImportResolver
 from ..code.symbols import CODE_LANGUAGES, Extraction, ImportDraft, SymbolDraft, detect_language, extract
 from ..config import Settings
-from ..errors import IndexBusy
+from ..errors import IndexBusy, PathViolation
 from ..log import get_logger
 from ..security.paths import PathGuard
 from ..security.secrets import SecretScanner
@@ -23,7 +23,7 @@ from ..storage.scope import ProjectScope
 from ..tokens.counter import TokenCounter
 from ..util import jdumps, now, pid_alive, normalize_text, sha256_bytes, sha256_text, stable_ref
 from .chunker import build_terms, chunk_text
-from .scanner import FileEntry, IgnoreRules, iter_changed_candidates, scan
+from .scanner import FileEntry, IgnoreRules, iter_changed_candidates, read_unlinked, scan
 
 log = get_logger("indexer")
 
@@ -36,8 +36,8 @@ _STALE_HEARTBEAT_S = 120.0
 def _same_bytes(entry: FileEntry, recorded_hash: str | None) -> bool:
     """Equal mtime and size do not prove equal bytes (an edit can restore both): confirm by hash."""
     try:
-        return bool(recorded_hash) and sha256_bytes(entry.abs.read_bytes()) == recorded_hash
-    except OSError:
+        return bool(recorded_hash) and sha256_bytes(read_unlinked(entry)) == recorded_hash
+    except (OSError, PathViolation):
         return False
 
 
@@ -287,7 +287,10 @@ class Indexer:
         cfg = self.settings.indexing
         if entry.size > cfg.max_file_bytes:
             return self._mark_skipped(scope, entry, row, "too_large", "", report)
-        data = entry.abs.read_bytes()
+        try:
+            data = read_unlinked(entry)
+        except PathViolation:  # replaced by a link after discovery: same rule as the scanner, never followed
+            return self._mark_skipped(scope, entry, row, "symlink", "", report)
         raw_hash = sha256_bytes(data)
         if row is not None and row["content_hash"] == raw_hash and row["status"] == "indexed" and not force:
             scope.execute(

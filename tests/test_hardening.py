@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -289,6 +290,45 @@ def test_symlinks_and_junctions_pointing_outside_are_never_indexed(tmp_path: Pat
         assert not [r for r in svc.db.query("SELECT path FROM sources WHERE path LIKE '%leak%'")] and rep.status == "completed"
     finally:
         svc.close()
+
+
+def test_file_replaced_by_outside_link_after_discovery_is_not_read(tmp_path: Path, monkeypatch):
+    from context_gateway.indexing import indexer as indexer_mod
+
+    repo = make_repo(tmp_path / "repo")
+    pkg = repo / "pkg"
+    pkg.mkdir()
+    (pkg / "mod.py").write_text("def inside():\n    return 1\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "mod.py").write_text("def stolen():\n    return 'OUTSIDE-CANARY-race'\n", encoding="utf-8")
+    real_scan = indexer_mod.scan
+
+    def scan_then_swap(*args, **kwargs):  # the directory becomes a link between discovery and the read
+        res = real_scan(*args, **kwargs)
+        shutil.rmtree(pkg)
+        try:
+            os.symlink(outside, pkg, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            if os.name != "nt" or subprocess.run(["cmd", "/c", "mklink", "/J", str(pkg), str(outside)],
+                                                 capture_output=True).returncode:
+                pytest.skip("cannot create symlinks or junctions here")
+        return res
+
+    monkeypatch.setattr(indexer_mod, "scan", scan_then_swap)
+    svc = Services(make_settings(tmp_path), tmp_path)
+    try:
+        svc.projects.register(str(repo), project_id="p")
+        rep = svc.index("p")
+        assert not svc.db.query("SELECT id FROM chunks WHERE content LIKE '%OUTSIDE-CANARY%'")
+        row = svc.db.query_one("SELECT status FROM sources WHERE project_id='p' AND path='pkg/mod.py'")
+        assert row is None or row["status"] != "indexed"
+        assert rep.skipped_reasons.get("symlink", 0) >= 1 and rep.status == "completed"
+        assert svc.search("p", "def inside", mode="lexical") is not None  # the rest of the project still indexes
+    finally:
+        svc.close()
+        if pkg.is_symlink() or pkg.is_junction():
+            os.unlink(pkg) if pkg.is_symlink() else os.rmdir(pkg)
 
 
 def test_oversized_and_binary_files_are_skipped_not_indexed(tmp_path: Path):

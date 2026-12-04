@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import stat
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ from pathlib import Path
 import pathspec
 
 from ..config import IndexingSettings
+from ..errors import PathViolation
 
 DEFAULT_EXCLUDE_DIRS = frozenset(
     {
@@ -157,8 +159,34 @@ def scan(root: Path, rules: IgnoreRules, max_files: int) -> ScanResult:
     return res
 
 
+_JUNCTION_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
 def _is_link(p: Path) -> bool:
     return p.is_symlink() or p.is_junction()
+
+
+def _lstat_link(path: str) -> tuple[bool, os.stat_result]:
+    st = os.lstat(path)
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) == _JUNCTION_TAG, st
+
+
+def read_unlinked(entry: FileEntry) -> bytes:
+    """Read a discovered file without following links. Discovery skips symlinks/junctions, but a path component can be
+    replaced by one before the read: refuse when a component below the root is now a link, or when the opened handle
+    is not the file at that path (swapped and restored). A multi-swap race within these few calls remains possible."""
+    parts = entry.rel.split("/")
+    path = str(entry.abs.parents[len(parts) - 1])
+    with open(entry.abs, "rb") as f:
+        opened = os.fstat(f.fileno())
+        for part in parts:
+            path = os.path.join(path, part)
+            linked, st = _lstat_link(path)
+            if linked:
+                break
+        if linked or not os.path.samestat(opened, st):
+            raise PathViolation(f"{entry.rel!r} is now reached through a symlink or junction; links are not followed")
+        return f.read()
 
 
 def iter_changed_candidates(root: Path, rules: IgnoreRules, rels: list[str]) -> Iterator[tuple[str, FileEntry | None]]:
