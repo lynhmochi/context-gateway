@@ -4,7 +4,9 @@ raises EmbeddingUnavailable, which the EmbeddingService converts into a lexical-
 from __future__ import annotations
 
 import json
+import importlib
 import os
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Literal
@@ -21,24 +23,31 @@ class SentenceTransformersProvider(EmbeddingProvider):
     name = "sentence-transformers"
     min_score = 0.30
     full_score = 0.75
+    retry_s = 30.0  # a failed import/model load is retried after this long (dependency installed, network back)
 
     def __init__(self, model: str | None):
         self.model_name = model or "sentence-transformers/all-MiniLM-L6-v2"
         self.dim = 0
         self._model: Any = None
         self._error: str | None = None
+        self._failed_at = 0.0
 
     @property
     def model_key(self) -> str:
         return f"st-{self.model_name}"
 
     def _load(self) -> None:
-        if self._model is not None or self._error is not None:
+        if self._model is not None:
             return
+        if self._error is not None and time.monotonic() - self._failed_at < self.retry_s:
+            return
+        if self._error is not None:
+            importlib.invalidate_caches()  # a dependency installed since the failure must be importable
+        self._error = None
         try:
             from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
         except ImportError:
-            self._error = "sentence-transformers is not installed (pip install 'context-gateway[embeddings-local]')"
+            self._fail("sentence-transformers is not installed (pip install 'context-gateway[embeddings-local]')")
             return
         try:
             model = SentenceTransformer(self.model_name)
@@ -46,7 +55,10 @@ class SentenceTransformersProvider(EmbeddingProvider):
             self.dim = int(dimension() or 0)
             self._model = model
         except Exception as exc:  # model download/offline failures surface here
-            self._error = f"cannot load model {self.model_name!r}: {exc}"
+            self._fail(f"cannot load model {self.model_name!r}: {exc}")
+
+    def _fail(self, reason: str) -> None:
+        self._error, self._failed_at = reason, time.monotonic()
 
     def check(self) -> ProviderStatus:
         self._load()

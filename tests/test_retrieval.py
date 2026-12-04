@@ -220,6 +220,42 @@ def test_local_sentence_transformer_document_and_query(monkeypatch):
     assert scores[0] == pytest.approx(1.0, abs=1e-5) and scores[1] < scores[0]
 
 
+def test_local_model_failure_is_retried_after_interval_not_cached_forever(monkeypatch):
+    import sys
+    import types
+
+    from context_gateway.embeddings import providers
+    from context_gateway.embeddings.providers import SentenceTransformersProvider
+
+    class FakeModel:
+        def __init__(self, name):
+            fake.attempts += 1
+            if fake.offline:
+                raise OSError("offline: cannot reach model hub")
+
+        def get_sentence_embedding_dimension(self):
+            return 3
+
+        def encode(self, texts, **kw):
+            return [[1.0, 0.0, 0.0] for _ in texts]
+
+    fake = types.ModuleType("sentence_transformers")
+    fake.SentenceTransformer, fake.offline, fake.attempts = FakeModel, False, 0
+    clock = [1000.0]
+    monkeypatch.setattr(providers, "time", types.SimpleNamespace(monotonic=lambda: clock[0]), raising=False)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", None)  # dependency missing: import raises ImportError
+    prov = SentenceTransformersProvider("local-model")
+    assert not prov.check().available and "not installed" in prov.check().reason
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake)  # installed later; offline at first
+    fake.offline = True
+    assert not prov.check().available and fake.attempts == 0  # within the retry interval: cached failure, no reload
+    clock[0] += 3600
+    assert not prov.check().available and "offline" in prov.check().reason and fake.attempts == 1
+    fake.offline = False
+    clock[0] += 3600
+    assert prov.check().available and prov.embed(["x"]) == [[1.0, 0.0, 0.0]] and fake.attempts == 2
+
+
 # ------------------------------------------------------------------------------------------ filters, cache, stages
 def test_filters(svc: Services, project: str, repo: Path):
     assert set(paths(svc.search(project, "user", filters=Filters(languages=["javascript"])))) <= {"web/ui.js", "web/util.js"}
