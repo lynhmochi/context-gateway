@@ -53,11 +53,11 @@ _LEXICAL_METHOD = ("lexical (text-based word-boundary match over indexed chunks;
                    "symbols are not distinguished)")
 _SYNTAX_PARTS = {
     "python": ("python", "Python files are re-read and tokenized so strings and comments are typed separately and "
-               "parameters, keyword arguments, function-local shadows, import-path parts and attributes of unrelated objects "
-               "are filtered"),
+               "parameters, keyword arguments, function-local shadows and import-path parts are filtered (attribute "
+               "accesses are always kept)"),
     "js": ("javascript/typescript", "JavaScript/TypeScript files are re-read and parsed with tree-sitter so strings, "
            "template/JSX text and comments are typed separately and parameters, function-local shadows, object-literal keys "
-           "and attributes of unrelated objects are filtered"),
+           "and JSX attribute names are filtered (member accesses are always kept)"),
 }
 _SYNTAX_TAIL = ("with counts in `filtered`; not type inference: same-named members of different classes are not "
                 "distinguished)")

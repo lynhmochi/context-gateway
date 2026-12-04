@@ -9,7 +9,8 @@ it saved (estimated) and what it left out.
 
 * Runs fully offline over stdio; no cloud services required. Embedding providers that call a network are optional.
 * Model-agnostic. Manages **context only**: it never starts, stops or schedules agents.
-* 26 MCP tools (every tool enumerated in [SPEC §4](docs/SPEC.md); the original brief said "28", the SPEC lists 26) plus
+* 26 MCP tools (every tool enumerated in the original request and [SPEC §4](docs/SPEC.md); an earlier "28" was a
+  miscount, not a requirement) plus
   4 read-only MCP resources.
 * Honest status: see [What is not implemented](#what-is-not-implemented--known-weaknesses) and
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured numbers and their caveats.
@@ -182,7 +183,9 @@ typos fail loudly.
 Counts use `tiktoken` only if its encoding is already cached (or `tokens.tiktoken_mode=auto` allows a download);
 otherwise a documented characters-per-token heuristic is used. Every number is labelled an **estimate** and the active
 method is shown by `doctor` and `token_estimate`. The heuristic under- and over-counts individual chunks by tens of
-percent (measured, see benchmarks): for hard budget guarantees use `tokens.tiktoken_mode=auto`. A fixed 10 % headroom
+percent (measured, see benchmarks). With `tokens.tiktoken_mode=auto` the package fits the budget by the tiktoken count
+for that encoding; that is exact only for models using it and excludes the MCP response envelope and provider billing.
+Texts of any length are counted by the reported method (no silent chars/4 fallback for large inputs). A fixed 10 % headroom
 is reserved. Savings figures are **estimated**, not provider billing, and make no claim about provider-side prompt
 caching.
 
@@ -234,9 +237,13 @@ redacted like other output.
 
 ## Security and data handling
 
-Local-first storage; project-level isolation enforced at a single SQL choke point; workspace boundaries and
-path-traversal protection (including symlinks/junctions); `.env`, keys and credentials are never indexed; secrets are
-detected and redacted; retrieved and agent-written bodies (chunks, extractive summaries, memory content/previews,
+Local-first storage; project-level isolation: scoped SQL must reference an injected `:project_id` (a syntactic guard,
+not a proof that each filter is correct; the public routes are covered by two-project tests); workspace boundaries and
+path-traversal protection (including symlinks/junctions, re-checked when a file is opened); `.env`, keys and credentials
+are never indexed; pattern-based secret detection redacts (or, per `security.memory_secret_policy`, rejects) recognised
+secrets in indexed text and in every persisted memory/task/state field (metadata keys and values, tags, source ids,
+author, links, reasons), but it cannot recognise every secret (bare numbers or unlabelled free text, e.g.
+`DB_PASSWORD=x` inside prose, can pass) and receipt task text and logged queries are stored as given; retrieved and agent-written bodies (chunks, extractive summaries, memory content/previews,
 task summaries/outcomes, packages) are wrapped in `<untrusted-data>` and never executed, while short structured
 fields (titles, paths, tags, signatures, doc/reference lines, the state document) are returned verbatim as data - the
 delimiters label data for the model and are not a guarantee against prompt injection; atomic transactions;
@@ -285,8 +292,9 @@ Each item says what was checked in the last hardening pass and why the remainder
 * **Operations.** The query cache is per process (a cross-process cache could save only 36 ms of a 1.14 s one-shot CLI
   search, so none exists). The watcher is event-driven (watchdog) with a 0.3 s debounce: a single write is searchable after about
   0.45 s and a 200-file burst took one index run. Windows covers junctions only (creating symlinks needs a privilege);
-  the suite also passes on Linux in a non-root container; macOS was not run. A file rewritten with the same size and
-  mtime is not re-indexed until `index --force`. A backup restored on another machine keeps its recorded roots and
+  the suite also passes on Linux in a non-root container; macOS was not run. Unchanged size and mtime no longer skip
+  a file: its bytes are hashed (a same-size rewrite with a restored mtime is re-indexed), which costs a read+hash per
+  file on every incremental run. A backup restored on another machine keeps its recorded roots and
   reports missing ones as `stale_roots`; moving a project needs an explicit `--remap ID=PATH`, which clears its file
   index until you run `index` (memories are kept). Nothing is relocated or guessed automatically.
 * **Output tokens** cannot be observed by an MCP server (`CreateMessageResult` has no usage field); only

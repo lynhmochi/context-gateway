@@ -15,7 +15,7 @@ def server(svc: Services):
     return build_server(svc)
 
 
-# SPEC section 4 enumerates 26 tools (the task brief said 28; the SPEC is authoritative).
+# The original request and SPEC section 4 enumerate 26 tools (an earlier "28" was a miscount).
 SPEC_TOOLS = frozenset("""
 project_register project_get_state project_update_state project_record_decision project_task_history
 memory_search memory_get memory_create memory_update memory_archive memory_link memory_conflicts

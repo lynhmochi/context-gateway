@@ -69,7 +69,7 @@ def register(server: Any, svc: Services) -> None:
         token_budget: Annotated[int | None, Field(ge=200, le=2_000_000, description="Total tokens for the package incl. headroom. Default from config.")] = None,
         previous_context_ids: Annotated[
             list[str] | None,
-            Field(max_length=500, description="package_ids (pkg_...) and/or item ids ('id' or 'id@hash') the subagent already has; unchanged ones are skipped, changed ones re-sent as UPDATED."),
+            Field(max_length=500, description="package_ids (pkg_...) and/or item ids ('id' or 'id@hash', hash = a content hash from a receipt) the subagent already has; unchanged ones are skipped, ones whose content or (memories) status/authority changed are re-sent as UPDATED or listed as revoked."),
         ] = None,
         required_constraints: Annotated[
             list[str] | None, Field(max_length=50, description="Instructions/constraints that must be in the package verbatim.")

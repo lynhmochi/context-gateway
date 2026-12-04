@@ -77,10 +77,12 @@ classes; engines receive their collaborators through the constructor. Tools and 
 One SQLite database per workspace (`<workspace>/.context-gateway/gateway.db`, WAL, `busy_timeout`, foreign keys on).
 Many projects live in the same file; **every row carries `project_id`**.
 
-* **Single enforcement point.** All project-scoped SQL goes through `storage/scope.py::ProjectScope`. The SQL text
-  must reference `:project_id` and the caller cannot supply that parameter, so a query that forgets the filter is
-  rejected rather than leaking. Cross-project reads need an explicit directional grant (`project grant`, CLI-only).
-* **Migrations** (`storage/migrations.py`, versions 1–5, `schema_migrations`): `projects`, `project_grants`,
+* **Single enforcement point.** Project-data SQL goes through `storage/scope.py::ProjectScope` (the project registry,
+  migrations and `doctor` use the database directly). The SQL text must reference `:project_id` and the caller cannot
+  supply that parameter, so a query that omits the placeholder is rejected. The check is syntactic: it cannot prove
+  that a statement filters correctly (`:project_id IS NOT NULL` would pass), so isolation of the public routes rests on
+  that convention plus the two-project tests. Cross-project reads need an explicit directional grant (`project grant`, CLI-only).
+* **Migrations** (`storage/migrations.py`, versions 1–7, `schema_migrations`): `projects`, `project_grants`,
   `sources`, `chunks`, `chunks_fts`, `symbols`, `deps`, `index_runs`, `vectors`, `embedding_cache`,
   `context_receipts`, `receipt_items`, `retrieval_log`, `memories`, `memory_versions`, `memory_links`,
   `memory_conflicts`, `memories_fts`, `tasks`, `usage_events`. A copy of the database is made before a migration is
@@ -103,7 +105,8 @@ Many projects live in the same file; **every row carries `project_id`**.
 
 ### Indexing
 `scanner` (gitignore + config exclusions + generated/dependency dirs + sensitive-file patterns + path/junction
-containment) → `indexer` (hash/mtime skip; per-file transaction) → `chunker` (symbol-aware, ≤ 2400 chars) + `code/symbols`
+containment) → `indexer` (size/mtime pre-check, then a content hash before a file counts as unchanged; the file is
+re-opened without following links; per-file transaction) → `chunker` (symbol-aware, ≤ 2400 chars) + `code/symbols`
 + `code/deps` → secrets redacted → FTS rows → embeddings (inline; a provider failure never fails the run, `backfill`
 repairs later). Files that disappeared are removed from the index. `watcher.py` (optional, `serve --watch`) debounces
 filesystem events into the same incremental run.
@@ -132,8 +135,10 @@ warning. The JSON field names/metadata envelope is not counted. Results are cach
 5. **Verify** on the *rendered* package text with the token counter and downgrade until `used ≤ usable`.
 6. **Receipt**: package id, item ids, hashes, token estimates, timestamp, what was omitted and why.
 
-Required material (task instruction, required constraints, protected decisions) is never truncated: if it alone does
-not fit, the status is `over_budget` and a warning says so.
+Required material (task instruction, required constraints, standing decisions/constraints from
+`MemoryAssemblyProvider`) is never truncated or silently dropped: if it alone does not fit, the status is
+`over_budget`, optional items are omitted with `required_over_budget`, and a warning says so. Decision, constraint and
+protected memories are never condensed (full text or a pointer, with a warning if only a pointer fits).
 
 ### Memory
 `memory_create/update/archive/link` → secret policy → conflict check (heuristic, flags but never overwrites; protected
@@ -143,7 +148,7 @@ context assembly uses (`context_search` itself returns indexed sources only).
 
 ## MCP surface
 
-* **26 tools** (SPEC §4 enumerates 26 names, not the 28 in the original brief) registered by `server/tools_*.py`
+* **26 tools** (the original request and SPEC §4 enumerate 26 names; an earlier "28" was a miscount) registered by `server/tools_*.py`
   through `gateway_tool`, which runs the synchronous engine code in a worker thread, converts `GatewayError` to a
   clean `ToolError("[CODE] message Hint: …")`, and records a `tool_call` analytics event.
 * **4 resources** (`server/resources.py`): `context-gateway://projects` and
@@ -157,9 +162,9 @@ context assembly uses (`context_search` itself returns indexed sources only).
 |---|---|
 | Path traversal / workspace escape | `security/paths.py` resolves and checks containment for every file access; the scanner also rejects symlinks and Windows junctions that resolve outside the root |
 | Sensitive files | `.env`, keys, certificates, credential files are never read or indexed (`indexing.sensitive_patterns`) |
-| Secrets in content | detected and redacted at index time and in memory/state writes (`security.memory_secret_policy`: redact / reject / allow); extra regexes configurable |
+| Secrets in content | pattern-based detection, redacted at index time and, per `security.memory_secret_policy` (redact / reject / allow), in every persisted memory/task/state field (content, title, metadata keys and values including any string value under a credential-named key, tags, source ids, author, links, reasons); extra regexes configurable. It cannot recognise every secret (bare numbers, unlabelled free text) and receipt task text / logged queries are stored as given |
 | Untrusted retrieved text | bodies on every route (chunks, extractive summaries, symbol bodies, memory content/previews, task summaries/outcomes, packages) are wrapped in `<untrusted-data>` blocks (security note in packages); closing tags inside content are neutralised and attribute values (titles, paths) escaped; titles, paths, tags, signatures, doc/reference lines and the state document stay verbatim structured data; the delimiters are labels, not an injection guarantee; the gateway never executes anything it retrieves |
-| Project isolation | `ProjectScope` + explicit grants (see Storage) |
+| Project isolation | `ProjectScope` (syntactic `:project_id` guard, see Storage) + two-project tests + explicit grants |
 | Registered roots | `security.allowed_roots` (empty = any existing directory) |
 | Integrity | transactions, optimistic concurrency (`expected_version`), versioned migrations, backup/restore |
 
@@ -167,7 +172,8 @@ context assembly uses (`context_search` itself returns indexed sources only).
 
 * **Embeddings**: implement `EmbeddingProvider` (`embeddings/base.py`) and register it in `embeddings/providers.py`.
   Built in: `hashing` (default), `sentence-transformers` (optional extra), `openai-compatible` (HTTP), `none`.
-  An unavailable provider degrades to lexical-only with a warning (scenario 17).
+  An unavailable provider degrades to lexical-only with a warning (scenario 17); a failed local model load is retried
+  after 30 s rather than cached for the process lifetime.
 * **Vector backend**: both implementations share the scoped float32 `vectors` table and write path. The default
   caches decoded vectors in Python. `sqlite-vec` calls `vec_distance_cosine` in SQL after restricting project,
   owner type, model, dimension and optional owner IDs, before top-k. Both scan every eligible vector (the Python
