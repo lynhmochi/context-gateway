@@ -273,7 +273,7 @@ class Indexer:
             scope.execute(
                 "INSERT INTO sources (project_id, path, kind, language, size, mtime_ns, modified_at, content_hash, status, error, created_at, indexed_at) "
                 "VALUES (:project_id, :path, 'file', :lang, :size, :mtime, :mod, :h, 'skipped', :err, :t, :t) "
-                "ON CONFLICT(project_id, path) DO UPDATE SET status='skipped', error=:err, size=:size, mtime_ns=:mtime, "
+                "ON CONFLICT(project_id, path) DO UPDATE SET status='skipped', error=:err, language=:lang, size=:size, mtime_ns=:mtime, "
                 "modified_at=:mod, content_hash=:h, indexed_at=:t, chunk_count=0, token_count=0",
                 {"path": entry.rel, "lang": detect_language(entry.rel), "size": entry.size, "mtime": entry.mtime_ns,
                  "mod": entry.mtime_ns / 1e9, "h": raw_hash, "err": reason, "t": now()},
