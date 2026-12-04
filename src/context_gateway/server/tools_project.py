@@ -110,18 +110,19 @@ def register(server: Any, svc: Services) -> None:
             raise InvalidInput("provide state and/or task")
         out: dict[str, Any] = {"project_id": project_id}
         warnings: list[str] = []
-        if state is not None:
-            clean, found = svc.memory.sanitize_payload(state)
-            if found:
-                warnings.append(f"{found} apparent secret(s) in the state patch were handled per policy ({svc.settings.security.memory_secret_policy})")
-            out.update(svc.projects.update_state(project_id, clean, expected_version=expected_version, replace=replace))
-        else:
-            out.update(svc.projects.get_state(project_id))
-        if task is not None:
-            out["task"] = svc.memory.upsert_task(
-                svc.scope(project_id), task_id=task.task_id, title=task.title, status=task.status, summary=task.summary,
-                outcome=task.outcome, memory_ids=task.memory_ids, files=task.files, agent=task.agent,
-            )
+        with svc.db.transaction():  # state and task commit together or not at all
+            if state is not None:
+                clean, found = svc.memory.sanitize_payload(state)
+                if found:
+                    warnings.append(f"{found} apparent secret(s) in the state patch were handled per policy ({svc.settings.security.memory_secret_policy})")
+                out.update(svc.projects.update_state(project_id, clean, expected_version=expected_version, replace=replace))
+            else:
+                out.update(svc.projects.get_state(project_id))
+            if task is not None:
+                out["task"] = svc.memory.upsert_task(
+                    svc.scope(project_id), task_id=task.task_id, title=task.title, status=task.status, summary=task.summary,
+                    outcome=task.outcome, memory_ids=task.memory_ids, files=task.files, agent=task.agent,
+                )
         if warnings:
             out["warnings"] = warnings
         return out

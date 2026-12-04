@@ -693,6 +693,13 @@ async def test_memory_tools_over_mcp(svc: Services, project: str):
         assert st["state"]["phase"] == "beta" and AWS not in str(st) and st["task"]["status"] == "completed"
         bad = await c.call_tool("project_update_state", {"project_id": project, "state": {"x": 1}, "expected_version": 99})
         assert bad.is_error and "VERSION_CONFLICT" in bad.content[0].text
+        before = (await call(c, "project_get_state", {"project_id": project}))["state_version"]
+        for broken_task in ({"status": "completed"}, {"task_id": "task_nope", "status": "completed"}):  # no title / unknown id
+            r = await c.call_tool("project_update_state", {"project_id": project, "state": {"atomic_probe": "changed"},
+                                                           "task": broken_task})
+            assert r.is_error and "INVALID_INPUT" in r.content[0].text
+        after = await call(c, "project_get_state", {"project_id": project})
+        assert after["state_version"] == before and "atomic_probe" not in after["state"]  # nothing half-applied
         hist = await call(c, "project_task_history", {"project_id": project})
         assert hist["total"] == 1
         state = await call(c, "project_get_state", {"project_id": project})
