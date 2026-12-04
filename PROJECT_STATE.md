@@ -7,6 +7,8 @@ Compact, living status of the Context Gateway MCP Server. Requirements: [docs/SP
 The [MIT license](LICENSE) is now included, matching the package metadata (copyright 2026 lynhmochi).
 The development extra requires `pytest-asyncio>=1.3.0` alongside `pytest>=9.0.3`; the former `>=0.23` floor allowed
 old pytest-asyncio releases that fail collection with pytest 9.
+Ignore rules cover local env files (but keep `.env.example`), databases, logs, caches, virtual environments, build
+outputs, coverage and IDE/OS artifacts. The default in-repository `.context-gateway/` data directory remains ignored.
 Final verification and closure are pending the remaining wrap-up changes.
 
 ## Objective
