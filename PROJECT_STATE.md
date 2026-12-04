@@ -66,6 +66,9 @@ Retrieval maintenance: scoring reuses each candidate's word tokens for coverage 
 query normalization and a redundant mode assignment were removed. Ranking rules, modes, fallbacks and defaults
 are unchanged.
 
+Dependency floors: `sentence-transformers>=5.6.0` (CVE-2026-68770 / GHSA-jhr6-gm9c-rqjv) and `pytest>=9.0.3`
+(CVE-2025-71176 / GHSA-6w46-j5rx-g56g) exclude the advisories' affected ranges.
+
 Tools implemented: **26 / 26** (all names enumerated in SPEC §4; asserted by `tests/test_server.py::test_all_spec_tools_are_registered` and, over a real stdio subprocess, by `tests/test_stdio_integration.py`) plus 4 resources: project: `project_register`, `project_get_state`, `project_update_state`, `project_record_decision`, `project_task_history`; memory: `memory_search`, `memory_get`, `memory_create`, `memory_update`, `memory_archive`, `memory_link`, `memory_conflicts`; context: `context_search`, `context_retrieve`, `context_assemble`, `context_diff`, `context_explain`, `context_deduplicate`; code: `code_search`, `code_symbol_lookup`, `code_find_references`, `code_related_files`, `code_repository_map`; tokens: `token_estimate`, `token_budget_check`, `token_usage_report`. Scenarios 1-18 all have tests and pass. CLI: `init`, `index`, `serve [--watch] [--register-cwd]`, `search`, `assemble`, `memory list|inspect|add`, `project list|grants|grant|revoke`, `backup`, `restore`, `doctor`, `stats`, `usage`.
 
 ## Known issues / tech debt
