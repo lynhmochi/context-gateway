@@ -33,6 +33,14 @@ _GENERATED = re.compile(
 _STALE_HEARTBEAT_S = 120.0
 
 
+def _same_bytes(entry: FileEntry, recorded_hash: str | None) -> bool:
+    """Equal mtime and size do not prove equal bytes (an edit can restore both): confirm by hash."""
+    try:
+        return bool(recorded_hash) and sha256_bytes(entry.abs.read_bytes()) == recorded_hash
+    except OSError:
+        return False
+
+
 class ChunkEmbedder(Protocol):
     def embed(self, scope: ProjectScope, items: list[tuple[str, str]]) -> Any: ...
     def store(self, scope: ProjectScope, owner_type: str, rows: list[tuple[int, str]], batch: Any) -> None: ...
@@ -215,6 +223,7 @@ class Indexer:
                 and row["status"] in ("indexed", "skipped")
                 and row["mtime_ns"] == entry.mtime_ns
                 and row["size"] == entry.size
+                and (entry.size > cfg.max_file_bytes or _same_bytes(entry, row["content_hash"]))
             ):
                 report.unchanged += 1
                 continue
@@ -268,6 +277,8 @@ class Indexer:
                 {"path": entry.rel, "lang": detect_language(entry.rel), "size": entry.size, "mtime": entry.mtime_ns,
                  "mod": entry.mtime_ns / 1e9, "h": raw_hash, "err": reason, "t": now()},
             )
+        if row is not None and row["status"] == "indexed":
+            scope.bump_data_version()  # its chunks/symbols are gone: cached retrievals must not serve them
         report.skipped += 1
         report.skipped_reasons[reason] = report.skipped_reasons.get(reason, 0) + 1
         return 0

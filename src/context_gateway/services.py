@@ -72,6 +72,8 @@ class Services:
         self.receipts.add_resolver(MemoryResolver(settings.memory))
         self.assembly.add_provider(MemoryAssemblyProvider(settings.memory))
         self.assembly.memory = self.memory
+        self.assembly.source_check = lambda scope, paths: self.reader.chunk_freshness(
+            scope, self.projects.root_of(scope.project_id), paths)
         self.usage = UsageRecorder(settings, self.db, self.tokens, self.projects.scope)
         self.usage.prune()
         self.watchers = WatcherManager(self)

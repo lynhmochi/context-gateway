@@ -65,6 +65,26 @@ def test_scenario_08_assemble_task_specific_context(svc: Services, project: str)
     assert res.receipt["item_ids"] and res.receipt["token_estimates"]["_package_total"] == res.budget["used"]
 
 
+def test_assembly_verifies_sources_and_omits_changed_files(svc: Services, project: str, repo: Path):
+    import os
+
+    req = AssembleRequest(task="calculate invoice total", budget=4000, include_repo_map=False)
+    assert any(s.cand.path == "app/billing.py" for s in svc.assemble(project, req).placed)
+    p = repo / "app" / "billing.py"
+    st, old = p.stat(), p.read_bytes()
+    p.write_bytes(old.replace(b"total", b"tota1", 1))  # same size, restored mtime: only a content hash notices
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+    res = svc.assemble(project, req)
+    assert not any(s.cand.path == "app/billing.py" for s in res.placed)
+    stale = [o for o in res.omitted if o["reason"] == "source_changed"]
+    assert stale and all(o["location"].startswith("app/billing.py") for o in stale)
+    assert any("source_changed" in w and "app/billing.py" in w for w in res.warnings)
+    svc.settings.assembly.verify_sources = False  # opting out serves the index copy, and says so
+    off = svc.assemble(project, req)
+    assert any(s.cand.path == "app/billing.py" for s in off.placed)
+    assert any("not re-verified" in n for n in off.notes)
+
+
 def test_profiles_change_allocation_and_ranking(svc: Services, project: str):
     assert {"general", "coding", "debugging", "architecture", "testing", "documentation", "research"} <= set(profile_names(svc.settings))
     coding = resolve_profile("coding", svc.settings)

@@ -146,6 +146,23 @@ def test_touched_file_with_same_content_is_not_reindexed(svc: Services, project:
     assert rep.touched == 1 and rep.updated == 0 and rep.indexed == 0
 
 
+def test_same_size_rewrite_with_restored_mtime_is_detected(svc: Services, project: str, repo: Path):
+    p = repo / "app" / "db.py"
+    st, old = p.stat(), p.read_bytes()
+    new = old.replace(b"sqlite3", b"sqlite9", 1)
+    assert len(new) == len(old) and new != old
+    p.write_bytes(new)
+    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))  # size and mtime both look untouched
+    sc = svc.scope(project)
+    assert svc.reader.chunk_freshness(sc, repo, ["app/db.py"]) == {"app/db.py": "stale"}
+    rep = svc.index(project)
+    assert rep.updated == 1
+    assert "sqlite9" in "".join(r["content"] for r in sc.query(
+        "SELECT c.content FROM chunks c JOIN sources s ON s.id = c.source_id WHERE c.project_id = :project_id "
+        "AND s.path = 'app/db.py'"))
+    assert svc.reader.chunk_freshness(sc, repo, ["app/db.py"]) == {"app/db.py": "fresh"}
+
+
 def test_scenario_15_corrupted_and_missing_source_files(svc: Services, repo: Path):
     (repo / "app" / "broken.py").write_text("def broken(:\n    pass\n  oops\n", encoding="utf-8")
     (repo / "app" / "garbage.py").write_bytes(bytes(range(128, 256)) * 40)

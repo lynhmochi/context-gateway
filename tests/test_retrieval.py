@@ -244,6 +244,22 @@ def test_query_cache_and_invalidation(svc: Services, project: str, repo: Path):
     assert not third.cache_hit and paths(third) == ["app/billing.py"]
 
 
+@pytest.mark.parametrize("change", ["binary", "oversize"])
+def test_file_that_becomes_unindexable_invalidates_cached_results(svc: Services, project: str, repo: Path, change: str):
+    q = "calculate invoice total"
+    assert "app/billing.py" in paths(svc.search(project, q)) and svc.search(project, q).cache_hit
+    v0 = svc.scope(project).data_version()
+    p = repo / "app" / "billing.py"
+    if change == "binary":
+        p.write_bytes(b"\x00\x01\x02 calculate invoice total \x00" * 10)
+    else:
+        p.write_text("# calculate invoice total\n" + "x = 1\n" * (svc.settings.indexing.max_file_bytes // 6 + 1), encoding="utf-8")
+    svc.index(project)
+    assert svc.scope(project).data_version() > v0
+    after = svc.search(project, q)
+    assert not after.cache_hit and "app/billing.py" not in paths(after)
+
+
 async def test_progressive_stages_cost_more_tokens(svc: Services, project: str):
     async with Client(build_server(svc)) as c:
         toks = {}
@@ -321,6 +337,21 @@ async def test_retrieve_freshness_stale_missing_and_redaction(svc: Services, pro
         gone = await call(c, "context_retrieve", {"project_id": project, "path": "app/billing.py", "start_line": 1, "end_line": 30})
         assert gone["items"][0]["freshness"] == "missing" and gone["items"][0]["served_from"] == "index"
         assert "calculate_invoice_total" in gone["items"][0]["content"]
+
+
+async def test_live_slice_hashes_describe_the_served_bytes(svc: Services, project: str, repo: Path):
+    import hashlib
+
+    p = repo / "app" / "db.py"
+    indexed = hashlib.sha256(p.read_bytes()).hexdigest()
+    p.write_bytes(p.read_bytes() + b"\nEXTRA_MARKER = 1\n")
+    live = hashlib.sha256(p.read_bytes()).hexdigest()
+    async with Client(build_server(svc)) as c:
+        it = (await call(c, "context_retrieve", {"project_id": project, "path": "app/db.py", "full_source": True}))["items"][0]
+        part = (await call(c, "context_retrieve", {"project_id": project, "path": "app/db.py", "start_line": 1, "end_line": 3}))["items"][0]
+    assert "EXTRA_MARKER" in it["content"] and it["freshness"] == "stale" and it["served_from"] == "disk"
+    assert it["content_hash"] == live and it["index_hash"] == indexed and it["slice_hash"] == live  # whole, unredacted
+    assert part["content_hash"] == live and part["slice_hash"] != live  # a range: file hash and slice hash differ
 
 
 # ------------------------------------------------------------------------------------------ isolation / grants

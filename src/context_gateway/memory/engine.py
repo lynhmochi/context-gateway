@@ -492,9 +492,7 @@ class MemoryEngine:
             )
             if v is None:
                 raise NotFound(f"memory {ref!r} has no version {version}")
-            out.update({"viewing_version": int(v["version"]), "title": v["title"], "content": v["content"], "kind": v["kind"],
-                        "level": int(v["level"]), "status_at_version": v["status"],
-                        "note": f"showing historical version {version}; the current version is {int(r['version'])}"})
+            out = self._version_view(r, v)
         out["links"] = self._links(scope, ref)
         out["open_conflicts"] = self.list_conflicts(scope, status="open", ref=ref, limit=20)
         if include_history:
@@ -508,6 +506,23 @@ class MemoryEngine:
                 for h in rows
             ]
         return out
+
+    _UNRECORDED_AT_VERSION = ("protected", "source_type", "source_uri", "source_id", "author", "last_verified_at", "stale")
+
+    def _version_view(self, r: sqlite3.Row, v: sqlite3.Row) -> dict[str, Any]:
+        """A historical version built only from its snapshot, so hash and authority match the text shown."""
+        text = f"{v['title']}\n{v['content']}"
+        return {
+            "memory_id": r["ref"], "version": int(v["version"]), "viewing_version": int(v["version"]),
+            "current_version": int(r["version"]), "level": int(v["level"]), "level_name": LEVELS.get(int(v["level"]), "?"),
+            "kind": v["kind"], "title": v["title"], "tags": jloads(v["tags_json"], []), "metadata": jloads(v["metadata_json"], {}),
+            "epistemic_status": v["epistemic_status"], "confidence": round(float(v["confidence"]), 3),
+            "importance": round(float(v["importance"]), 3), "status": v["status"], "status_at_version": v["status"],
+            "token_count": self.tokens.count(text), "content_hash": v["content_hash"][:16], "recorded_at": iso(v["created_at"]),
+            "change_reason": v["change_reason"], "changed_by": v["changed_by"], "content": v["content"],
+            "not_recorded_at_version": list(self._UNRECORDED_AT_VERSION),
+            "note": f"showing historical version {int(v['version'])} from its snapshot; the current version is {int(r['version'])}",
+        }
 
     def list(
         self, scope: ProjectScope, *, levels: list[int] | None = None, kinds: list[str] | None = None,

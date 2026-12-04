@@ -41,6 +41,7 @@ _REASON_TEXT = {
     "budget": "did not fit the token budget",
     "required_over_budget": "required content alone exceeds the budget",
     "low_marginal_value": "compact strategy: adds little beyond what is already included",
+    "source_changed": "its file changed or vanished on disk since indexing (re-index to include current content)",
 }
 _STRATEGIES = ("fill", "compact")
 _TERM_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}|\d+(?:\.\d+)?")
@@ -270,6 +271,8 @@ class AssemblyEngine:
         self.intel = intel
         self.providers: list[ContextProvider] = []
         self.memory: Any = None  # MemoryEngine, wired by Services; used for conflict warnings
+        # (scope, paths) -> {path: fresh|stale|missing}, wired by Services; used when assembly.verify_sources is on
+        self.source_check: Callable[[ProjectScope, list[str]], dict[str, str]] | None = None
 
     def add_provider(self, provider: ContextProvider) -> None:
         self.providers.append(provider)
@@ -347,6 +350,41 @@ class AssemblyEngine:
         return c.score * boost
 
     # ------------------------------------------------------------------ dedup / filtering
+    def _verify_sources(
+        self, scope: ProjectScope, slots: list[Slot], warnings: list[str], notes: list[str]
+    ) -> tuple[list[Slot], list[Slot], dict[str, Any]]:
+        """assembly.verify_sources: re-hash the file behind every indexed candidate; an item whose file changed or
+        vanished since indexing is left out with reason 'source_changed' (never silently, never a required item)."""
+        files = sorted({s.cand.path for s in slots if s.cand.path and _item_type(s.cand) == "chunk"})
+        info: dict[str, Any] = {"verified": False, "files_checked": 0, "changed_files": [], "ms": 0.0}
+        if not files:
+            return slots, [], info
+        if not self.settings.assembly.verify_sources or self.source_check is None:
+            notes.append("indexed file content was not re-verified against disk (assembly.verify_sources is off); "
+                         "it reflects the last index run and may be outdated")
+            return slots, [], info
+        t0 = now()
+        bad = {p: st for p, st in self.source_check(scope, files).items() if st != "fresh"}
+        info.update(verified=True, files_checked=len(files), changed_files=sorted(bad), ms=round((now() - t0) * 1000, 2))
+        keep: list[Slot] = []
+        out: list[Slot] = []
+        for s in slots:
+            st = bad.get(s.cand.path or "") if _item_type(s.cand) == "chunk" else None
+            if st is None:
+                keep.append(s)
+            elif s.required:
+                keep.append(s)
+                warnings.append(f"required item {s.cand.item_id} comes from {s.cand.path}, which is {st} on disk since indexing")
+            else:
+                s.drop_reason, s.drop_detail = "source_changed", f"{s.cand.path} is {st} on disk since indexing"
+                out.append(s)
+        if out:
+            warnings.append(
+                f"{len(out)} indexed item(s) were left out because their file changed or vanished since indexing "
+                f"(reason 'source_changed' in omitted): {', '.join(sorted(bad))}; re-index to include current content"
+            )
+        return keep, out, info
+
     def _filter(
         self, slots: list[Slot], previous: PreviousContext, min_relevance: float
     ) -> tuple[list[Slot], list[Slot]]:
@@ -474,12 +512,20 @@ class AssemblyEngine:
         uniq: dict[str, Candidate] = {}
         for c in cands:  # a provider and the search can return the same item: keep the better-scored one
             cur = uniq.get(c.item_id)
-            if cur is None or c.score > cur.score:
-                if cur is not None and cur.extra.get("required"):
-                    c.extra["required"] = True  # the search hit must not shed a provider's required marker
+            if cur is None:
                 uniq[c.item_id] = c
+                continue
+            keep, other = (c, cur) if c.score > cur.score else (cur, c)
+            for flag in ("required", "no_condense"):  # whichever copy wins must keep both copies' safety markers
+                if other.extra.get(flag):
+                    keep.extra[flag] = True
+            if "state_hash" not in keep.extra and "state_hash" in other.extra:
+                keep.extra["state_hash"] = other.extra["state_hash"]
+            uniq[c.item_id] = keep
         slots = [Slot(c, self.categorize(c), self._adjust(c, profile), wrap, self.tokens) for c in uniq.values()]
+        slots, stale, verification = self._verify_sources(scope, slots, warnings, notes)
         kept, dropped = self._filter(slots, previous, cfg.min_relevance)
+        dropped.extend(stale)
 
         # fixed content: task objective and coordinator-supplied constraints are never truncated or deduplicated
         task_text = f"## TASK OBJECTIVE\n{task}" + (f"\nRole: {one_line(req.role, 80)}" if req.role else "")
@@ -601,7 +647,8 @@ class AssemblyEngine:
             self._downgrade(min((s for s in state.placed if not s.required), key=lambda s: s.adj), state)
             text, total, omitted_lines = with_omissions()
         status = "ok" if total <= usable else "over_budget"
-        warnings.extend(change_notices(mem_changes, {s.cand.item_id for s in state.placed if s.rep in ("full", "condensed")}))
+        final_notices = change_notices(mem_changes, {s.cand.item_id for s in state.placed if s.rep in ("full", "condensed")})
+        warnings.extend(final_notices)
         if status == "over_budget" and not over_budget:
             warnings.append(f"package is ~{total} tokens, above the usable budget {usable}; required content could not be reduced")
         if total > budget:
@@ -661,7 +708,9 @@ class AssemblyEngine:
                     f"({', '.join(s.cand.item_id for s in lost[:5])}); raise the budget or fetch them with memory_get"
                 )
         if not state.placed:
-            if dedup["removed"]:
+            if final_notices:
+                notes.append("no new context items; the package carries changes to earlier deliveries that must be applied")
+            elif dedup["removed"]:
                 notes.append("everything relevant was already supplied (see 'deduplicated'); nothing new to send")
             else:
                 status = "empty" if status == "ok" else status
@@ -716,6 +765,7 @@ class AssemblyEngine:
             "warnings": warnings,
             "notes": notes,
             "retrieval": {"candidates_considered": considered, "latency_ms": round(retrieval_ms, 2)},
+            "source_verification": verification,
         }
         self.receipts.save(
             scope, package_id=package_id, task=task, role=req.role, profile=profile.name, budget=budget,

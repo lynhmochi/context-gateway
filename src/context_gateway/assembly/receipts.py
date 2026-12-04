@@ -25,15 +25,17 @@ def _state_change(before: str | None, after: str | None) -> dict[str, Any]:
 
 
 def change_notices(changes: list[tuple[str, str, str]], resent: set[str]) -> list[str]:
-    """Package lines for previously delivered memories that were revoked, or changed and not re-sent."""
+    """Package lines for previously delivered memories that were revoked, or changed and not re-sent. Every one is
+    listed (no cap): the lines are part of the package text, so their cost is in the package's token accounting."""
     revoked = [f"{i} ({d})" for i, k, d in changes if k == "revoked"]
     changed = [f"{i} ({d})" for i, k, d in changes if k == "changed" and i not in resent]
     out = []
     if revoked:
-        out.append("REVOKED - previously delivered memory(ies) no longer apply; disregard them: " + ", ".join(revoked[:20]))
+        out.append(f"REVOKED - {len(revoked)} previously delivered memory(ies) no longer apply; disregard them: "
+                   + ", ".join(revoked))
     if changed:
-        out.append("CHANGED - previously delivered memory(ies) changed status/authority/content and are not re-sent "
-                   "here; re-fetch with memory_get before relying on them: " + ", ".join(changed[:20]))
+        out.append(f"CHANGED - {len(changed)} previously delivered memory(ies) changed status/authority/content and are "
+                   "not re-sent here; re-fetch with memory_get before relying on them: " + ", ".join(changed))
     return out
 
 
@@ -295,7 +297,17 @@ class ReceiptStore:
         for raw in bare:
             ref, _, hp = raw.partition("@")
             if hp:
-                out.items[ref] = Prev(hash=hp.lower(), rank=RANK["full"], prefix=True)
+                hp = hp.lower()
+                row = scope.query_one(  # the delivery this hash names also tells us the memory state it carried
+                    "SELECT content_hash, package_id, state_hash FROM receipt_items WHERE project_id = :project_id "
+                    "AND item_id = :i AND item_type IN ('chunk','memory') AND substr(content_hash, 1, length(:hp)) = :hp "
+                    "ORDER BY id DESC LIMIT 1",
+                    {"i": ref, "hp": hp},
+                )
+                if row is not None and row["state_hash"] is not None:
+                    out.items[ref] = Prev(row["content_hash"], RANK["full"], row["package_id"], state=row["state_hash"])
+                else:
+                    out.items[ref] = Prev(hash=hp, rank=RANK["full"], prefix=True)
                 continue
             row = scope.query_one(
                 "SELECT content_hash, representation, package_id, state_hash FROM receipt_items WHERE project_id = :project_id "

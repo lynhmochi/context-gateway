@@ -499,8 +499,81 @@ def test_authority_change_and_archival_invalidate_earlier_deliveries(svc: Servic
     after = svc.assemble(project, AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False,
                                                    previous_context_ids=[follow.package_id]))
     assert mid not in after.receipt["memory_ids"]
-    assert f"REVOKED - previously delivered memory(ies) no longer apply; disregard them: {mid} (archived)" in after.text
+    assert f"REVOKED - 1 previously delivered memory(ies) no longer apply; disregard them: {mid} (archived)" in after.text
     assert any(w.startswith("REVOKED") for w in after.warnings)
+
+
+def test_task_relevant_standing_memory_stays_required_when_search_outscores_provider(svc: Services, project: str, scope):
+    target = svc.memory.create(scope, title="Refund ledger rounding", content="Refund ledger rounding uses banker rounding; sentinel_target.",
+                               kind="constraint", importance=1, metadata={"always_include": True})["memory"]["memory_id"]
+    for i in range(12):
+        svc.memory.create(scope, title=f"Standing rule {i:02d}", content=f"Keep opaque invariant sentinel_{i:02d}.",
+                          kind="constraint", importance=1, on_conflict="ignore", metadata={"always_include": True})
+    task = "Refund ledger rounding banker rounding"
+    search_copy = next(c for c in mem_search(svc, project, task).items if c.item_id == target)
+    assert search_copy.score > 0.7 and not search_copy.extra.get("required")  # the search copy wins the merge
+    tight = svc.assemble(project, AssembleRequest(task=task, budget=300, include_repo_map=False))
+    slot = next(s for s in tight.placed if s.cand.item_id == target)
+    assert slot.required and slot.rep == "full" and "sentinel_target" in tight.text
+    assert all(f"sentinel_{i:02d}" in tight.text for i in range(12)) and tight.status == "over_budget"
+
+
+def test_every_revoked_delivery_is_listed_and_paid_for(svc: Services, project: str, scope):
+    mids = [svc.memory.create(scope, title=f"Standing rule {i:02d}", content=f"Keep opaque invariant sentinel_{i:02d}.",
+                              kind="constraint", importance=1, on_conflict="ignore",
+                              metadata={"always_include": True})["memory"]["memory_id"] for i in range(22)]
+    pkg = svc.assemble(project, AssembleRequest(task="paint interface purple", budget=20000, include_repo_map=False))
+    assert set(mids) <= set(pkg.receipt["memory_ids"])
+    for m in mids:
+        svc.memory.archive(scope, m, reason="obsolete")
+    for budget, status in ((20000, "ok"), (200, "over_budget")):
+        after = svc.assemble(project, AssembleRequest(task="paint interface purple", budget=budget, include_repo_map=False,
+                                                       previous_context_ids=[pkg.package_id]))
+        line = next(x for x in after.text.splitlines() if x.startswith("- REVOKED"))
+        assert line.startswith("- REVOKED - 22 previously delivered") and all(f"{m} (archived)" in line for m in mids)
+        assert any(w.startswith("REVOKED - 22") and all(m in w for m in mids) for w in after.warnings)
+        assert after.budget["used"] == svc.tokens.count(after.text)  # the notice is in the accounted package text
+        assert after.status == status and after.budget["within_budget"] is (status == "ok")
+
+
+def test_memory_state_from_pre_v6_receipts_is_redelivered_not_assumed(tmp_path: Path, repo: Path):
+    """A v5 database (receipt_items without state_hash) upgraded in place: earlier deliveries of memories have unknown
+    state, so the memory is re-sent once rather than reported 'already supplied'; history is never back-filled."""
+    import sqlite3
+
+    settings = make_settings(tmp_path)
+    s = Services(settings, tmp_path)
+    s.projects.register(str(repo), project_id="proj-a")
+    s.index("proj-a")
+    sc = s.scope("proj-a")
+    mid = s.memory.create(sc, title="Blue invariant", content="Replacement blue invariant holds for every order.",
+                          epistemic_status="verified", tags=["alpha"])["memory"]["memory_id"]
+    s.memory.update(sc, mid, tags=["beta"], epistemic_status="hypothesis")
+    pkg = s.assemble("proj-a", AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False))
+    assert mid in pkg.receipt["memory_ids"]
+    db_path = Path(s.db.path)
+    s.close()
+    con = sqlite3.connect(db_path)  # downgrade to the exact v5 shape: drop the v6 column and its migration record
+    con.execute("ALTER TABLE receipt_items DROP COLUMN state_hash")
+    con.execute("DELETE FROM schema_migrations WHERE version >= 6")
+    con.commit()
+    con.close()
+    s2 = Services(settings, tmp_path)
+    try:
+        assert s2.applied_migrations == [6]
+        sc2 = s2.scope("proj-a")
+        assert s2.db.scalar("SELECT COUNT(*) FROM receipt_items WHERE state_hash IS NOT NULL", default=0) == 0
+        again = s2.assemble("proj-a", AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False,
+                                                       previous_context_ids=[pkg.package_id]))
+        assert mid in again.receipt["memory_ids"] and "Replacement blue invariant holds" in again.text
+        third = s2.assemble("proj-a", AssembleRequest(task="Replacement blue invariant", budget=4000, include_repo_map=False,
+                                                       previous_context_ids=[again.package_id]))
+        assert mid not in third.receipt["memory_ids"]  # once re-sent with a recorded state, it is deduplicated again
+        v1 = s2.memory.get(sc2, mid, version=1)
+        assert v1["tags"] == ["alpha"] and v1["epistemic_status"] == "verified" and v1["current_version"] == 2
+        assert "protected" not in v1 and "source_uri" not in v1 and "protected" in v1["not_recorded_at_version"]
+    finally:
+        s2.close()
 
 
 def test_stale_memory_is_flagged_and_verification_resets_it(tmp_path: Path, repo: Path):
