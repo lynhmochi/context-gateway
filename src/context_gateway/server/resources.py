@@ -1,7 +1,8 @@
 """MCP resources: stable, read-only project information a client can read instead of calling tools repeatedly.
 
 Resources never carry file or memory *bodies* (no chunk text, no memory content/preview/metadata). They do include
-titles and the freeform project state / task summaries, which are agent- or user-written text: treat them as data too.
+titles, the freeform project state and recent tasks, which are agent- or user-written text: task summaries/outcomes
+are wrapped as untrusted data like memory text; titles and the state document are verbatim data.
 Use context_retrieve / memory_get (which wrap content as untrusted data) for bodies.
 """
 
@@ -11,6 +12,7 @@ from typing import Any
 
 from ..code.git import changed_files
 from ..services import Services
+from .common import wrap_task
 from .runtime import gateway_resource
 
 URI_PROJECTS = "context-gateway://projects"
@@ -26,13 +28,14 @@ def register(server: Any, svc: Services) -> None:
 
     @gateway_resource(
         server, svc, URI_STATE, "project-state",
-        "Project state document, index status, memory counts and recent tasks (same data as project_get_state).",
+        "Project state document, index status, memory counts and recent tasks (same data as project_get_state; task "
+        "summaries/outcomes wrapped as untrusted data).",
     )
     def project_state(project_id: str) -> dict[str, Any]:
         out: dict[str, Any] = {**svc.projects.get(project_id), **svc.projects.get_state(project_id), "index": svc.index_status(project_id)}
         scope = svc.scope(project_id)
         out["memory"] = svc.memory.counts(scope)
-        out["recent_tasks"] = svc.memory.recent_tasks(scope, 5)
+        out["recent_tasks"] = [wrap_task(svc, t) for t in svc.memory.recent_tasks(scope, 5)]
         return out
 
     @gateway_resource(

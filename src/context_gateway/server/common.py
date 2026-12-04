@@ -10,9 +10,36 @@ from pydantic import Field
 from ..code.git import changed_files
 from ..errors import InvalidInput
 from ..retrieval.types import Filters
+from ..security.untrusted import detect_injection, wrap_untrusted
 from ..services import Services
 
 PID = Annotated[str, Field(description="Project id returned by project_register.", min_length=1, max_length=64)]
+
+
+def wrap_memory(svc: Services, m: dict[str, Any]) -> dict[str, Any]:
+    """Memory text (full content or the archive preview) is untrusted data when it reaches a model: label it and flag
+    injection-looking content. Titles, tags and metadata stay verbatim structured fields."""
+    if not svc.settings.security.wrap_untrusted:
+        return m
+    source = f"memory/L{m['level']} {m['kind']}: {m['title']}"
+    for key in ("content", "preview"):
+        if isinstance(m.get(key), str):
+            m[key] = wrap_untrusted(m[key], item_id=m["memory_id"], source=source, kind="memory",
+                                    suspicious=bool(detect_injection(m[key])))
+            m["content_wrapped"] = True
+    return m
+
+
+def wrap_task(svc: Services, t: dict[str, Any]) -> dict[str, Any]:
+    """Task summary/outcome are agent-written prose: wrapped like memory text. The title stays a verbatim label."""
+    if not svc.settings.security.wrap_untrusted:
+        return t
+    for key in ("summary", "outcome"):
+        if isinstance(t.get(key), str) and t[key]:
+            t[key] = wrap_untrusted(t[key], item_id=t["task_id"], source=f"task {key}: {t['title']}", kind="task",
+                                    suspicious=bool(detect_injection(t[key])))
+            t["text_wrapped"] = True
+    return t
 
 
 def parse_when(text: str | None) -> float | None:

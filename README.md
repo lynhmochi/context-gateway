@@ -236,7 +236,10 @@ redacted like other output.
 
 Local-first storage; project-level isolation enforced at a single SQL choke point; workspace boundaries and
 path-traversal protection (including symlinks/junctions); `.env`, keys and credentials are never indexed; secrets are
-detected and redacted; retrieved content is wrapped in `<untrusted-data>` and never executed; atomic transactions;
+detected and redacted; retrieved and agent-written bodies (chunks, extractive summaries, memory content/previews,
+task summaries/outcomes, packages) are wrapped in `<untrusted-data>` and never executed, while short structured
+fields (titles, paths, tags, signatures, doc/reference lines, the state document) are returned verbatim as data - the
+delimiters label data for the model and are not a guarantee against prompt injection; atomic transactions;
 versioned migrations; `context-gateway backup` / `restore` (restore with the server stopped). Details:
 [ARCHITECTURE.md](ARCHITECTURE.md#security-model).
 

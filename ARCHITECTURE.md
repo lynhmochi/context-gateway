@@ -158,7 +158,7 @@ context assembly uses (`context_search` itself returns indexed sources only).
 | Path traversal / workspace escape | `security/paths.py` resolves and checks containment for every file access; the scanner also rejects symlinks and Windows junctions that resolve outside the root |
 | Sensitive files | `.env`, keys, certificates, credential files are never read or indexed (`indexing.sensitive_patterns`) |
 | Secrets in content | detected and redacted at index time and in memory/state writes (`security.memory_secret_policy`: redact / reject / allow); extra regexes configurable |
-| Untrusted retrieved text | wrapped in `<untrusted-data>` blocks with a security note; closing tags inside content are neutralised; the gateway never executes anything it retrieves |
+| Untrusted retrieved text | bodies on every route (chunks, extractive summaries, symbol bodies, memory content/previews, task summaries/outcomes, packages) are wrapped in `<untrusted-data>` blocks (security note in packages); closing tags inside content are neutralised and attribute values (titles, paths) escaped; titles, paths, tags, signatures, doc/reference lines and the state document stay verbatim structured data; the delimiters are labels, not an injection guarantee; the gateway never executes anything it retrieves |
 | Project isolation | `ProjectScope` + explicit grants (see Storage) |
 | Registered roots | `security.allowed_roots` (empty = any existing directory) |
 | Integrity | transactions, optimistic concurrency (`expected_version`), versioned migrations, backup/restore |

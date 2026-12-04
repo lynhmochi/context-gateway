@@ -66,8 +66,9 @@ class TaskView(Sparse):
     task_id: str
     title: str
     status: str = Field(description="planned | in_progress | completed | failed | abandoned")
-    summary: str | None = None
-    outcome: str | None = None
+    summary: str | None = Field(default=None, description="Agent-written prose; wrapped as untrusted data when text_wrapped.")
+    outcome: str | None = Field(default=None, description="Agent-written prose; wrapped as untrusted data when text_wrapped.")
+    text_wrapped: bool | None = None
     memory_ids: list[str] | None = None
     files: list[str] | None = None
     agent: str | None = None
@@ -136,8 +137,8 @@ class MemoryView(Sparse):
     archived_at: str | None = None
     stale: bool | None = None
     content: str | None = Field(default=None, description="The memory text; wrapped as untrusted data when content_wrapped.")
-    content_wrapped: bool | None = None
-    preview: str | None = Field(default=None, description="Short excerpt, returned instead of content by archive.")
+    content_wrapped: bool | None = Field(default=None, description="True when content/preview are inside <untrusted-data> blocks.")
+    preview: str | None = Field(default=None, description="Short excerpt, returned instead of content by archive; wrapped like content.")
     links: dict[str, Any] | None = None
     open_conflicts: list[dict[str, Any]] | None = None
     history: list[dict[str, Any]] | None = Field(default=None, description="Version history (metadata only).")

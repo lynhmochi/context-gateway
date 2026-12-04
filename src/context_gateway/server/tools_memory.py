@@ -12,9 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..errors import InvalidInput
 from ..models import ConflictsOut, MemoryChangeOut, MemoryGetOut, MemoryLinkOut, MemoryWriteOut, SearchOut
-from ..security.untrusted import detect_injection, wrap_untrusted
 from ..services import Services
-from .common import PID, build_filters
+from .common import PID, build_filters, wrap_memory
 from .runtime import gateway_tool
 from .tools_context import Stage, search_response
 
@@ -28,19 +27,6 @@ class LinkSpec(BaseModel):
     to: str = Field(max_length=80, description="Target memory id.")
     relation: str = Field(default="related_to", max_length=30)
     note: str | None = Field(default=None, max_length=300)
-
-
-def _wrap(svc: Services, m: dict[str, Any]) -> dict[str, Any]:
-    """Memory text is untrusted data when it reaches a model: label it, flag injection-looking content."""
-    if not svc.settings.security.wrap_untrusted or "content" not in m:
-        return m
-    text = m["content"]
-    m["content"] = wrap_untrusted(
-        text, item_id=m["memory_id"], source=f"memory/L{m['level']} {m['kind']}: {m['title']}", kind="memory",
-        suspicious=bool(detect_injection(text)),
-    )
-    m["content_wrapped"] = True
-    return m
 
 
 def register(server: Any, svc: Services) -> None:
@@ -89,7 +75,7 @@ def register(server: Any, svc: Services) -> None:
         svc,
         "memory_get",
         "Fetch one memory by id with its links, open conflicts and (optionally) full version history; or a past "
-        "version via `version`. Content is wrapped as untrusted data.",
+        "version via `version`. Content is wrapped as untrusted data (as on every route that returns memory text).",
     )
     def memory_get(
         project_id: PID,
@@ -100,7 +86,7 @@ def register(server: Any, svc: Services) -> None:
     ) -> MemoryGetOut:
         t0 = time.perf_counter()
         scope = svc.readable_scope(project_id, source_project_id)
-        out = _wrap(svc, mem.get(scope, memory_id, include_history=include_history, version=version))
+        out = wrap_memory(svc, mem.get(scope, memory_id, include_history=include_history, version=version))
         not_logged = svc.receipts.log_retrievals(
             scope, "memory_get", None,
             [(memory_id, memory_id, out["content_hash"], None, "memory" if version is None else "memory_version")])
@@ -148,6 +134,7 @@ def register(server: Any, svc: Services) -> None:
             source_type=source_type, source_uri=source_uri, author=author, parent=parent_id, supersedes=supersedes,
             links=[ln.model_dump(exclude_none=True) for ln in links or []], dedupe=dedupe, on_conflict=on_conflict,
         )
+        wrap_memory(svc, out["memory"])
         return MemoryWriteOut.model_validate({"project_id": project_id, **out})
 
     @gateway_tool(
@@ -183,6 +170,7 @@ def register(server: Any, svc: Services) -> None:
             protected=protected, verify=verify, change_reason=change_reason, changed_by=changed_by,
             expected_version=expected_version, on_conflict=on_conflict,
         )
+        wrap_memory(svc, out["memory"])
         return MemoryChangeOut.model_validate({"project_id": project_id, **out})
 
     @gateway_tool(
@@ -201,6 +189,7 @@ def register(server: Any, svc: Services) -> None:
         expected_version: Annotated[int | None, Field(ge=1)] = None,
     ) -> MemoryChangeOut:
         out = mem.archive(svc.scope(project_id), memory_id, reason=reason, restore=restore, by=by, expected_version=expected_version)
+        wrap_memory(svc, out["memory"])
         return MemoryChangeOut.model_validate({"project_id": project_id, **out})
 
     @gateway_tool(

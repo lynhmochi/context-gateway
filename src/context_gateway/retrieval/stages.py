@@ -130,6 +130,9 @@ def render(
             cost = item["token_estimate"]
         elif stage == "summary":
             summary = summarize(c.content, c.kind, c.symbols)
+            if wrap:  # an extract of retrieved content is retrieved content
+                summary = wrap_untrusted(summary, item_id=c.item_id, source=c.location, kind=c.kind,
+                                         suspicious=bool(detect_injection(c.content)))
             item["representation"] = "summary"
             item["summary"] = summary
             item["summary_method"] = "extractive"
