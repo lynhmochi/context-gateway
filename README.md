@@ -122,6 +122,10 @@ Resources (stable info without a tool call, metadata only): `context-gateway://p
 `context-gateway://project/{project_id}/state`, `.../decisions`, `.../repository-map`.
 
 Tool results are returned both as structured content and, because the MCP SDK duplicates it, as a JSON text block.
+Every tool publishes a closed input schema and a typed output schema. Unknown argument names (top-level or inside
+`task`/`links`/`items` objects) are rejected, and values must have their exact JSON type: `"5"` is not an integer and `1`
+is not a boolean (an integer is accepted for a float). The one exception is inherited from the MCP SDK: an array or
+object argument sent as a JSON-encoded string is decoded. User-supplied `metadata` and `state` stay free-form objects.
 `context_assemble` returns the package text (default `output="text"`) with a compact budget/receipt envelope; pass
 `output="structured"` or `"both"` for full detail. Measured sizes are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 

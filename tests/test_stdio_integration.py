@@ -99,6 +99,41 @@ async def test_real_stdio_server_exposes_all_tools_and_serves_every_group(tmp_pa
         assert len((await c.list_tools()).tools) == 26  # still alive after the errors
 
 
+async def test_real_stdio_tool_contracts_reject_unknown_and_lax_arguments_and_type_every_result(tmp_path: Path):
+    ws = make_repo(tmp_path / "ws")
+    async with Client(stdio_client(params(ws))) as c:
+        tools = (await c.list_tools()).tools
+        assert len(tools) == 26
+        for t in tools:
+            assert t.input_schema.get("additionalProperties") is False, t.name
+            for name, sub in t.input_schema.get("$defs", {}).items():
+                assert sub.get("additionalProperties") is False, (t.name, name)
+            assert (t.output_schema or {}).get("properties"), t.name  # no untyped object results
+        mem_schema = next(t for t in tools if t.name == "memory_get").output_schema
+        assert "memory_id" in json.dumps(mem_schema) and "epistemic_status" in json.dumps(mem_schema)
+
+        await call(c, "project_register", {"root_path": str(ws), "project_id": "s", "index": False})
+        for name, args, field in [
+            ("project_get_state", {"project_id": "s", "typo_unrecognized": True}, "typo_unrecognized"),
+            ("context_search", {"project_id": "s", "query": "login", "limit": "1"}, "limit"),
+            ("context_search", {"project_id": "s", "query": "login", "limit": 1.0}, "limit"),
+            ("memory_search", {"project_id": "s", "query": "x", "include_archived": 1}, "include_archived"),
+            ("project_update_state", {"project_id": "s", "task": {"title": "t", "typo": 1}}, "typo"),
+        ]:
+            r = await c.call_tool(name, args)
+            assert r.is_error and field in r.content[0].text, (name, args, r.content)
+
+        meta = {"any_key": {"nested": [1, "x"]}, "Free Form": True}
+        m = await call(c, "memory_create", {"project_id": "s", "title": "Open metadata", "content": "metadata stays open",
+                                            "metadata": meta})
+        assert m["memory"]["metadata"] == meta
+        r = await c.call_tool("memory_get", {"project_id": "s", "memory_id": m["memory"]["memory_id"]})
+        assert json.loads(r.content[0].text) == r.structured_content  # text and structured forms agree, no null padding
+        # documented SDK compatibility: an array argument sent as JSON text is still decoded
+        got = await call(c, "memory_search", {"project_id": "s", "query": "metadata", "kinds": '["note"]'})
+        assert got["results"]
+
+
 async def test_stdio_server_stdout_carries_only_protocol_frames(tmp_path: Path):
     """A stray print() on stdout would corrupt the JSON-RPC stream; send a raw request and check every line parses."""
     ws = make_repo(tmp_path / "ws")

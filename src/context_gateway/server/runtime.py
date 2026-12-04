@@ -9,6 +9,8 @@ import time
 from collections.abc import Callable
 from typing import Any, TypeVar
 
+from pydantic import ConfigDict
+
 from ..errors import GatewayError
 from ..log import get_logger
 from ..services import Services
@@ -63,9 +65,23 @@ def gateway_tool(server: Any, svc: Services, name: str, description: str) -> Cal
                         log.debug("analytics hook failed", exc_info=True)
 
         server.tool(name=name, description=description)(wrapper)
+        _strict_arguments(server, name)
         return fn
 
     return deco
+
+
+def _strict_arguments(server: Any, name: str) -> None:
+    """Reject unknown argument names and lax coercions ("1" for an int, 1 for a bool) instead of silently accepting
+    them. The SDK still decodes a JSON-encoded array/object passed as a string (a known client quirk); nested input
+    models opt in to strict mode in their own config."""
+    tool = server._tool_manager.get_tool(name)
+    lax = tool.fn_metadata.arg_model
+    strict = type(lax.__name__, (lax,), {"__module__": lax.__module__,
+                                         "model_config": ConfigDict(**{**lax.model_config, "extra": "forbid",
+                                                                       "strict": True})})
+    tool.fn_metadata.arg_model = strict
+    tool.parameters = strict.model_json_schema(by_alias=True)
 
 
 def gateway_resource(server: Any, svc: Services, uri: str, name: str, description: str) -> Callable[[F], F]:

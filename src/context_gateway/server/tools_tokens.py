@@ -21,7 +21,7 @@ _KIND_CATEGORY = {"code": "code", "config": "code", "doc": "project_knowledge", 
 
 
 class TextItem(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
     text: str = Field(max_length=2_000_000)
     id: str | None = Field(default=None, max_length=200, description="Label for this text in the results.")
     category: str | None = Field(default=None, description="Budget category: " + ", ".join(CONTENT_CATEGORIES))
