@@ -19,6 +19,7 @@ It manages **context only**, never agent lifecycle.
 | Secrets redacted at index time (default); sensitive files (.env, keys) never indexed | Never store credentials in the context DB |
 | Token counts: tiktoken only if its encoding file is already cached, else documented chars/4 heuristic; always labelled ESTIMATE | Works offline, honest |
 | Tool functions are sync; `gateway_tool` runs them in a thread, maps `GatewayError` -> `ToolError("[CODE] msg Hint: ..")` | Clean errors, no tracebacks to the model |
+| MCP startup/tool guidance recommends task-scoped `context_assemble(strategy="compact", token_budget=3000)` before broad reads for unfamiliar work, resumption or handoff; skip known-file/single-symbol/non-repository tasks, open only needed cited files, and reuse receipt IDs only when the receiving agent has the package content | Advisory, not enforced tool use or conversation-history shrinking; the default strategy remains `fill` |
 | Windows: never `os.kill(pid, 0)` (it terminates the process); `pid_alive` uses `OpenProcess` | Learned the hard way |
 | Env overrides `CG_<SECTION>__<KEY>`: values are coerced by a tiny parser, NOT YAML (YAML turns `off` into `False`; only `null`/`~` map to None so `provider=none` stays a string) | Real bugs found by tests |
 | Embeddings: pluggable `EmbeddingProvider`; default `HashingEmbedder` (512-d signed feature hashing of stemmed words, bigrams, char trigrams). Neural providers (sentence-transformers, OpenAI-compatible HTTP) are optional | Works offline; honest: approximate lexical-semantic, NO synonyms |

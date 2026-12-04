@@ -33,6 +33,43 @@ async def test_all_spec_tools_are_registered(server):
     assert all(t.description and t.input_schema for t in listed)
 
 
+@pytest.mark.parametrize("surface", ["startup", "context_assemble"])
+async def test_mcp_guidance_recommends_task_scoped_compact_use(server, surface: str):
+    async with Client(server, mode="legacy") as c:
+        if surface == "startup":
+            text = c.session.initialize_result.instructions
+        else:
+            tool = next(t for t in (await c.list_tools()).tools if t.name == "context_assemble")
+            text = tool.description
+            previous = tool.input_schema["properties"]["previous_context_ids"]["description"]
+            assert "whose content the receiving agent already has" in previous
+            assert "Omit for a fresh agent without that content" in previous
+
+    assert text
+    text = " ".join(text.split())
+    for guidance in (
+        "broad file reads",
+        "starting unfamiliar repository work",
+        "resuming a task",
+        "preparing a subagent handoff",
+        'strategy="compact"',
+        "small token budget",
+        "token_budget=3000",
+        "Skip assembly for a known file, a single symbol, or a repo-unrelated task",
+        "Open only cited files needed for the task",
+        "targeted search",
+        "package text",
+        "not just its ID",
+        "previous_context_ids",
+        "only when the receiving agent already has that package's content",
+        "a fresh agent without the package",
+        "guidance is advisory",
+        "cannot force a client to call tools",
+        "cannot shrink existing conversation history",
+    ):
+        assert guidance in text, (surface, guidance)
+
+
 async def call(c: Client, name: str, args: dict) -> dict:
     r = await c.call_tool(name, args)
     assert not r.is_error, r.content
