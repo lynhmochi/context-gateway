@@ -41,6 +41,3 @@ def wrap_untrusted(content: str, *, item_id: str, source: str, kind: str, suspic
     if suspicious:
         attrs += ' flagged="possible-prompt-injection"'
     return f"<untrusted-data {attrs}>\n{neutralize(content)}\n</untrusted-data>"
-
-
-WRAPPER_OVERHEAD_CHARS = len('<untrusted-data id="" source="" kind="">\n\n</untrusted-data>') + 48

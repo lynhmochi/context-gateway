@@ -69,8 +69,9 @@ are unchanged.
 Dependency floors: `sentence-transformers>=5.6.0` (CVE-2026-68770 / GHSA-jhr6-gm9c-rqjv) and `pytest>=9.0.3`
 (CVE-2025-71176 / GHSA-6w46-j5rx-g56g) exclude the advisories' affected ranges.
 
-Dead-code audit: scanned all 101 tracked files and removed six unused import bindings from five modules.
-Public helpers, compatibility settings, migrations, optional integrations and tests were retained. CLI help,
+Dead-code audit: scanned all 101 tracked files and removed eight unreferenced internal helpers/constants and
+eight unused import bindings from thirteen modules. Documented/exported APIs, compatibility settings,
+migrations, optional integrations and tests were retained. CLI help,
 MCP tool/resource schemas and config defaults are unchanged. The six-command CLI smoke matches on a fixed corpus
 and clock (ignoring timings and generated IDs); the base dev suite remains 129 passed, 7 optional-integration skips. The config example now
 labels `assembly.verify_sources` as ignored; `.env.example` no longer implies automatic dotenv loading.

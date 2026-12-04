@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import platform
 import sqlite3
-import sys
 from typing import Any
 
 from .services import Services
@@ -154,7 +153,3 @@ def format_usage(rep: dict[str, Any]) -> str:
     lines.append(f"Client-reported (unverified): {c['reports']} reports, input {c['input_tokens']}, output {c['output_tokens']}")
     lines.extend(f"note: {n}" for n in rep["notes"])
     return "\n".join(lines)
-
-
-def python_executable() -> str:
-    return sys.executable

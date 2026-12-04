@@ -73,10 +73,6 @@ class IndexBusy(GatewayError):
     code = "INDEX_IN_PROGRESS"
 
 
-class SourceMissing(GatewayError):
-    code = "SOURCE_MISSING"
-
-
 class ConfigError(GatewayError):
     code = "CONFIG_ERROR"
 

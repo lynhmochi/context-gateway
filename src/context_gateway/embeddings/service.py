@@ -150,9 +150,6 @@ class EmbeddingService:
         if out:
             self.backend.upsert(scope, owner_type, self.provider.model_key, out)
 
-    def delete_owners(self, scope: ProjectScope, owner_type: str, owner_ids: list[int]) -> None:
-        self.backend.delete(scope, owner_type, owner_ids)
-
     def backfill(self, scope: ProjectScope, limit: int = 5000) -> int:
         """Embed chunks that have no vector for the active model (provider came back / model changed)."""
         ok, _ = self.availability()

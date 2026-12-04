@@ -16,7 +16,6 @@ from ..tokens.counter import TokenCounter
 from ..util import iso
 from .types import Candidate
 
-STAGES = {"index": 1, "summary": 2, "chunk": 3}
 _SIG = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:public\s+|private\s+|protected\s+|static\s+|abstract\s+|final\s+)*"
     r"(?:def|class|function|func|fn|interface|struct|enum|trait|impl|type|record|module|namespace|pub\s+fn|pub\s+struct)\b"

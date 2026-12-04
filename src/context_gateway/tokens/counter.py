@@ -94,9 +94,6 @@ class TokenCounter:
                 pass
         return math.ceil(len(text) / self.chars_per_token)
 
-    def count_many(self, texts: list[str]) -> list[int]:
-        return [self.count(t) for t in texts]
-
     def truncate(self, text: str, max_tokens: int) -> tuple[str, bool]:
         """Cut text to at most max_tokens (by this counter), preferring a line boundary. Returns (text, truncated)."""
         if max_tokens <= 0:

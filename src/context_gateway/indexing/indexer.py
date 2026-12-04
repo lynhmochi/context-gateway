@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ..code.deps import ImportResolver
-from ..code.symbols import CODE_LANGUAGES, Extraction, ImportDraft, SymbolDraft, detect_language, extract
+from ..code.symbols import CODE_LANGUAGES, Extraction, ImportDraft, detect_language, extract
 from ..config import Settings
 from ..errors import IndexBusy
 from ..log import get_logger
@@ -435,7 +435,3 @@ class Indexer:
             "last_run": dict(last) if last else None,
             "symbols": int(scope.scalar("SELECT COUNT(*) FROM symbols WHERE project_id = :project_id", default=0)),
         }
-
-
-def is_code_symbol(s: SymbolDraft) -> bool:
-    return s.kind != "heading"

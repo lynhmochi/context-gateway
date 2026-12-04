@@ -135,9 +135,6 @@ class SourceReader:
             content_hash=row["content_hash"], notes=notes,
         )
 
-    def read_full(self, scope: ProjectScope, root: Path, path: str, max_tokens: int) -> SourceSlice:
-        return self.read_lines(scope, root, path, None, None, max_tokens=max_tokens)
-
     def chunk_freshness(self, scope: ProjectScope, root: Path, paths: list[str]) -> dict[str, str]:
         """Cheap per-file staleness for a set of indexed paths."""
         out: dict[str, str] = {}
