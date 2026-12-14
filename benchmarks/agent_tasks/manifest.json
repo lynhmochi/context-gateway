@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "source_commit": "43bd3b2bd7a2f8d42308e0e1a8e7ecca496d969c",
+  "files": [
+    "src/context_gateway/util.py",
+    "src/context_gateway/embeddings/base.py",
+    "src/context_gateway/embeddings/hashing.py"
+  ],
+  "tasks": {
+    "acronyms": {
+      "issue": "Identifier search misses HTTP in getHTTPStatus. Split acronym runs from the following capitalized word, preserving digit boundaries and the original lower-case identifier in words(). The hashing feature guard should match the acronym too.",
+      "file": "src/context_gateway/util.py",
+      "original": "[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+",
+      "seed": "[A-Z]?[a-z]+"
+    },
+    "unit-vectors": {
+      "issue": "Hashing embeddings of nonempty documents no longer have unit Euclidean length. Restore the shared vector normalization contract for queries and documents, including negative coordinates, without changing zero vectors.",
+      "file": "src/context_gateway/embeddings/base.py",
+      "original": "norm = sum(x * x for x in vec) ** 0.5",
+      "seed": "norm = sum(x * x for x in vec)"
+    },
+    "word-order": {
+      "issue": "Hashing embeddings treat reversed two-word phrases as identical. Encode every ordered pair of adjacent content words, including the last pair, while retaining the single-word features and existing weights.",
+      "file": "src/context_gateway/embeddings/hashing.py",
+      "original": "zip(toks, toks[1:])",
+      "seed": "zip(toks, toks[2:])"
+    }
+  }
+}

@@ -545,3 +545,80 @@ this is a protocol boundary, not a missing feature.
 * No comparison against other tools or against an LLM actually answering with/without the package: answer quality is
   **not** measured, only package size, gold-file presence and budget compliance.
 * Estimated token counts only; no provider billing data was used.
+
+## Paired agent outcomes: offline harness only
+
+This is a check of the experiment, **not evidence of model quality or savings**. From the repository root with
+Python 3.12+, the project dependencies, Git and the pinned commit in local history, use a **new** output directory:
+
+```powershell
+python benchmarks\agent_eval.py run --scripted oracle --seed 7 --repeats 2 --out logs\paired
+python benchmarks\agent_eval.py replay --out logs\paired
+$env:PYTHONPATH = "$PWD\src"  # if using dev dependencies without an editable install
+python -m pytest tests\test_agent_eval.py
+```
+
+The [v1 manifest](../benchmarks/agent_tasks/manifest.json) pins the pre-seed Git revision, source allowlist,
+issues and exact mutations. These are three **synthetic** regressions in the identifier and hashing code, not
+independent production issues. `git archive` supplies just the three Python modules. No history, tests, solution
+notes, manifest or grader go into the visible tree or index. Before any adapter runs, the seeded tree must fail
+its target but pass the other checks; the unmodified reference must pass both groups. The trusted `oracle` script
+reverses the seed using the private manifest. Other controls: `noop`, `test-tamper`, `timeout` (use `--timeout 1`)
+and `infra-error`. None uses a model or supplies provider measurements.
+
+Each task/repeat gets two fresh processes and trees in seeded random order. **A** gets just the issue and common
+instructions. **B** gets the same prompt plus one literal `coding`/`fill` package (4,000 estimated tokens,
+chars/4), built locally from the seeded files with hashing and a fresh temporary database. No host memories or
+additional Gateway calls. The package includes variable IDs and a timestamp: the trace hashes the exact injected
+bytes, not an assumption that reassembly is byte-identical. The same wall timeout (default 10 seconds) applies
+to both adapters, excluding package preparation and grading.
+
+### Trusted adapter contract
+
+Instead of `--scripted`, put `--adapter EXE ARG ...` **last**, using absolute script paths. No shell is used.
+The adapter runs in the workdir and receives a UTF-8 JSON object on stdin: `workdir`, `prompt`, `timeout_s`,
+`tools_path` and `usage_path`. Give the prompt to a fresh agent once. Leave only edits to existing sources.
+Return zero for a completed attempt (including no solution), nonzero for infrastructure failure. No retries by
+the harness. Write these files outside the workdir at the provided paths:
+
+* `tools.json` (required): `{"calls":["read","edit","test"],"turns":3,"usage_complete":true}`. Record calls
+  as they occur, starting with an explicit `[]` for no calls. Map only ordinary native tools to `list`, `read`,
+  `search`, `edit`, `test`; preserve all other names. Any other tool, including any direct Gateway use, invalidates
+  **either** arm. Missing or malformed logs are unknown, not clean. Optional `turns` counts final-attempt
+  assistant responses, not tool calls or requests. This does **not** measure the first passing turn.
+* `usage.jsonl`: one provider record per request, including retries, with distinct request IDs. For example
+  (illustrative units, **not** a measurement):
+
+  ```json
+  {"request_id":"r1","model":"fixture","input_tokens":100,"cache_read_tokens":60,"cache_write_tokens":10,"output_tokens":5,"cost_usd":0.001}
+  ```
+
+  Input includes both disjoint cache buckets by default (105 total tokens here). Set `cache_in_input:false` if
+  input excludes **both**; normalize mixed conventions before logging. Use actual provider charges, not list
+  prices or package estimates. Omit or null unknown fields; only set `usage_complete:true` once all requests are
+  accounted for. Empty, missing, incomplete or invalid logs give unknown totals; a missing measure propagates
+  `null` for that measure and its dependents. Raw logs remain available even for failed attempts.
+
+**Trust boundary:** cwd, a tool allowlist and self-reports are not a sandbox. Adapter and submitted code run on
+the host. Do not run untrusted code. A real adapter needs independent process/filesystem and cache isolation,
+no inherited MCP or history access, reliable metering, identical model/settings and caps, and child cleanup.
+Keep output private: it includes prompts, patches and any raw telemetry.
+
+### Grading, replay and accounting
+
+`attempts.jsonl` records execution order, task/repeat/arm, package and patch hashes, final grade, status, time,
+turns and measured usage. Each attempt folder holds `prompt.txt`, logs when supplied, and the harness-computed
+`patch.diff`. The grader applies that diff (`git apply -p2`) to a pristine seeded tree, rejects changes to the
+file set, restores private tests and runs target and regression checks separately in isolated Python interpreters.
+Both must pass. Invalid patches and cleanly logged timeouts count as failures. Replay needs the original output
+directory and pinned revision, not an adapter or Gateway service. It checks the schedule, suite and patch hashes,
+writes `replay.json` and exits nonzero on a grade mismatch. Regrading never promotes a timed-out or invalid run.
+
+`summary.json` reports both/A-only/B-only/neither and B minus A in percentage points. Invalid and infrastructure
+pairs are excluded as a whole (reason counts can overlap); `all_attempts` retains statuses and spend across
+**all** attempts. Arm metrics use eligible pairs only, including failures. Agent times are median and nearest-rank
+p95; cold package time is separate. Joint final-turn medians require both arms to pass and report turns. Cost per
+solve divides arm spend including failures by solves; unknown spend or zero solves gives `null`.
+
+Next: a metered adapter, 12 predeclared tasks and an opt-in budget-capped pilot. Turn checkpoints, discretionary
+MCP use, `compact` and held-out comparisons are separate experiments.
