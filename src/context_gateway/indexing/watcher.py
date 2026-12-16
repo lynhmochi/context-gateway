@@ -5,6 +5,7 @@ watcher adds no second code path: an excluded, ignored or sensitive file is filt
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -174,22 +175,46 @@ class WatcherManager:
     def __init__(self, svc: Services):
         self.svc = svc
         self._watchers: dict[str, ProjectWatcher] = {}
+        self._skipped: set[str] = set()
+        self._lock = threading.Lock()  # two tool calls may ensure() the same project at once
 
     @property
     def enabled(self) -> bool:
         return bool(self.svc.settings.indexing.watch)
 
+    def _root_missing(self, project_id: str) -> bool:
+        """True only when the OS reports the root absent. Any other error (permissions, an offline volume such as
+        ERROR_NOT_READY) is "cannot tell", so the watcher is still attempted as before."""
+        try:
+            os.stat(self.svc.projects.root_of(project_id))
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        except (OSError, GatewayError):
+            return False
+        return False
+
     def ensure(self, project_id: str) -> bool:
         if not self.enabled or project_id in self._watchers:
             return project_id in self._watchers
-        try:
-            w = ProjectWatcher(self.svc, project_id)
-            w.start()
-        except Exception as exc:  # noqa: BLE001 - a missing directory or watchdog problem must not break the server
-            log.warning("cannot watch project %s: %s", project_id, exc)
-            return False
-        self._watchers[project_id] = w
-        return True
+        with self._lock:
+            if project_id in self._watchers:
+                return True
+            # watchdog blocks about 2 s and then raises queue.Empty on a missing directory; one deleted worktree per
+            # session made `serve --watch` miss the client's initialize timeout (31 stale projects took 61 s)
+            if self._root_missing(project_id):
+                if project_id not in self._skipped:
+                    self._skipped.add(project_id)
+                    log.info("not watching project %s: its root no longer exists", project_id)
+                return False
+            self._skipped.discard(project_id)
+            try:
+                w = ProjectWatcher(self.svc, project_id)
+                w.start()
+            except Exception as exc:  # noqa: BLE001 - a missing directory or watchdog problem must not break the server
+                log.warning("cannot watch project %s: %s", project_id, exc)
+                return False
+            self._watchers[project_id] = w
+            return True
 
     def start_all(self) -> int:
         if not self.enabled:
