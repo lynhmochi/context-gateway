@@ -130,6 +130,12 @@ memory:
   always_include_importance: 0.8
   auto_task_memory: true
 
+server:
+  response_detail: full            # full | lean. lean: context_assemble returns the package as the raw text block plus a one-line
+                                   # footer, with a minimal structuredContent (no receipt/omitted/timing). Smaller for hosts that forward
+                                   # the text block AND structuredContent (verified: Copilot CLI 1.0.126-4); a host that forwards only
+                                   # structuredContent would not see the package, so the default stays full
+
 logging:
   level: INFO                       # logs go to stderr as JSON lines (stdout is reserved for the MCP protocol)
   json_format: true

@@ -35,9 +35,17 @@ def make_server(name: str, instructions: str) -> Any:
         return _Server(name, instructions=instructions)
 
 
-def gateway_tool(server: Any, svc: Services, name: str, description: str) -> Callable[[F], F]:
+def gateway_tool(
+    server: Any,
+    svc: Services,
+    name: str,
+    description: str,
+    *,
+    result_view: Callable[[Services, Any, dict[str, Any]], Any] | None = None,
+) -> Callable[[F], F]:
     """Register a synchronous tool function: runs it off the event loop, maps GatewayError to a clean ToolError,
-    and records usage analytics (when enabled)."""
+    and records usage analytics (when enabled). `result_view` may turn the returned model into a CallToolResult
+    (return None to keep the SDK's default conversion); analytics always sees the model."""
 
     def deco(fn: F) -> F:
         @functools.wraps(fn)
@@ -46,7 +54,8 @@ def gateway_tool(server: Any, svc: Services, name: str, description: str) -> Cal
             ok, err, result = True, None, None
             try:
                 result = await asyncio.to_thread(fn, *args, **kwargs)
-                return result
+                shaped = result_view(svc, result, kwargs) if result_view is not None else None
+                return result if shaped is None else shaped
             except GatewayError as exc:
                 ok, err = False, exc.code
                 raise ToolError(str(exc)) from exc
@@ -66,9 +75,38 @@ def gateway_tool(server: Any, svc: Services, name: str, description: str) -> Cal
 
         server.tool(name=name, description=description)(wrapper)
         _strict_arguments(server, name)
+        _strip_schema_titles(server, name)
         return fn
 
     return deco
+
+
+def strip_titles(node: Any) -> Any:
+    """Remove the JSON Schema `title` annotation that pydantic generates from every field name. It carries no
+    constraint (validation is unchanged) and costs tokens in every tool listing. Only schema nodes are walked: a
+    property that is itself called "title" and values under default/examples/const/enum are left alone."""
+    if isinstance(node, list):
+        return [strip_titles(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {}
+    for key, value in node.items():
+        if key == "title" and isinstance(value, str):
+            continue
+        if key in ("properties", "$defs", "definitions", "patternProperties") and isinstance(value, dict):
+            out[key] = {name: strip_titles(sub) for name, sub in value.items()}
+        elif key in ("default", "examples", "const", "enum"):
+            out[key] = value
+        else:
+            out[key] = strip_titles(value)
+    return out
+
+
+def _strip_schema_titles(server: Any, name: str) -> None:
+    tool = server._tool_manager.get_tool(name)
+    tool.parameters = strip_titles(tool.parameters)
+    if tool.fn_metadata.output_schema is not None:
+        tool.fn_metadata.output_schema = strip_titles(tool.fn_metadata.output_schema)
 
 
 def _strict_arguments(server: Any, name: str) -> None:

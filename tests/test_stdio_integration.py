@@ -294,6 +294,21 @@ async def test_stdio_server_stdout_carries_only_protocol_frames(tmp_path: Path):
             proc.kill()
 
 
+async def test_stdio_one_call_start_with_lean_responses(tmp_path: Path, monkeypatch):
+    """The path an agent takes: context_assemble(root_path=...) with no prior project_register, over the real protocol,
+    with the lean setting supplied through the environment the way mcp-config.json supplies it."""
+    ws = make_repo(tmp_path / "ws")
+    monkeypatch.setenv("CG_SERVER__RESPONSE_DETAIL", "lean")
+    async with Client(stdio_client(params(ws, "--watch"))) as c:
+        r = await c.call_tool("context_assemble", {"root_path": str(ws), "task": "fix login password check", "strategy": "compact", "token_budget": 3000})
+        assert not r.is_error, r.content
+        text = r.content[0].text
+        assert text.startswith("# CONTEXT PACKAGE pkg_") and "app/auth.py" in text and "· project ws ·" in text
+        assert "registered project 'ws'" in text and "text" not in r.structured_content
+        state = await call(c, "project_get_state", {"project_id": "ws"})  # the id from the footer works in later calls
+        assert state["index"]["files_by_status"]["indexed"] >= 7
+
+
 async def test_stdio_server_with_watch_indexes_new_files(tmp_path: Path):
     ws = make_repo(tmp_path / "ws")
     async with Client(stdio_client(params(ws, "--watch"))) as c:
