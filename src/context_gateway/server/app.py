@@ -14,7 +14,8 @@ Context Gateway: token-aware context retrieval and memory for coordinator/subage
 Task-scoped advice: before broad reads for unfamiliar repository work, task resumption or subagent handoff, prefer
 context_assemble(strategy="compact", token_budget=3000) with a specific task and small budget. Skip known-file,
 single-symbol and repo-unrelated tasks. Open only needed cited files; search narrowly for more citations if needed.
-Register once with project_register -> project_id. Hand off package text, not just its ID. Reuse
+Start with context_assemble(root_path=<workspace dir>): it registers and indexes the workspace on first use and returns the
+project_id the other tools need (project_register remains available). Hand off package text, not just its ID. Reuse
 previous_context_ids=[package_id] only when the receiving agent has that content; omit for a fresh agent without it.
 This is advisory: MCP instructions cannot force client tool calls; Gateway cannot shrink existing conversation history.
 

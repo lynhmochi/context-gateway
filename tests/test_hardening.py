@@ -447,6 +447,20 @@ def test_watcher_follows_real_file_system_changes(svc: Services, project: str, r
         w.stop()
 
 
+def test_watcher_manager_skips_deleted_roots_instead_of_blocking_on_them(svc: Services, project: str, tmp_path: Path, monkeypatch):
+    svc.settings.indexing.watch = True
+    doomed = tmp_path / "doomed-worktree"
+    doomed.mkdir()
+    svc.projects.register(str(doomed), project_id="doomed")
+    shutil.rmtree(doomed)
+    started: list[str] = []
+    monkeypatch.setattr(ProjectWatcher, "start", lambda self: started.append(self.project_id))
+    assert svc.watchers.ensure("doomed") is False and svc.watchers.ensure("doomed") is False
+    assert svc.watchers.start_all() == 1 and started == [project]
+    doomed.mkdir()  # the directory coming back is picked up by the next ensure
+    assert svc.watchers.ensure("doomed") is True and started == [project, "doomed"]
+
+
 # ------------------------------------------------------------------------------------------ docs in sync
 def test_example_config_loads_and_equals_defaults():
     from context_gateway.config import Settings, load_settings

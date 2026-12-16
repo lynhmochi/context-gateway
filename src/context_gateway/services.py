@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -16,7 +18,7 @@ from .code.source import SourceReader
 from .config import Settings
 from .embeddings.base import EmbeddingProvider
 from .embeddings.service import EmbeddingService
-from .errors import AccessDenied
+from .errors import AccessDenied, IndexBusy, InvalidInput
 from .indexing.indexer import IndexReport, Indexer
 from .indexing.watcher import WatcherManager
 from .log import get_logger
@@ -34,6 +36,8 @@ from .storage.scope import ProjectScope
 from .tokens.counter import TokenCounter
 
 log = get_logger("services")
+
+_REFRESH_S = 60.0  # open_project re-indexes a project that has no watcher at most this often
 
 
 class Services:
@@ -77,6 +81,8 @@ class Services:
         self.usage = UsageRecorder(settings, self.db, self.tokens, self.projects.scope)
         self.usage.prune()
         self.watchers = WatcherManager(self)
+        self._open_lock = threading.Lock()
+        self._reconciled: dict[str, tuple[float, list[str]]] = {}  # open_project: when a project was last indexed, and any problems
 
     def on_tool_call(self, name: str, kwargs: dict[str, Any], ok: bool, err: str | None, seconds: float,
                      result: Any = None) -> None:
@@ -125,6 +131,50 @@ class Services:
         out = self.indexer.status(scope)
         out["embeddings"] = {**self.embeddings.status(), "vectors": self.embeddings.vector_count(scope)}
         return out
+
+    def open_project(self, root_path: str, project_id: str | None = None) -> tuple[str, list[str]]:
+        """Start work on a workspace in one step (what project_register plus an index run do): reuse the project
+        registered for this root, else register it, keep a watcher on it, and index it. A project with a watcher is
+        indexed once per server process (and whenever its index is empty); without one (`serve` without --watch) the
+        index is refreshed at most every `_REFRESH_S` seconds. Returns (project_id, notes for the caller). Calls are
+        serialized so two sub-agents starting on the same root cannot register or index it twice."""
+        with self._open_lock:
+            try:
+                pid, created = self._register_root(root_path, project_id)
+            except sqlite3.IntegrityError:  # another server process registered the same id first
+                pid, created = self._register_root(root_path, project_id)
+            notes = [f"registered project {pid!r}"] if created else []
+            watching = self.watchers.ensure(pid)
+            chunks = self.indexer.status(self.scope(pid))["chunks"]
+            seen = self._reconciled.get(pid)
+            due = seen is None or (not watching and time.monotonic() - seen[0] > _REFRESH_S)
+            if created or due or not chunks:
+                try:
+                    rep = self.index(pid)
+                except IndexBusy:
+                    if not chunks:
+                        raise IndexBusy("the first index of this project is still running",
+                                        hint="retry in a few seconds; assembling now would return an empty package") from None
+                    notes.append("an index run is already in progress; results may miss the newest edits")
+                else:
+                    problems = []
+                    if rep.errors:
+                        problems.append(f"{len(rep.errors)} file(s) could not be indexed (see project_get_state)")
+                    if rep.truncated:
+                        problems.append("indexing stopped at indexing.max_files; part of the repository is not searchable")
+                    self._reconciled[pid] = (time.monotonic(), problems)
+                    notes.append(f"indexed {rep.indexed + rep.updated} new/changed of {rep.files_seen} files in {rep.duration_s:.1f}s")
+                    seen = self._reconciled[pid]
+            return pid, [*notes, *(seen[1] if seen else [])]
+
+    def _register_root(self, root_path: str, project_id: str | None) -> tuple[str, bool]:
+        if project_id is None:
+            ids = self.projects.ids_for_root(root_path)
+            if len(ids) > 1:
+                raise InvalidInput(f"{len(ids)} projects share this root ({', '.join(ids)})", hint="pass project_id to choose one")
+            project_id = ids[0] if ids else None
+        info, created = self.projects.register(root_path, project_id=project_id)
+        return info["project_id"], created
 
     def search(
         self,

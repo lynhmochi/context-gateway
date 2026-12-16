@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +83,19 @@ class ProjectRegistry:
 
     def get(self, project_id: str) -> dict[str, Any]:
         return self._public(self._row(project_id))
+
+    def ids_for_root(self, root_path: str) -> list[str]:
+        """Ids of the registered projects whose root is `root_path` (validated the way `register` validates it, and
+        compared case-insensitively on Windows), so a root registered under a custom id is found, not duplicated.
+        A root that only archived projects hold is refused rather than silently started under a new, empty id."""
+        want = os.path.normcase(str(self.guard.validate_root(root_path)))
+        rows = [r for r in self.db.query("SELECT id, root_path, archived FROM projects ORDER BY id")
+                if os.path.normcase(r["root_path"]) == want]
+        active = [r["id"] for r in rows if not r["archived"]]
+        if rows and not active:
+            raise ProjectExists(f"this root belongs to archived project {rows[0]['id']!r}",
+                                hint="pass project_id to register it under a new id")
+        return active
 
     def list(self) -> list[dict[str, Any]]:
         return [self._public(r) for r in self.db.query("SELECT * FROM projects WHERE archived = 0 ORDER BY id")]

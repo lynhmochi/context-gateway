@@ -281,7 +281,7 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 def cmd_assemble(args: argparse.Namespace) -> int:
     from .assembly.engine import AssembleRequest
-    from .server.tools_assembly import assemble_response
+    from .server.tools_assembly import assemble_footer, assemble_response
 
     svc, _ = _services(args)
     try:
@@ -295,13 +295,9 @@ def cmd_assemble(args: argparse.Namespace) -> int:
         out = assemble_response(svc, res, "both" if args.json else "text").model_dump()
     finally:
         svc.close()
-    b = out["budget"]
-    footer = [
-        f"[{out['status']} · {b['used']}/{b['usable']} usable tokens of {b['requested']} (ESTIMATE) · "
-        f"{out['omitted_count']} omitted · receipt {out['package_id']}]"
-    ]
-    footer += [f"warning: {w}" for w in out["warnings"]] + [f"note: {n}" for n in out["notes"]]
-    _out(args, out, out["text"] + "\n" + "\n".join(footer))
+    _out(args, out, out["text"] + "\n" + assemble_footer(
+        status=out["status"], budget=out["budget"], omitted_count=out["omitted_count"], package_id=out["package_id"],
+        warnings=out["warnings"], notes=out["notes"]))
     return 0 if out["status"] != "over_budget" else 3
 
 

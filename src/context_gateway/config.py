@@ -182,6 +182,13 @@ class LoggingSettings(_Section):
     json_format: bool = True
 
 
+class ServerSettings(_Section):
+    # lean: context_assemble returns the package as the raw text block plus a one-line footer, and a minimal
+    # structuredContent (no receipt/omitted/timing). Measured on Copilot CLI 1.0.126-4, which forwards the text blocks
+    # followed by the compact structuredContent. A host that forwards only structuredContent would not see the package.
+    response_detail: Literal["full", "lean"] = "full"
+
+
 class Settings(_Section):
     storage: StorageSettings = Field(default_factory=StorageSettings)
     embedding: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
@@ -193,6 +200,7 @@ class Settings(_Section):
     code: CodeSettings = Field(default_factory=CodeSettings)
     assembly: AssemblySettings = Field(default_factory=AssemblySettings)
     memory: MemorySettings = Field(default_factory=MemorySettings)
+    server: ServerSettings = Field(default_factory=ServerSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
 
     def data_dir(self, base: Path | None = None) -> Path:

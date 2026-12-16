@@ -1,0 +1,43 @@
+{
+  "machine": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 140 Stepping 2, GenuineIntel",
+    "logical_cpus": 8,
+    "ram_gb": 15.8,
+    "python": "3.12.16",
+    "sqlite": "3.54.1",
+    "gateway": "0.1.0",
+    "mcp_sdk": "2.3.0",
+    "tiktoken": "0.14.0"
+  },
+  "independent_counter": "tiktoken:cl100k_base",
+  "gateway_counter": "chars/4 heuristic (tiktoken_mode=off) unless a section says otherwise",
+  "started": "2026-12-17 02:02:02",
+  "agent-wire": {
+    "counter": "tiktoken:cl100k_base",
+    "tools_list_tokens": {
+      "titles_kept": {
+        "tools": 26,
+        "total": 24894,
+        "input_schemas": 8326,
+        "output_schemas": 14049,
+        "descriptions": 2144
+      },
+      "titles_stripped": {
+        "tools": 26,
+        "total": 20761,
+        "input_schemas": 7172,
+        "output_schemas": 11069,
+        "descriptions": 2144
+      }
+    },
+    "context_assemble_tokens_in_agent_context": {
+      "tasks": 8,
+      "package_text_mean": 2653,
+      "full_mean": 4091,
+      "lean_mean": 2760,
+      "lean_vs_full": 0.675
+    }
+  },
+  "agent-wire_bench_seconds": 7.4
+}
