@@ -19,31 +19,35 @@ Params = Sequence[Any] | Mapping[str, Any]
 
 
 class Database:
-    def __init__(self, path: str | Path, busy_timeout_ms: int = 5000):
+    def __init__(self, path: str | Path, busy_timeout_ms: int = 5000, *, read_only: bool = False):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._read_only = read_only
+        if not read_only:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._depth = 0
         try:
             self._conn = sqlite3.connect(
-                str(self.path), isolation_level=None, check_same_thread=False, timeout=busy_timeout_ms / 1000
+                self.path.resolve().as_uri() + "?mode=ro" if read_only else str(self.path),
+                uri=read_only, isolation_level=None, check_same_thread=False, timeout=busy_timeout_ms / 1000
             )
         except sqlite3.Error as exc:
             raise StorageError(f"cannot open database {self.path}: {exc}") from exc
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        if not read_only:
+            self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._closed = False
 
     @contextmanager
-    def transaction(self) -> Iterator[Database]:
+    def transaction(self, *, immediate: bool = True) -> Iterator[Database]:
         """Atomic unit of work. Nested use becomes a SAVEPOINT so inner failures roll back only the inner scope."""
         with self._lock:
             depth = self._depth
             if depth == 0:
-                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             else:
                 self._conn.execute(f"SAVEPOINT sp{depth}")
             self._depth += 1
@@ -128,7 +132,8 @@ class Database:
         with self._lock:
             if not self._closed:
                 try:
-                    self._conn.execute("PRAGMA optimize")
+                    if not self._read_only:
+                        self._conn.execute("PRAGMA optimize")
                 except sqlite3.Error:
                     pass
                 self._conn.close()

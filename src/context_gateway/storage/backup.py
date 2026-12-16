@@ -12,7 +12,9 @@ from ..errors import InvalidInput, PathViolation, StorageError
 from ..security.paths import PathGuard
 from ..util import PROJECT_ID_RE
 from .db import Database
+from .maintenance import clear_file_index
 from .migrations import latest_version, migrate
+from .scope import ProjectScope
 
 
 def backup_name() -> str:
@@ -88,19 +90,6 @@ def parse_remap_specs(specs: list[str] | None) -> dict[str, str]:
     return out
 
 
-# Everything derived from a project's files. Memories, tasks, project state, receipts and analytics are history
-# and stay; chunk vectors and the embedding cache are recomputed by the next index run.
-_FILE_DERIVED: tuple[tuple[str, str], ...] = (
-    ("chunks_fts", "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE project_id = :pid)"),
-    ("chunk_vectors", "DELETE FROM vectors WHERE project_id = :pid AND owner_type = 'chunk'"),
-    ("embedding_cache", "DELETE FROM embedding_cache WHERE project_id = :pid"),
-    ("symbols", "DELETE FROM symbols WHERE project_id = :pid"),
-    ("deps", "DELETE FROM deps WHERE project_id = :pid"),
-    ("chunks", "DELETE FROM chunks WHERE project_id = :pid"),
-    ("sources", "DELETE FROM sources WHERE project_id = :pid"),
-)
-
-
 def _validate_destinations(remap: dict[str, str], guard: PathGuard, data_dir: Path) -> dict[str, Path]:
     resolved: dict[str, Path] = {}
     data = data_dir.resolve()
@@ -142,9 +131,9 @@ def _prepare(work: Database, roots: dict[str, Path], live_versions: dict[str, in
             dv = max(int(row["data_version"]), live_versions.get(pid, 0)) + 1
             work.execute("UPDATE projects SET data_version = ? WHERE id = ?", (dv, pid))
         for pid, root in sorted(roots.items()):
-            removed = {}
-            for name, sql in _FILE_DERIVED:
-                removed[name] = work.execute(sql, {"pid": pid}).rowcount
+            scope = ProjectScope(work, pid)
+            removed = clear_file_index(scope)
+            removed["embedding_cache"] = scope.execute("DELETE FROM embedding_cache WHERE project_id = :project_id").rowcount
             work.execute(
                 "UPDATE index_runs SET status = 'interrupted', error = 'restored to a different root', finished_at = ? "
                 "WHERE project_id = ? AND status = 'running'", (t, pid))

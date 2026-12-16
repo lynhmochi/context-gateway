@@ -92,12 +92,13 @@ class MemorySource:
 
     def lexical(self, scope: ProjectScope, fts_query: str, filters: Filters, limit: int) -> list[Candidate]:
         where, params = self._where(filters)
-        rows = scope.query(
-            "SELECT m.*, bm25(memories_fts, 3.0, 1.0, 1.5, 1.0) AS rank FROM memories_fts "
-            "JOIN memories m ON m.id = memories_fts.rowid "
-            f"WHERE memories_fts MATCH :q AND m.project_id = :project_id{where} ORDER BY rank LIMIT :lim",
-            {"q": fts_query, "lim": limit, **params},
-        )
+        with scope.ranked_fts("memories") as fts:
+            rows = scope.query(
+                f"SELECT m.*, bm25({fts}, 3.0, 1.0, 1.5, 1.0) AS rank FROM {fts} "
+                f"JOIN memories m ON m.id = {fts}.rowid "
+                f"WHERE {fts} MATCH :q AND m.project_id = :project_id{where} ORDER BY rank LIMIT :lim",
+                {"q": fts_query, "lim": limit, **params},
+            )
         out = []
         for r in rows:
             c = row_to_candidate(r, self.cfg)

@@ -20,6 +20,9 @@ previous_context_ids=[package_id] only when the receiving agent has that content
 This is advisory: MCP instructions cannot force client tool calls; Gateway cannot shrink existing conversation history.
 
 Use context_search / code_* for exploration, memory_* / project_record_decision to persist durable knowledge.
+BM25 ranking is project-local; unused embeddings expire automatically on workspace indexing. No setup calls needed.
+For requested maintenance only, preview with the configured CLI and data directory: context-gateway project prune
+--dry-run [--project ID] [--cache-only]. Review targets and get approval before --apply. Never prune during orientation.
 Stable project info (project list, state, decisions, repository map) is also exposed as MCP resources
 (context-gateway://projects, context-gateway://project/{project_id}/state|decisions|repository-map).
 

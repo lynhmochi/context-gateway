@@ -124,6 +124,13 @@ class Services:
             msg = f"memory embedding backfill failed: {exc}"
             log.warning(msg)
             report.warnings.append(msg)
+        if paths is None:
+            try:
+                self.embeddings.evict_unused(scope)
+            except sqlite3.Error as exc:
+                msg = f"embedding cache eviction failed: {exc}"
+                log.warning(msg)
+                report.warnings.append(msg)
         return report
 
     def index_status(self, project_id: str) -> dict[str, Any]:

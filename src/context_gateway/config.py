@@ -35,6 +35,7 @@ class EmbeddingSettings(_Section):
     batch_size: int = Field(32, ge=1, le=512)
     timeout_s: float = 10.0
     cache_enabled: bool = True
+    cache_retention_days: int = Field(7, ge=0)  # unreferenced hashes only; 0 disables automatic eviction
     min_score: float | None = None  # override the provider's default semantic score floor
     vector_backend: Literal["bruteforce", "sqlite-vec", "ivf"] = "bruteforce"
     ivf_min_vectors: int = Field(20000, ge=1)  # ivf: spaces smaller than this are scanned exactly

@@ -48,6 +48,39 @@ def test_scenario_03_keyword_search(svc: Services, project: str):
     assert "app/auth.py" in paths(svc.search(project, "validating tokens", mode="lexical"))
 
 
+def test_bm25_uses_only_the_requested_project_and_refreshes_edits(svc: Services, project: str, repo: Path, tmp_path: Path):
+    scope = svc.scope(project)
+    mid = svc.memory.create(scope, title="Invoices", content="quartz invoice rounding")["memory"]["memory_id"]
+    svc.memory.create(scope, title="Account", content="login rules")
+
+    def ranks():
+        svc.retrieval.clear_cache()
+        return [
+            [(c.item_id, c.lexical) for c in svc.retrieval.search(
+                scope, "invoice login quartz", mode="lexical", filters=Filters(kinds=kinds)
+            ).items]
+            for kinds in ({"code", "doc"}, {"memory"})
+        ]
+
+    alone = ranks()
+    assert all(alone)
+    other = tmp_path / "unrelated"
+    other.mkdir()
+    svc.projects.register(str(other))
+    for i in range(8):
+        (other / f"notes{i}.md").write_text("invoice " * 80, encoding="utf-8")
+        svc.memory.create(svc.scope("unrelated"), title=f"Invoice {i}", content=f"quartz {i} " + "invoice " * 30)
+    svc.index("unrelated")
+    assert ranks() == alone
+    (repo / "app" / "billing.py").write_text("def opal(): pass\n", encoding="utf-8")
+    svc.index(project)
+    svc.memory.update(scope, mid, content="opal settlement")
+    assert svc.search(project, "opal", mode="lexical").items[0].path == "app/billing.py"
+    memories = Filters(kinds={"memory"})
+    assert not svc.retrieval.search(scope, "quartz", mode="lexical", filters=memories).items
+    assert svc.retrieval.search(scope, "opal", mode="lexical", filters=memories).items[0].item_id == mid
+
+
 # ------------------------------------------------------------------------------------------ scenario 4
 def test_scenario_04_semantic_search_synonyms(tmp_path: Path, repo: Path):
     svc = make_svc(tmp_path, ConceptEmbedder())
@@ -264,6 +297,28 @@ def test_filters(svc: Services, project: str, repo: Path):
     docs = svc.search(project, "architecture", filters=Filters(kinds={"doc"}))
     assert paths(docs) == ["README.md"]
     assert svc.search(project, "login", filters=Filters(modified_after=4_102_444_800.0)).items == []  # year 2100
+
+
+def test_workspace_index_evicts_only_expired_orphans_and_refreshes_cache_hits(svc: Services, project: str):
+    scope = svc.scope(project)
+    svc.memory.create(scope, title="Keep", content="A long-lived memory")
+    svc.embeddings.embed(scope, [("expired", "old"), ("reused", "recent hit")])
+    scope.execute("UPDATE embedding_cache SET last_used=1 WHERE project_id=:project_id")
+    assert svc.embeddings.embed(scope, [("reused", "recent hit")]).cache_hits == 1
+    svc.embeddings.embed(scope, [("fresh", "new")])
+
+    def hashes():
+        return {r[0] for r in scope.query("SELECT content_hash FROM embedding_cache WHERE project_id=:project_id")}
+
+    before = hashes()
+    svc.index(project, paths=["README.md"])
+    assert hashes() == before
+    svc.settings.embedding.cache_retention_days = 0
+    svc.index(project)
+    assert hashes() == before
+    svc.settings.embedding.cache_retention_days = 7
+    svc.index(project)
+    assert hashes() == before - {"expired"}
 
 
 def test_query_cache_and_invalidation(svc: Services, project: str, repo: Path):

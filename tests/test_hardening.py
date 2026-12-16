@@ -19,6 +19,7 @@ from context_gateway.indexing.watcher import ProjectWatcher
 from context_gateway.services import Services
 from context_gateway.storage.backup import create_backup, verify_database_file
 from context_gateway.storage.db import Database
+from context_gateway.storage.maintenance import prune_projects
 
 from .conftest import make_repo, make_settings
 
@@ -43,6 +44,95 @@ def wait_for(predicate, timeout: float = 20.0, step: float = 0.1) -> bool:
             return True
         time.sleep(step)
     return False
+
+
+def test_project_prune_previews_backs_up_and_keeps_history(svc: Services, project: str, repo: Path, tmp_path: Path,
+                                                          capsys, monkeypatch):
+    monkeypatch.setenv("CONTEXT_GATEWAY_HOME", str(svc.data_dir))
+    other = make_repo(tmp_path / "live")
+    svc.projects.register(str(other))
+    svc.index("live")
+    svc.projects.grant(project, "live")
+    svc.projects.update_state(project, {"goal": "keep"})
+    sc = svc.scope(project)
+    svc.memory.create(sc, title="Retained", content="Keep this archived checkout's history.")
+    assert svc.search(project, "hash_password").items
+    version = sc.data_version()
+    repo.rename(tmp_path / "moved")
+    args = ("--json", "project", "prune")
+    code, text = run(capsys, *args)
+    plan = json.loads(text)
+    assert code == 0 and plan["dry_run"] and plan["backup"] is None
+    assert plan["totals"]["chunks"] == svc.index_status(project)["chunks"] > 0
+    assert sc.data_version() == version and svc.search(project, "hash_password").items
+    code, text = run(capsys, *args, "--apply")
+    result = json.loads(text)
+    assert code == 0 and result["totals"] == plan["totals"] and not result["dry_run"]
+    with sqlite3.connect(result["backup"]) as backup:
+        assert backup.execute("SELECT count(*) FROM chunks WHERE project_id=?", (project,)).fetchone()[0] > 0
+    assert sc.data_version() > version and not svc.search(project, "hash_password").items
+    assert svc.search("live", "hash_password").items
+    assert svc.projects.get_state(project)["state"]["goal"] == "keep"
+    assert svc.projects.grants()[0]["grantor"] == project
+    assert svc.memory.list(sc)["total"] == svc.embeddings.vector_count(sc, "memory") == 1
+    assert sc.scalar("SELECT count(*) FROM embedding_cache WHERE project_id = :project_id") == 1
+    assert not svc.db.query("PRAGMA foreign_key_check")
+    assert not svc.db.scalar("SELECT count(*) FROM chunks_fts WHERE rowid NOT IN (SELECT id FROM chunks)")
+    assert not any(json.loads(run(capsys, *args, "--apply")[1])["totals"].values())
+    (tmp_path / "moved").rename(repo)
+    assert svc.open_project(str(repo))[0] == project and svc.search(project, "hash_password").items
+
+
+def test_prune_skips_busy_unreachable_and_returning_roots(svc: Services, project: str, repo: Path, tmp_path: Path):
+    sc = svc.scope(project)
+    before = svc.index_status(project)["chunks"]
+    moved = tmp_path / "moved"
+    repo.rename(moved)
+    plan = prune_projects(svc.db)
+    assert plan[0]["chunks"] == before
+    run_id = sc.insert("index_runs", {"status": "running", "started_at": 1, "heartbeat_at": 1})
+    assert prune_projects(svc.db, apply_plan=plan)[0]["status"] == "busy"
+    sc.execute("UPDATE index_runs SET status='completed' WHERE project_id=:project_id AND id=:id", {"id": run_id})
+    svc.db.execute("UPDATE projects SET root_path=? WHERE id=?", (str(tmp_path / "offline" / "worktree"), project))
+    unavailable = prune_projects(svc.db)
+    assert prune_projects(svc.db, apply_plan=unavailable)[0]["status"] == "unavailable"
+    svc.db.execute("UPDATE projects SET root_path=? WHERE id=?", (str(repo), project))
+    moved.rename(repo)
+    assert prune_projects(svc.db, apply_plan=plan)[0]["status"] == "changed"
+    repo.rename(moved)
+    sc.bump_data_version()
+    assert prune_projects(svc.db, apply_plan=plan)[0]["status"] == "changed"
+    assert svc.index_status(project)["chunks"] == before > 0
+
+
+def test_prune_during_backfill_does_not_resurrect_vectors(svc: Services, project: str, repo: Path, monkeypatch):
+    sc = svc.scope(project)
+    sc.execute("DELETE FROM vectors WHERE project_id=:project_id AND owner_type='chunk'")
+    embed = svc.embeddings.embed
+
+    def delayed(scope, items):
+        batch = embed(scope, items)
+        assert batch.vectors
+        repo.rename(repo.with_name("away"))
+        removed = prune_projects(svc.db, apply_plan=prune_projects(svc.db))
+        assert removed[0]["chunks"] > 0
+        return batch
+
+    monkeypatch.setattr(svc.embeddings, "embed", delayed)
+    assert svc.embeddings.backfill(sc) == 0
+    assert svc.index_status(project)["chunks"] == svc.embeddings.vector_count(sc, "chunk") == 0
+
+
+def test_cache_only_prune_keeps_live_hashes_and_respects_scope(svc: Services, project: str, repo: Path):
+    svc.projects.register(str(repo), project_id="second")
+    for pid in (project, "second"):
+        svc.embeddings.embed(svc.scope(pid), [("unused", "old document")])
+    repo.rename(repo.with_name("away"))
+    plan = prune_projects(svc.db, project_id=project, cache_only=True)
+    rows = prune_projects(svc.db, cache_only=True, apply_plan=plan)
+    assert len(rows) == 1 and rows[0]["cache_entries"] == 1
+    assert svc.index_status(project)["chunks"] > 0
+    assert svc.scope("second").scalar("SELECT count(*) FROM embedding_cache WHERE project_id=:project_id") == 1
 
 
 # ------------------------------------------------------------------------------------------ backup / restore

@@ -42,6 +42,7 @@ async def test_mcp_guidance_recommends_task_scoped_compact_use(server, surface: 
     async with Client(server, mode="legacy") as c:
         if surface == "startup":
             text = c.session.initialize_result.instructions
+            assert "project prune" in text and "--dry-run" in text and "approval before --apply" in text
         else:
             tool = next(t for t in (await c.list_tools()).tools if t.name == "context_assemble")
             text = tool.description

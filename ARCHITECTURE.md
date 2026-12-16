@@ -99,6 +99,13 @@ Many projects live in the same file; **every row carries `project_id`**.
   old root is served before `index`; memories, tasks, state, receipts and analytics stay. Every restored project's
   `data_version` is set above both the backup's and the live database's value. Missing roots that were not remapped
   are reported as `stale_roots`. Restore must be done with the server stopped.
+* **Maintenance** (`storage/maintenance.py`): CLI `project prune` previews without running migrations or background
+  retention. `--apply` verifies an online backup and rechecks each root and running index marker under a per-project
+  `BEGIN IMMEDIATE`. Missing roots must have a reachable, canonical parent. Clearing an index bumps `data_version`;
+  projects are not archived. `--cache-only` bypasses root checks but never clears an index. Both manual eviction and
+  automatic eviction protect current chunk and memory hashes, including archived memories. Whole-workspace indexing
+  expires orphan hashes after `embedding.cache_retention_days` (default 7; 0 disables it); cache hits refresh
+  `last_used` at most hourly. Manual cleanup ignores age. SQLite may reuse pages without reducing file size.
 * Timestamps are REAL epoch seconds internally and ISO-8601 at API boundaries.
 
 ## Data flow
@@ -112,6 +119,13 @@ repairs later). Files that disappeared are removed from the index. `watcher.py` 
 filesystem events into the same incremental run.
 
 ### Retrieval
+`ProjectScope.ranked_fts` uses native FTS5 with the original tokenizers and weights. A single-project database
+uses the persistent tables directly. With multiple registrations, the first ranked query builds a temporary FTS5
+table for just that project and corpus on the same SQLite connection. This costs a cold build and temporary storage,
+not another persistent copy or a migration. The version, sync and search share a snapshot. On `data_version`
+changes, immutable chunk IDs are reconciled incrementally; mutable memories are refreshed. The same rule applies
+to memory conflict candidates. SQL project filters still apply, including when searching multiple granted projects.
+
 `RetrievalEngine.search` → lexical candidates (FTS5 bm25, OR of quoted terms + prefixes) + semantic candidates
 (cosine, verified by `shares_features` for the hashing embedder) → weighted merge with recency and metadata →
 optional rerank → stage shaping. Every result carries `retrieval_reason`, `score`, `token_estimate`,

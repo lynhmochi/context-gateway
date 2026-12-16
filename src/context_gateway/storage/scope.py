@@ -9,11 +9,12 @@ evidenced by the two-project tests (scenario 14).
 
 from __future__ import annotations
 
+import hashlib
 import re
 import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal
 
 from ..errors import ScopeViolation
 from .db import Database
@@ -81,3 +82,43 @@ class ProjectScope:
 
     def data_version(self) -> int:
         return int(self.scalar("SELECT data_version FROM projects WHERE id = :project_id", default=0))
+
+    @contextmanager
+    def ranked_fts(self, corpus: Literal["chunks", "memories"]) -> Iterator[str]:
+        """FTS5 computes BM25 over the whole virtual table, before SQL project filters.
+
+        Reuse a connection-local index for each searched project in a shared DB. Read the
+        version, sync and rank in one snapshot, without reserving the main DB for writing.
+        Keep the version in temp too, so a surrounding transaction rollback undoes both.
+        """
+        if corpus not in ("chunks", "memories"):
+            raise ScopeViolation("unknown search corpus")
+        with self._db.transaction(immediate=False):
+            if not self.scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id != :project_id)"):
+                yield f"{corpus}_fts"
+                return
+            name = f"rank_{corpus}_{hashlib.sha256(self.project_id.encode()).hexdigest()}"
+            self._db.execute("CREATE TEMP TABLE IF NOT EXISTS rank_versions (name TEXT PRIMARY KEY, version INTEGER)")
+            version = self.data_version()
+            prior = self._db.scalar("SELECT version FROM temp.rank_versions WHERE name = ?", (name,))
+            if prior != version:
+                if corpus == "chunks":
+                    columns, tokenizer = "content, terms, path", "porter unicode61 remove_diacritics 2"
+                else:
+                    columns, tokenizer = "title, content, tags, terms", "unicode61 remove_diacritics 2"
+                if prior is None:
+                    self._db.execute(f"CREATE VIRTUAL TABLE temp.{name} USING fts5({columns}, tokenize='{tokenizer}')")
+                elif corpus == "chunks":
+                    # Chunk IDs are immutable and AUTOINCREMENT; an edit gets new IDs.
+                    self.execute(f"DELETE FROM temp.{name} WHERE rowid NOT IN "
+                                 "(SELECT id FROM chunks WHERE project_id = :project_id)")
+                else:
+                    # Memories can change in place, including tags and titles.
+                    self._db.execute(f"DELETE FROM temp.{name}")
+                missing = f" AND id NOT IN (SELECT rowid FROM temp.{name})" if prior is not None and corpus == "chunks" else ""
+                self.execute(
+                    f"INSERT INTO temp.{name}(rowid, {columns}) SELECT rowid, {columns} FROM {corpus}_fts "
+                    f"WHERE rowid IN (SELECT id FROM {corpus} WHERE project_id = :project_id{missing})"
+                )
+                self._db.execute("INSERT OR REPLACE INTO temp.rank_versions VALUES (?, ?)", (name, version))
+            yield name

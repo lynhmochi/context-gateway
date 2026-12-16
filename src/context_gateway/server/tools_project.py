@@ -54,8 +54,8 @@ def register(server: Any, svc: Services) -> None:
         server,
         svc,
         "project_register",
-        "Register a workspace directory as a project (idempotent) and optionally index it. Returns the project_id "
-        "that every other tool requires. Call once per repository before any retrieval.",
+        "Register or refresh a workspace index and return project_id. For orientation use context_assemble(root_path=...) "
+        "directly. Ranking and cache maintenance are automatic; project prune is an operator CLI command only.",
     )
     def project_register(
         root_path: Annotated[str, Field(description="Absolute path of the repository/workspace root.")],

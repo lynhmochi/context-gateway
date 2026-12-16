@@ -98,13 +98,14 @@ class ChunkSource:
 
     def lexical(self, scope: ProjectScope, fts_query: str, filters: Filters, limit: int) -> list[Candidate]:
         fsql, fparams = _filter_sql(filters)
-        rows = scope.query(
-            f"SELECT {_COLS}, bm25(chunks_fts, 1.0, 2.0, 1.5) AS rank FROM chunks_fts "
-            "JOIN chunks c ON c.id = chunks_fts.rowid "
-            "JOIN sources s ON s.id = c.source_id AND s.project_id = c.project_id "
-            f"WHERE chunks_fts MATCH :q AND c.project_id = :project_id{fsql} ORDER BY rank LIMIT :lim",
-            {"q": fts_query, "lim": limit, **fparams},
-        )
+        with scope.ranked_fts("chunks") as fts:
+            rows = scope.query(
+                f"SELECT {_COLS}, bm25({fts}, 1.0, 2.0, 1.5) AS rank FROM {fts} "
+                f"JOIN chunks c ON c.id = {fts}.rowid "
+                "JOIN sources s ON s.id = c.source_id AND s.project_id = c.project_id "
+                f"WHERE {fts} MATCH :q AND c.project_id = :project_id{fsql} ORDER BY rank LIMIT :lim",
+                {"q": fts_query, "lim": limit, **fparams},
+            )
         out = []
         for r in rows:
             c = row_to_candidate(r)

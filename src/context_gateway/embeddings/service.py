@@ -11,6 +11,7 @@ from ..config import Settings
 from ..errors import EmbeddingUnavailable
 from ..log import get_logger
 from ..storage.db import Database
+from ..storage.maintenance import prune_cache
 from ..storage.scope import ProjectScope
 from ..util import now
 from .base import EmbeddingProvider, pack
@@ -98,6 +99,12 @@ class EmbeddingService:
         return status
 
     # ------------------------------------------------------------------ indexing side
+    def evict_unused(self, scope: ProjectScope) -> int:
+        days = self.settings.embedding.cache_retention_days
+        if not days or not self.settings.embedding.cache_enabled:
+            return 0
+        return prune_cache(scope, before=now() - days * 86400)
+
     def _cache_get(self, scope: ProjectScope, hashes: list[str]) -> dict[str, bytes]:
         found: dict[str, bytes] = {}
         mk = self.provider.model_key
@@ -106,12 +113,15 @@ class EmbeddingService:
             marks = ",".join(f":h{j}" for j in range(len(part)))
             params: dict[str, Any] = {f"h{j}": h for j, h in enumerate(part)}
             params["mk"] = mk
-            for r in scope.query(
-                "SELECT content_hash, vec FROM embedding_cache WHERE project_id = :project_id AND model_key = :mk "
-                f"AND content_hash IN ({marks})",
-                params,
-            ):
+            where = f"project_id = :project_id AND model_key = :mk AND content_hash IN ({marks})"
+            rows = scope.query(f"SELECT content_hash, vec, last_used FROM embedding_cache WHERE {where}", params)
+            for r in rows:
                 found[r["content_hash"]] = bytes(r["vec"])
+            # Coalesce repeated hits; don't dirty a vector page on every force-index.
+            t = now()
+            if any(r["last_used"] < t - 3600 for r in rows):
+                scope.execute(f"UPDATE embedding_cache SET last_used = :t WHERE {where} AND last_used < :cutoff",
+                              {**params, "t": t, "cutoff": t - 3600})
         return found
 
     def embed(self, scope: ProjectScope, items: list[tuple[str, str]]) -> EmbedBatch:
@@ -179,14 +189,24 @@ class EmbeddingService:
         if not rows and not stale:
             return 0
         batch = self.embed(scope, [(r["content_hash"], r["content"]) for r in rows]) if rows else EmbedBatch()
+        stored = 0
         if rows and batch.vectors:
             with scope.transaction():
-                self.store(scope, "chunk", [(int(r["id"]), r["content_hash"]) for r in rows], batch)
+                # Never resurrect vectors for chunks removed while the provider was running.
+                owners = []
+                for i in range(0, len(rows), 400):
+                    ids = {f"id{j}": r["id"] for j, r in enumerate(rows[i : i + 400])}
+                    marks = ",".join(f":{key}" for key in ids)
+                    owners.extend((int(r["id"]), r["content_hash"]) for r in scope.query(
+                        f"SELECT id, content_hash FROM chunks WHERE project_id = :project_id AND id IN ({marks})", ids))
+                stored = sum(h in batch.vectors for _, h in owners)
+                if not stored:
+                    return 0
+                self.store(scope, "chunk", owners, batch)
+                scope.bump_data_version()
         if stale and (not rows or batch.vectors):
             scope.execute("DELETE FROM vectors WHERE project_id = :project_id AND model_key != :mk", {"mk": mk})
-        if batch.vectors:
-            scope.bump_data_version()
-        return len(batch.vectors)
+        return stored
 
     # ------------------------------------------------------------------ query side
     def embed_query(self, text: str) -> tuple[list[float] | None, str | None]:

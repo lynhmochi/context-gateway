@@ -143,6 +143,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_project(args: argparse.Namespace) -> int:
+    if args.project_cmd == "prune":
+        return cmd_prune(args)
     svc, _ = _services(args)
     try:
         if args.project_cmd == "list":
@@ -163,6 +165,51 @@ def cmd_project(args: argparse.Namespace) -> int:
                  f"revoked '{args.reader}' -> '{args.owner}'" if removed else "no such grant")
     finally:
         svc.close()
+    return 0
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    import sqlite3
+    import time
+
+    from .errors import StorageError
+    from .storage.backup import create_backup
+    from .storage.db import Database
+    from .storage.maintenance import prune_projects
+    from .storage.migrations import current_version, latest_version
+
+    base = Path(args.workspace).resolve() if args.workspace else Path.cwd()
+    settings = load_settings(args.config, base=base)
+    path = settings.db_path(base)
+    if not path.is_file():
+        raise NotFound(f"no gateway database at {path}", hint="check --workspace or CG_STORAGE__DATA_DIR")
+    db = Database(path, settings.storage.busy_timeout_ms, read_only=not args.apply)
+    backup = None
+    fields = ("sources", "chunks", "cache_entries")
+    try:
+        if current_version(db) != latest_version():
+            raise StorageError("prune requires the current gateway schema", hint="check the database with doctor first")
+        rows = prune_projects(db, project_id=args.project, cache_only=args.cache_only)
+        if args.apply and any(row[k] for row in rows for k in fields):
+            dest = path.parent / "backups" / f"pre-prune-{time.time_ns()}.db"
+            backup = create_backup(db, dest, dest.parent)["path"]
+            rows = prune_projects(db, project_id=args.project, cache_only=args.cache_only, apply_plan=rows)
+    except (sqlite3.Error, OSError) as exc:
+        raise StorageError(f"prune failed: {exc}", hint=f"check the preview; safety copy: {backup or 'none'}") from exc
+    finally:
+        db.close()
+    totals = {k: sum(row[k] for row in rows) for k in fields}
+    label = "Removed" if args.apply else "Preview (no changes); would remove"
+    lines = [f"{label} from {path}: {totals['sources']} sources, {totals['chunks']} chunks, "
+             f"{totals['cache_entries']} unused cache entries"]
+    if backup:
+        lines.append(f"Verified backup: {backup}")
+    for row in rows:
+        if row["status"] in ("busy", "unavailable", "changed") or any(row[k] for k in fields):
+            lines.append(f"  {row['project_id']} ({row['status']}): {row['chunks']} chunks, "
+                         f"{row['cache_entries']} cache entries - {row['root_path']}")
+    _out(args, {"dry_run": not args.apply, "database": str(path), "backup": backup, "projects": rows,
+                "totals": totals}, "\n".join(lines))
     return 0
 
 
@@ -427,9 +474,15 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--author")
     s.set_defaults(fn=cmd_memory)
 
-    s = sub.add_parser("project", help="list projects and manage explicit cross-project read grants")
+    s = sub.add_parser("project", help="list projects, prune unused data and manage cross-project read grants")
     psub = s.add_subparsers(dest="project_cmd", required=True)
     psub.add_parser("list", help="registered projects")
+    g = psub.add_parser("prune", help="preview missing-root file indexes and unused embedding cache entries")
+    g.add_argument("--project", help="restrict to one registered project ID (default: all)")
+    g.add_argument("--cache-only", action="store_true", help="evict unreferenced embeddings only; keep all file indexes")
+    mode = g.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="preview only (default)")
+    mode.add_argument("--apply", action="store_true", help="verify a backup, then remove the reported rebuildable data")
     psub.add_parser("grants", help="existing cross-project read grants")
     g = psub.add_parser("grant", help="allow READER to read OWNER's context (explicit, one direction, off by default)")
     g.add_argument("owner")

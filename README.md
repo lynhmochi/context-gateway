@@ -56,6 +56,28 @@ The footer names the counter in use (`tiktoken` if its encoding is cached, other
 
 The 26 tools are purpose-built (context, memory, project, code, token). There is no shell, file-edit or agent-lifecycle tool, and cross-project grants are CLI-only. Tools publish closed input schemas and typed outputs: unknown keys and lax scalar types are rejected; user metadata/state remain free-form, and the SDK can decode JSON-encoded object/array arguments.
 
+### Maintaining a shared database
+
+**Agents need no extra calls.** BM25 uses the current project's own statistics. Whole-workspace indexing evicts
+unreferenced embedding cache entries after seven days of inactivity (`embedding.cache_retention_days`; zero disables
+automatic eviction). Ordinary file-watch updates do not scan the cache.
+
+For requested cleanup, use the same executable and data directory as the MCP server. Check the database path and
+targets in the preview before authorizing `--apply`. Without `--project`, the command covers **all** projects.
+
+```powershell
+context-gateway project prune --dry-run
+context-gateway --json project prune --project example --cache-only
+context-gateway project prune --project example --apply
+```
+
+The default is a read-only preview. Apply verifies a backup under `backups/` before the first removal and rechecks
+each target. It clears file indexes for missing roots with a reachable parent, and removes unused cache entries
+regardless of age, including in live projects. `--cache-only` keeps all file indexes. Busy projects are skipped;
+uncertain roots are skipped in normal mode. No checkout files, registrations, grants, memories, tasks, state or
+receipts are deleted. If a checkout returns, use `context_assemble(root_path=..., task=...)` to rebuild its index.
+SQLite reuses freed pages; the database file does not automatically shrink.
+
 ## Evidence
 
 These are checked-in measurements from the revisions described in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), not a new performance run of the consolidated tree.
@@ -96,7 +118,7 @@ flowchart LR
 - **Token counting.** Defaults are offline: tiktoken (`cl100k_base`) only if its encoding is already cached, otherwise the labelled heuristic. `tokens.tiktoken_mode: auto` may download the encoding. Counts use the reported method even for very large text, but cover package text only, not a model/provider/wire budget guarantee. Tool response caps include returned bodies, wrappers and pointers, not the enclosing MCP/JSON envelope.
 - **Dedup** defaults to comparing code and config byte for byte in every language. Only prose (memories, markdown/rst/text, or text without a language) also folds line endings and outer whitespace. Python's former token-stream rule was removed because blank lines can change observable line numbers. Similar but non-equivalent items can be flagged instead of discarded. The default-off brace experiment below deliberately relaxes this guarantee for supported brace languages, not Python or config.
 - **Code intelligence.** Python uses `ast`; optional tree-sitter handles JavaScript/JSX (including Google Apps Script `.gs`) and TypeScript/TSX, with regex fallbacks. Reference classification is syntax-aware for Python and, with that extra, JS/TS, but remains name-based rather than type inference. Optional `code.lsp: pylsp` resolves Python references from a position or unique indexed definition; it is off by default. Once enabled, `code.lsp_idle_s` keeps a server warm for 120 seconds (`0` restores per-request processes); fallbacks are explicitly labelled.
-- **Storage.** Project-scoped SQL goes through [`ProjectScope`](src/context_gateway/storage/scope.py), which requires an injected `:project_id`. This syntactic guard cannot prove every filter correct and is not an access-control boundary; public routes have two-project tests. Shared FTS statistics affect scores across projects, not the intended content scope.
+- **Storage.** Project-scoped SQL goes through [`ProjectScope`](src/context_gateway/storage/scope.py), which requires an injected `:project_id`. This syntactic guard cannot prove every filter correct and is not an access-control boundary; public routes have two-project tests. Each project's keyword ranking uses its own corpus, even in a shared database.
 - **Durability.** Indexing hashes bytes even when size and mtime match, with per-file transactions, heartbeat and dead-PID recovery. Memories are versioned with transactional compare-and-swap and heuristic conflict flagging; receipts track memory authority changes. Migrations copy the database first. Backup uses the SQLite backup API with an integrity check; restore is staged and atomic, keeps a `pre-restore-*.db`, and `--remap ID=PATH` clears the file index for explicit reindexing.
 - **Boundaries.** stdio only, no authentication; `security.allowed_roots` is empty by default, so any existing directory can be registered. Pattern-based secret handling is best-effort, not a guarantee: the configured memory policy covers new memory/task/state and receipt/query-history writes, not existing rows/backups or caller echoes. Query text passed to an optional embedding provider is not redacted. `<untrusted-data>` wrapping labels prose as data, while short structured fields remain verbatim; delimiters do not prevent prompt injection. See the [security model](ARCHITECTURE.md#security-model) and [known limitations](PROJECT_STATE.md#known-issues--tech-debt).
 

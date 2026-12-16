@@ -136,12 +136,13 @@ class MemoryEngine:
             return []
         kinds = list(self.cfg.conflict_kinds)
         marks = ",".join(f":k{i}" for i in range(len(kinds)))
-        rows = scope.query(
-            "SELECT m.* FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid "
-            f"WHERE memories_fts MATCH :q AND m.project_id = :project_id AND m.status = 'active' AND m.kind IN ({marks}) "
-            "ORDER BY bm25(memories_fts, 2.0, 1.0, 1.0, 1.0) LIMIT :lim",
-            {"q": fts_query, "lim": _CONFLICT_POOL, **{f"k{i}": k for i, k in enumerate(kinds)}},
-        )
+        with scope.ranked_fts("memories") as fts:
+            rows = scope.query(
+                f"SELECT m.* FROM {fts} JOIN memories m ON m.id = {fts}.rowid "
+                f"WHERE {fts} MATCH :q AND m.project_id = :project_id AND m.status = 'active' AND m.kind IN ({marks}) "
+                f"ORDER BY bm25({fts}, 2.0, 1.0, 1.0, 1.0) LIMIT :lim",
+                {"q": fts_query, "lim": _CONFLICT_POOL, **{f"k{i}": k for i, k in enumerate(kinds)}},
+            )
         out: list[ConflictFinding] = []
         for r in rows:
             if r["ref"] in exclude:

@@ -20,6 +20,7 @@ embedding:
   batch_size: 32
   timeout_s: 10.0
   cache_enabled: true
+  cache_retention_days: 7           # evict unused, unreferenced embeddings on workspace indexing; 0 disables automatic eviction
   min_score: null                   # override the provider's default semantic score floor
   vector_backend: bruteforce        # default exact scan | sqlite-vec: native exact scan (extra) | ivf: EXPERIMENTAL opt-in approximate index
                                    # IVF lost to sqlite-vec on Linux in the recorded benchmark; recall depends on the vectors/probing
