@@ -656,6 +656,71 @@ def _same_json(text: str, structured: Any) -> bool:
         return False
 
 
+def _host_view(result: Any) -> str:
+    """What Copilot CLI 1.0.126-4 put in the model's context in a probe run (see "Agent-side cost"): the text blocks,
+    then the compact structuredContent, except that one compact copy is sent when the single text block is the same
+    JSON. Other hosts differ; this is the only one measured."""
+    text = "".join(getattr(b, "text", "") for b in result.content)
+    if result.structured_content is None:
+        return text
+    compact = json.dumps(result.structured_content, separators=(",", ":"), ensure_ascii=False)
+    return compact if _same_json(text, result.structured_content) else f"{text}\n\n{compact}"
+
+
+async def _agent_wire(work: Path, ind: TokenCounter | None) -> dict[str, Any]:
+    from context_gateway.server import runtime
+
+    corpus = prepare_corpus("self", work)
+    counter = ind or TokenCounter(mode="off")
+    out: dict[str, Any] = {"counter": counter.method}
+
+    def tokens(s: str) -> int:
+        return counter.count(s)
+
+    def listing(tools: list[Any]) -> dict[str, int]:
+        part = lambda key: tokens(json.dumps([getattr(t, key) for t in tools], separators=(",", ":")))  # noqa: E731
+        return {"tools": len(tools), "total": tokens(json.dumps([t.model_dump(mode="json", exclude_none=True, by_alias=True) for t in tools], separators=(",", ":"))),
+                "input_schemas": part("input_schema"), "output_schemas": part("output_schema"), "descriptions": part("description")}
+
+    keep = runtime.strip_titles
+    svc = make_services(work, "agentwire-listing")
+    try:
+        with_titles = None
+        try:
+            runtime.strip_titles = lambda node: node  # what a tools/list cost before schema titles were stripped
+            async with Client(build_server(svc)) as c:
+                with_titles = listing((await c.list_tools()).tools)
+        finally:
+            runtime.strip_titles = keep
+        async with Client(build_server(svc)) as c:
+            out["tools_list_tokens"] = {"titles_kept": with_titles, "titles_stripped": listing((await c.list_tools()).tools)}
+    finally:
+        svc.close()
+
+    rows: dict[str, list[dict[str, int]]] = {"full": [], "lean": []}
+    for detail in rows:
+        svc = make_services(work, f"agentwire-{detail}", server={"response_detail": detail})
+        try:
+            index_corpus(svc, corpus, "w")
+            async with Client(build_server(svc)) as c:
+                for task, _expected in SELF_TASKS[:8]:
+                    r = await c.call_tool("context_assemble", {"project_id": "w", "task": task, "token_budget": 3000, "strategy": "compact"})
+                    full = r.structured_content if detail == "full" else None
+                    rows[detail].append({"forwarded": tokens(_host_view(r)),
+                                         "package": tokens(full["text"]) if full else 0})
+        finally:
+            svc.close()
+    package = [row["package"] for row in rows["full"]]
+    out["context_assemble_tokens_in_agent_context"] = {
+        "tasks": len(package), "package_text_mean": round(statistics.mean(package)),
+        "full_mean": round(statistics.mean(r["forwarded"] for r in rows["full"])),
+        "lean_mean": round(statistics.mean(r["forwarded"] for r in rows["lean"])),
+    }
+    d = out["context_assemble_tokens_in_agent_context"]
+    d["lean_vs_full"] = round(d["lean_mean"] / d["full_mean"], 3)
+    return out
+
+
 async def _wire(work: Path) -> dict[str, Any]:
     corpus = prepare_corpus("self", work)
     env = {**os.environ, "CG_TOKENS__TIKTOKEN_MODE": "off", "PYTHONUTF8": "1"}
@@ -727,6 +792,7 @@ BENCHES = {
     "dedup": lambda w, ind: bench_dedup(w),
     "memory": lambda w, ind: bench_memory(w),
     "wire": lambda w, ind: asyncio.run(_wire(w)),
+    "agent-wire": lambda w, ind: asyncio.run(_agent_wire(w, ind)),
 }
 
 

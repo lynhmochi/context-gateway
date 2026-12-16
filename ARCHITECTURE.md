@@ -157,7 +157,19 @@ context assembly uses (`context_search` itself returns indexed sources only).
   clean `ToolError("[CODE] message Hint: …")`, and records a `tool_call` analytics event.
 * **4 resources** (`server/resources.py`): `context-gateway://projects` and
   `context-gateway://project/{project_id}/state|decisions|repository-map`. Metadata only, no file or memory bodies.
-* Every tool has strict Pydantic input validation, bounded limits and typed output.
+* Every tool has strict Pydantic input validation, bounded limits and typed output. The published schemas omit the
+  pydantic-generated `title` annotations (`runtime.strip_titles`), which carry no constraint and cost about 4k estimated
+  tokens in every host that lists the tools.
+* `context_assemble` accepts `root_path` instead of `project_id` (`Services.open_project`, serialized by a lock): it
+  reuses the project registered for that root (an archived-only root is refused), else registers it, starts a watcher
+  and indexes it: once per server process when watching, at most every 60 s otherwise, and whenever the index is empty
+  (a concurrent index run by another process is an error then, and a note otherwise). Indexing errors and truncation
+  stay in the reply notes. With
+  `server.response_detail: lean` it returns the package as the raw text block plus a footer and a minimal
+  `structuredContent` (a `CallToolResult` built by the tool's `result_view`; analytics still sees the full model).
+  This is opt-in because it relies on the host forwarding the text block (see BENCHMARKS "Agent-side cost").
+* The watcher skips projects whose root no longer exists (watchdog blocks about 2 s per missing directory while
+  starting, which delayed the stdio handshake past hosts' timeouts when many registered worktrees had been deleted).
 * stdout is reserved for the protocol; logs are JSON lines on stderr (a test checks every stdout line parses).
 
 ## Security model

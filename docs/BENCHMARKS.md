@@ -20,7 +20,7 @@ independent tiktoken `cl100k_base` count.
 # optional: lets the independent tiktoken counter work offline after the first download
 $env:TIKTOKEN_CACHE_DIR = "$PWD\logs\tiktoken-cache"
 python benchmarks\run_benchmarks.py                        # everything, ~5 min
-python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing latency packages compliance dedup memory wire conflicts cold-cli watcher refs lsp-warm js-refs packages-secondary memory-http
+python benchmarks\run_benchmarks.py --only latency,memory  # sections: indexing latency packages compliance dedup memory wire agent-wire conflicts cold-cli watcher refs lsp-warm js-refs packages-secondary memory-http
 # Follow-up: install tree-sitter, sqlite-vec and embeddings-local extras. Download the pretrained model separately.
 $env:HF_HUB_OFFLINE = "1"
 $env:CG_TEST_SENTENCE_MODEL = "C:\models\all-MiniLM-L6-v2"   # existing local model directory
@@ -252,6 +252,45 @@ both to the model the wire cost is about 2x** the structured size. This is a pro
 gateway's token accounting controls; the budget applies to the *package*, not the envelope. For `context_assemble` the
 whole response was 1.46x the package text (receipt, budget summary, notes and omitted list are extra). The default
 `output="text"` mode caps `omitted` at 10 compact entries to limit this.
+
+### Agent-side cost: what lands in the agent's context
+
+What matters to an agent is what its host puts in the model's context, because every token there is re-read on each
+later turn. That is not the size of the SDK result. A probe server ([`benchmarks/host_forwarding_probe.py`](../benchmarks/host_forwarding_probe.py))
+was run through Copilot CLI 1.0.126-4 (`copilot -p`, debug log) and the `tool_result` the host sent to the model was read:
+
+| Tool returned | Sent to the model |
+|---|---|
+| text block = compact JSON of `structuredContent` | one compact copy of the JSON |
+| text block = pretty-printed JSON of `structuredContent` | one compact copy of the JSON |
+| text block `PACKAGE-RAW-TEXT-ZZZ`, `structuredContent` `{"v":"x","n":1}` | `PACKAGE-RAW-TEXT-ZZZ\n\n{"v":"x","n":1}` (text, then compact structured) |
+
+So on this host the duplicated JSON of the table above is not paid twice, and the cost of a default `context_assemble`
+reply is its structured envelope, in which the package is JSON-escaped (about +16% size) and followed by a receipt, an
+omitted list and timings. Other hosts (VS Code, other CLIs) were not measured and may forward only one of the two.
+`server.response_detail: lean` therefore returns the package as the raw text block plus a footer and a minimal
+`structuredContent`. It is opt-in because a host that forwards only `structuredContent` would then not show the package.
+
+`python benchmarks\run_benchmarks.py --only agent-wire --out benchmarks\results\agent_wire.json` measures the two
+listed effects with the independent tiktoken `cl100k_base` count (ESTIMATES), using the forwarding rule above, on the
+self corpus: `context_assemble(task, token_budget=3000, strategy="compact")` for the first 8 labelled tasks, and the
+`tools/list` payload with and without the pydantic `title` annotations (the "titles kept" run patches `strip_titles` out).
+
+| Measurement | Before | After | Change |
+|---|---|---|---|
+| `tools/list` payload, 26 tools (input schemas 8,326 → 7,172; output schemas 14,049 → 11,069; descriptions 2,144 unchanged) | 24,894 | 20,761 | −4,133 (−16.6%) |
+| `context_assemble` reply in the agent's context, mean of 8 tasks (package text alone: 2,653) | 4,091 (`full`) | 2,760 (`lean`) | −1,331 (−32.5%) |
+
+Lean adds about 107 tokens to the package (footer and the minimal structured copy). A single run on one machine; answer
+quality and provider billing (including prompt caching) are not measured.
+
+**Observational, not a benchmark:** sessions of one user (45 days) show what agents actually do, which is where the
+"fewer turns" half of this change comes from. Per session, ceremony calls (`project_register`, `project_update_state`,
+`project_get_state`, `project_record_decision`) were 112 against about 32 retrieval calls; `project_register` took p50
+7.7 s and p90 41.6 s, and 5 of 44 failed; every `context_assemble` call used `token_budget=3000, strategy=compact`;
+agents re-read 72 of the 119 files a package delivered, and 83% of their later reads were outside the package. These
+numbers come from one person's workflow and confound task type with tool use; they motivate `context_assemble(root_path=...)`
+(removes the separate register turn) but do not prove a saving.
 
 ## 8. Memory conflict flags (80 hand-labelled pairs, `benchmarks/conflict_pairs.json`)
 
