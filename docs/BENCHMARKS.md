@@ -70,6 +70,10 @@ The table above is the post-fix measurement.
 
 ## 2. Query latency (stdlib corpus, in-process, 30 queries, first sight)
 
+*Historical:* measured before keyword ranking became project-local. A single-project database still ranks through the
+persistent FTS table, but a shared database builds a connection-local index for each searched project on first use. These
+numbers were not rerun for that change.
+
 | Mode | p50 | p95 | max | hit@5 (27 labelled queries) |
 |---|---|---|---|---|
 | lexical (FTS5/BM25) | 25.27 ms | 38.22 ms | 47.94 ms | 25/27 |
