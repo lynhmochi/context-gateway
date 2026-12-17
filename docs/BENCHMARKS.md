@@ -1,13 +1,15 @@
 # Benchmarks
 
-These are **historical measurements**, made by `benchmarks/run_benchmarks.py` and the named oracle/experiment
-harnesses below. The original run is stored with its machine description in
+These are recorded measurements, made by `benchmarks/run_benchmarks.py` and the named oracle/experiment harnesses
+below. The original run is stored with its machine description in
 [`benchmarks/results/latest.json`](../benchmarks/results/latest.json),
-[`benchmarks/results/hardening.json`](../benchmarks/results/hardening.json) (follow-up) and
-[`benchmarks/results/compact.json`](../benchmarks/results/compact.json) (fill vs compact assembly); later results and
-counterexamples are recorded in the sections below. Consolidation did not rerun these benchmarks or change their
-numerical results. Restored experiments are opt-in, not new performance claims. Re-run the harnesses yourself;
-numbers will differ on your hardware and the "self" corpus changes as this repository changes.
+[`benchmarks/results/hardening.json`](../benchmarks/results/hardening.json) (follow-up),
+[`benchmarks/results/compact.json`](../benchmarks/results/compact.json) (fill vs compact assembly),
+[`benchmarks/results/hardening-pass.json`](../benchmarks/results/hardening-pass.json) and
+[`benchmarks/results/agent_wire.json`](../benchmarks/results/agent_wire.json). Each section names the revision or
+harness it measured; the current tree was not re-measured for all of them. Opt-in experiments are not performance
+claims. Re-run the harnesses yourself; numbers will differ on your hardware and the "self" corpus changes as this
+repository changes.
 
 **Token figures are ESTIMATES.** They are not provider billing numbers, and nothing here makes any claim about a
 provider's prompt-caching behaviour. "Tokens avoided" means "tokens the gateway did not put in a package compared to a
@@ -70,7 +72,7 @@ The table above is the post-fix measurement.
 
 ## 2. Query latency (stdlib corpus, in-process, 30 queries, first sight)
 
-*Historical:* measured before keyword ranking became project-local. A single-project database still ranks through the
+*Note:* measured before keyword ranking became project-local. A single-project database still ranks through the
 persistent FTS table, but a shared database builds a connection-local index for each searched project on first use. These
 numbers were not rerun for that change.
 
@@ -175,14 +177,13 @@ about.
   (needs a one-time encoding download or a populated `TIKTOKEN_CACHE_DIR`); with it every package in the sweep was within
   budget. That count is exact only for models using the configured encoding (default cl100k_base); for other models it
   is still an estimate, and it never includes the MCP/JSON envelope or provider billing.
-* tiktoken counts every text whatever its size (the former 2,000,000-character cut-over to chars/4, which kept the
-  tiktoken label, was removed; measured ~0.12 s for 2,000,001 chars and ~1 s for 8.1M chars of code).
+* tiktoken counts every text whatever its size (measured ~0.12 s for 2,000,001 chars and ~1 s for 8.1M chars of code).
 * Every output labels token counts as `estimate` / names the counter used.
 
 ## 5. Deduplication (`context_deduplicate`, 160 items built from real stdlib chunks)
 
-Measured twice on the same items: the code at `2da75ae` (case/whitespace-folding equivalence) and the conservative
-rule (`dedup` and `dedup_baseline_case_folding_2da75ae` in `hardening.json`).
+Compares a case/whitespace-folding rule (code at `2da75ae`) with the current conservative rule (`dedup` and
+`dedup_baseline_case_folding_2da75ae` in `hardening.json`), on the same items.
 
 | Case | `2da75ae` (folding) | conservative, no `language` | conservative, `language="python"` |
 |---|---|---|---|
@@ -197,9 +198,9 @@ rule (`dedup` and `dedup_baseline_case_folding_2da75ae` in `hardening.json`).
 
 The folding rule erased a real difference in all 10 case-changed literals (data loss). Default dedup claims equivalence only
 when certain: byte-identical; or, for prose only, identical after unifying line endings and dropping leading blank
-lines and trailing whitespace of the whole item. (At the time of this table a Python token-stream rule also applied to
-items declared Python; it was removed by the audit remediation because blank-line variants return different
-`f_lineno`, so declared-Python items are now compared byte for byte.) The cost of certainty on this corpus is 9,420 (no language) or 7,595 (Python) extra
+lines and trailing whitespace of the whole item. (The `language="python"` column reflects a Python token-stream rule
+that is no longer present: blank-line variants return different `f_lineno`, so declared-Python items are now compared
+byte for byte, like the "no `language`" column for code.) The cost of certainty on this corpus is 9,420 (no language) or 7,595 (Python) extra
 estimated tokens versus the folding rule; anything not dropped is listed in `similar_but_different` with the first
 difference so a caller can decide. This is not a general test of semantic equivalence.
 
@@ -238,8 +239,7 @@ the query shares words with the memory, retrieval is perfect on this small set. 
 embedding provider. In the follow-up, `sentence-transformers` 6.3.0 ran pretrained `all-MiniLM-L6-v2`
 (revision `1110a243`, 384 dimensions) locally with Hub access disabled. Using the same facts, distractors and
 queries, semantic paraphrase recall@1/@3/@10 was 0.633/0.700/0.700 (MRR@10 0.661); hybrid paraphrase
-recall@10 was 0.633. Semantic keyword recall@1 was 1.000. These results concern one model and this small set;
-at that checkpoint the OpenAI-compatible provider had only a local fake-server check. The later real loopback HTTP
+recall@10 was 0.633. Semantic keyword recall@1 was 1.000. These results concern one model and this small set. The real loopback HTTP
 runs are recorded below under "Real HTTP embedding provider"; no vendor endpoint was exercised.
 
 ## 7. Wire size over real stdio (self corpus)
@@ -332,7 +332,7 @@ implementer: treat the figures as a regression floor, not as field accuracy.
 An experiment keyed JS/TS/Java/Go/Rust/C/C++/C#/Kotlin text by its token stream so that spacing, indentation and
 blank-line variants could be dropped as duplicates. Against an independent parser (acorn 8.19 on 150 real JavaScript
 files, 9,370 mutants) it dropped 3,193 of 3,255 same-AST layout variants (98 %, about 2.15 M estimated tokens) with 0
-drops of AST-changing mutants. It was removed at that checkpoint, because "same AST" is not "same meaning" for a dedup that
+drops of AST-changing mutants. It is nevertheless unsafe, because "same AST" is not "same meaning" for a dedup that
 discards text:
 
 | Observer of source layout | Reproduced result |
@@ -344,16 +344,16 @@ discards text:
 | Rust `line!()`, `stringify!` | same observation of line numbers and spelling |
 
 Whether a chunk's layout is observable depends on code outside the chunk, so no per-language rule short of a
-semantic oracle is safe. Consolidation restores `assembly/bracekey.py`, its layout helper and the experiment harnesses,
-but gates their use behind `assembly.experimental_brace_dedup: false`. Opting in returns a warning and can collapse
-observably different programs; the flag does not restore Python token equivalence or relax config comparison.
+semantic oracle is safe. The experiment lives in `assembly/bracekey.py` and a layout helper, and is gated behind
+`assembly.experimental_brace_dedup: false`. Opting in returns a warning and can collapse
+observably different programs; the flag does not apply Python token equivalence or relax config comparison.
 The conservative default drops only identical bytes and, for prose, line-ending/outer-whitespace variants.
 `tests/test_dedup_layout.py` keeps the adversarial pairs (the four above,
 numbers, case, literals, comments, templates, preprocessor lines, indentation) as **never dropped with the flag off**;
 reformatted but equivalent code is kept and flagged `similar_but_different`. The token cost of that safety is the
-baseline's (section 5 records it; this pass did not change it), and about 2.15 M tokens of layout-only variants in the 150-file JavaScript experiment that stay in a package when
-such variants are submitted. The Python token-stream rule had the same flaw (`sys._getframe().f_lineno` returned 3, 4
-and 4 for three variants it merged) and was removed by the audit remediation.
+baseline's (section 5), and about 2.15 M tokens of layout-only variants in the 150-file JavaScript experiment stay in a package when
+such variants are submitted. A Python token-stream rule had the same flaw (`sys._getframe().f_lineno` returned 3, 4
+and 4 for three variants it merged) and is not used.
 
 ## 10. One-shot CLI cost vs a cross-process cache, and real file-watcher latency
 
@@ -411,19 +411,18 @@ symbols) it went from 44.7 % to 56.8 % (only strings and comments left the code 
 re-reading and parsing the candidate files from disk (so results reflect edits made after indexing). Without `root`,
 or for files that do not parse, the previous chunk-regex path is used and the output says so in `syntax_analysis`.
 
-Three defects of earlier versions of this work were found by review or measurement and fixed:
+Hazards the design avoids (each pinned by a test):
 
-* The first run lost 5 Jedi-proven lines (a function-local `from m import name` treated as a shadow of the module
-  symbol); fixed and covered by a test.
-* An attribute rule dropped `x.name` when the receiver looked unrelated and the files declared no member `name`. It lost
-  no Jedi-proven line on these corpora, but a reproduced counter-example shows the hazard: with `a.py` defining
-  `target` and `b.py` containing `import a as mod`, `alias = mod`, `alias.target()`, the call was dropped although it
-  is a real reference (parameter receivers, returned modules and `importlib` results behave the same). The previous
-  lexical search kept all of them. Without type inference that cannot be told apart safely, so the rule was removed:
-  precision fell from 53.1 % to 50.7 % and recall stayed 100 %. `tests/test_pyrefs.py` pins the alias case.
-* The analysis cache judged freshness from size and mtime but reused the stored content hash: a same-size edit with a
-  restored mtime was served the old analysis against the new text (`bar()` shown as a call of `foo`). The hash of the bytes
-  actually read now decides; `test_a_same_size_edit_with_a_restored_mtime_is_not_served_a_stale_analysis`.
+* A function-local `from m import name` must not be treated as a shadow of the module symbol (it lost 5 Jedi-proven
+  lines when it was).
+* Attribute accesses `x.name` are never dropped, even when the receiver looks unrelated and the files declare no member
+  `name`: with `a.py` defining `target` and `b.py` containing `import a as mod`, `alias = mod`, `alias.target()`, the
+  call is a real reference (parameter receivers, returned modules and `importlib` results behave the same). Without type
+  inference that cannot be told apart safely; a rule that dropped them raised precision from 50.7 % to 53.1 % at the
+  cost of this hazard. `tests/test_pyrefs.py` pins the alias case.
+* Analysis freshness uses the hash of the bytes actually read, not size and mtime: a same-size edit with a restored
+  mtime must not be served the old analysis against the new text;
+  `test_a_same_size_edit_with_a_restored_mtime_is_not_served_a_stale_analysis`.
 
 ## 12. Warm vs per-request language server (`code.lsp_idle_s`)
 
@@ -457,9 +456,7 @@ The server wrapper now clears the parse cache at the start of every request, so 
 `tests/test_lsp.py::test_a_warm_server_is_not_served_a_stale_tree_after_an_edit_that_keeps_size_and_mtime` fails
 without the clear and passes with it. Cost: an earlier run without the clear measured later-request medians of 148
 ms (this repo) and 111 ms (`_pytest`); they are 263 and 336 ms now, still about 3-4x faster than a process per request.
-Warm sessions remain opt-in (`code.lsp` is off by default; `lsp_idle_s` applies only when it is on). One boundary is
-shared with the cold path and the whole index: the indexer treats a file with unchanged size and mtime as unchanged,
-so search chunks and the index epoch do not see such an edit until `index --force`.
+Warm sessions remain opt-in (`code.lsp` is off by default; `lsp_idle_s` applies only when it is on).
 
 ## 13. `code_find_references` for JavaScript/TypeScript: lexical vs tree-sitter syntax analysis, scored against the TypeScript checker
 
@@ -486,11 +483,11 @@ figure to read is recall.
 Where every checker-proven line went (1,408 truth lines): **1,394 returned as code, 14 returned but typed as
 string/comment (JSDoc `@param`, `keyof`-style string keys), 0 dropped by the filter, 0 not returned at all.** "0 proven
 lines lost" is the filter statement (a line present unfiltered and absent filtered); the 1.0 % between the code-only and
-all-lines recall is *classification* (the line is returned, typed `string`/`comment`), not omission. An earlier version
-had a genuine omission: `typeof TestScheduler.prototype.createTime` in rxjs returned `prototype` twice and never
-`createTime`, because tree-sitter-typescript's aliased `member_expression` inside a `type_query` answers
-`child_by_field_name("property")` with the wrong child; the analyzer now reads the field of each child, which makes
-all-lines recall 100.0 % (the old regex path had that line). Where the syntax filter acted (67 symbols) precision rose
+all-lines recall is *classification* (the line is returned, typed `string`/`comment`), not omission. One omission is
+pinned by a test: `typeof TestScheduler.prototype.createTime` in rxjs must return `createTime`, because
+tree-sitter-typescript's aliased `member_expression` inside a `type_query` answers
+`child_by_field_name("property")` with the wrong child; the analyzer reads the field of each child, which makes
+all-lines recall 100.0 %. Where the syntax filter acted (67 symbols) precision rose
 from 10.8 % to 25.9 % micro with nothing lost.
 
 Without a grammar, for a file with syntax errors, a lone `\r` line break or a file over 600 kB, the chunk-regex path
@@ -498,10 +495,10 @@ is used and `syntax_analysis` reports `js_files_regex_fallback`. This is name-ba
 same-named members of different classes are not distinguished. Only object-literal keys and JSX attribute names (a
 purely syntactic property name; a shorthand `{ x }` also emits the variable read) are dropped when no class/interface/
 object member of that name is declared in the candidate files; **property accesses are never dropped**, for the reason
-shown in section 11. Earlier versions lost 3 checker-proven lines (`const { target } = this` and `{ error, complete }`
-shorthand properties read the property as well as binding a local); both are fixed and pinned by `tests/test_jsrefs.py`.
+shown in section 11. `const { target } = this` and `{ error, complete }`
+shorthand properties read the property as well as binding a local; both cases are pinned by `tests/test_jsrefs.py`.
 
-## 14. Other measurements from the hardening pass
+## 14. Other measurements
 
 Data: [`benchmarks/results/hardening-pass.json`](../benchmarks/results/hardening-pass.json) (conflicts, refs, js-refs,
 lsp-warm, packages-secondary, memory-http). One machine, one run.
@@ -509,7 +506,7 @@ lsp-warm, packages-secondary, memory-http). One machine, one run.
 **Regex symbol extraction vs real parsers** (`benchmarks/treesitter_symbol_eval.py --lang L --corpus DIR`, tree-sitter
 grammars as oracle; for Java the JDK compiler tree API and for Go `go/parser`, run in containers on public source
 corpora). Recall is the share of oracle declarations the regex extractor finds, "extras" are names the extractor
-reports that the oracle does not. Before = `dfccc5f`.
+reports that the oracle does not. Before = the regex extractor without comment/string masking.
 
 | Language | Recall before -> after | Extras before -> after | Note |
 |---|---|---|---|
@@ -557,23 +554,21 @@ local Ollama on `http://127.0.0.1:11434/v1` serving real models on the 81-memory
 dilutes it); changing the weighting is out of scope here. Only the two public model weights were downloaded; no
 project content left the machine.
 
-**Vector backends and an approximate index** (real all-minilm vectors over loopback; the restored harness is
+**Vector backends and an approximate index** (real all-minilm vectors over loopback; harness
 `benchmarks/vector_index_eval.py`). Exact scan per query: Windows 45,582 vectors, Python 375 ms vs sqlite-vec 282 ms;
 10,000 vectors 73 vs 52 ms; WSL2 Linux 8,714 vectors 132 vs 15.6 ms. An inverted-file (IVF) index with 25 % of the
 cells probed reached recall@10 0.968 at 184 ms (45,582 vectors; 108 s to build) and 0.951 at 25 ms (10,000 vectors), but on
-Linux the exact sqlite-vec scan (15.6 ms) beat it (27.2 ms) and with hashing vectors recall was only 0.48-0.78. It needed
+Linux the exact sqlite-vec scan (15.6 ms) beat it (27.2 ms) and with hashing vectors recall was only 0.48-0.78. It needs
 four settings and about 400 lines for a latency win that exists only against the pure-Python backend at tens of
-thousands of vectors, so it was removed at that checkpoint. Consolidation restores it as the explicitly experimental
-`embedding.vector_backend: ivf`; the default stays `bruteforce`. The cheap part was kept: the pure-Python exact scan
-uses `math.sumprod` (1.66x faster, identical top-10 and scores). The Python and sqlite-vec backends still scan every
+thousands of vectors, so it ships only as the explicitly experimental
+`embedding.vector_backend: ivf`; the default stays `bruteforce`. The pure-Python exact scan
+uses `math.sumprod` (1.66x faster, identical top-10 and scores). The Python and sqlite-vec backends scan every
 eligible vector; IVF trades recall for fewer candidates.
 
-**MCP SDK range.** The whole suite including the real stdio subprocess test passed on `mcp` 2.0.0, 2.0.1, 2.1.1 and
-2.2.0 (a throwaway virtual environment per release, run on an earlier tree of this branch before its final audit
-commits: 277 passed, 9 skipped of 286) and on 2.3.0 at the third-round checkpoint (318 passed / 1 skipped with all extras; 299 / 10
-on a minimal install and in a Linux container). That checkpoint was not re-run on 2.0.0-2.2.0. `mcp` 1.30.0 cannot run the suite (different client API), so 1.x
-is unsupported. `pyproject.toml` declares `mcp>=2.0,<3` (it was `>=2.3`). Releases after 2.3.0 were not available when
-that matrix was run. Current consolidation verification is recorded separately in `PROJECT_STATE.md`.
+**MCP SDK range.** The suite, including the real stdio subprocess test, passes on `mcp` 2.3.0. `pyproject.toml`
+declares `mcp>=2.0,<3`; releases 2.0.0 to 2.2.0 passed an earlier revision and have not been rerun on this tree.
+`mcp` 1.30.0 cannot run the suite (different client API), so 1.x is unsupported. Current verification is in
+`PROJECT_STATE.md`.
 
 **Output tokens.** `CreateMessageResult` in mcp 2.3.0 has no usage field, so a server cannot observe model output tokens;
 this is a protocol boundary, not a missing feature.

@@ -166,7 +166,7 @@ context assembly uses (`context_search` itself returns indexed sources only).
 
 ## MCP surface
 
-* **26 tools** (the original request and SPEC §4 enumerate 26 names; an earlier "28" was a miscount) registered by `server/tools_*.py`
+* **26 tools** (enumerated in SPEC §4) registered by `server/tools_*.py`
   through `gateway_tool`, which runs the synchronous engine code in a worker thread, converts `GatewayError` to a
   clean `ToolError("[CODE] message Hint: …")`, and records a `tool_call` analytics event.
 * **4 resources** (`server/resources.py`): `context-gateway://projects` and

@@ -55,8 +55,9 @@ corpora; hand-labelled tasks live in the script, memory QA pairs in `benchmarks/
 * Token numbers are estimates unless tiktoken is in use; label them (`is_estimate`, `token_method`). Do not add
   billing or prompt-caching claims; savings are *estimated*.
 * Comments only where the code is not self-explanatory. Do not claim a feature in docs unless a test or a measured
-  run backs it; list gaps under "Not implemented" in `ARCHITECTURE.md` and `PROJECT_STATE.md`.
-* Keep `PROJECT_STATE.md` current (decisions, status, known issues) in the same change as the code.
+  run backs it;   list gaps under "Not implemented" in `ARCHITECTURE.md` and "Known limits" in `PROJECT_STATE.md`.
+  * Keep `PROJECT_STATE.md` current (status, decisions, known limits) in the same change as the code. It describes the
+    current state only; history lives in git.
 
 ## Commit style
 
