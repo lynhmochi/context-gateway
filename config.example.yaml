@@ -136,6 +136,9 @@ server:
                                    # footer, with a minimal structuredContent (no receipt/omitted/timing). Smaller for hosts that forward
                                    # the text block AND structuredContent (verified: Copilot CLI 1.0.126-4); a host that forwards only
                                    # structuredContent would not see the package, so the default stays full
+  tools: all                       # all | core. core: expose only context_assemble, context_search, context_retrieve, code_symbol_lookup,
+                                   # code_find_references and memory_search (no memory/state writes), for clients that load every tool
+                                   # definition upfront
 
 logging:
   level: INFO                       # logs go to stderr as JSON lines (stdout is reserved for the MCP protocol)

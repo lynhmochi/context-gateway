@@ -54,7 +54,9 @@ The footer names the counter in use (`tiktoken` if its encoding is cached, other
 
 **Fewer tokens in the agent's context.** Everything a tool returns is re-read on every later turn, so the gateway's reply size and the number of calls both matter. `server.response_detail: lean` (default `full`; env `CG_SERVER__RESPONSE_DETAIL=lean`) makes `context_assemble` return the package once, as plain text with a one-line footer (`status · used/usable tokens · omitted · project · receipt`), and a minimal `structuredContent`; `context_explain(package_id)` still returns the receipt, omitted list and timings. It was measured on Copilot CLI only (see [BENCHMARKS](docs/BENCHMARKS.md#agent-side-cost-what-lands-in-the-agents-context)); a host that forwards only `structuredContent` would not show the package, which is why it is opt-in.
 
-The 26 tools are purpose-built (context, memory, project, code, token). There is no shell, file-edit or agent-lifecycle tool, and cross-project grants are CLI-only. Tools publish closed input schemas and typed outputs: unknown keys and lax scalar types are rejected; user metadata/state remain free-form, and the SDK can decode JSON-encoded object/array arguments.
+**Fewer tool definitions.** For clients that load every tool definition upfront, `server.tools: core` (default `all`; env `CG_SERVER__TOOLS=core`) exposes only `context_assemble`, `context_search`, `context_retrieve`, `code_symbol_lookup`, `code_find_references` and `memory_search`. The other tools can be neither listed nor called, so agents cannot write memories, decisions or state, or use `context_explain`; resources stay available. Clients that load tools on demand can keep `all`.
+
+The 26 tools (all exposed by default) are purpose-built (context, memory, project, code, token). There is no shell, file-edit or agent-lifecycle tool, and cross-project grants are CLI-only. Tools publish closed input schemas and typed outputs: unknown keys and lax scalar types are rejected; user metadata/state remain free-form, and the SDK can decode JSON-encoded object/array arguments.
 
 ### Maintaining a shared database
 

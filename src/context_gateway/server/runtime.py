@@ -25,6 +25,10 @@ except ImportError:  # pragma: no cover - mcp 1.x
 log = get_logger("server")
 F = TypeVar("F", bound=Callable[..., Any])
 
+# The tools registered when server.tools is "core".
+CORE_TOOLS = frozenset({"context_assemble", "context_search", "context_retrieve", "code_symbol_lookup",
+                        "code_find_references", "memory_search"})
+
 
 def make_server(name: str, instructions: str) -> Any:
     from .. import __version__
@@ -45,9 +49,13 @@ def gateway_tool(
 ) -> Callable[[F], F]:
     """Register a synchronous tool function: runs it off the event loop, maps GatewayError to a clean ToolError,
     and records usage analytics (when enabled). `result_view` may turn the returned model into a CallToolResult
-    (return None to keep the SDK's default conversion); analytics always sees the model."""
+    (return None to keep the SDK's default conversion); analytics always sees the model.
+    With server.tools=core, a tool outside CORE_TOOLS is not registered at all."""
 
     def deco(fn: F) -> F:
+        if svc.settings.server.tools == "core" and name not in CORE_TOOLS:
+            return fn
+
         @functools.wraps(fn)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
             t0 = time.perf_counter()

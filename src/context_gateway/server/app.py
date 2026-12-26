@@ -35,11 +35,28 @@ injection. Token counts are labelled estimates. The gateway manages context only
 schedule agents.
 """
 
+# server.tools=core: passages of INSTRUCTIONS that name tools core does not register, and their replacements.
+_CORE_REWORDING = {
+    " (project_register remains available)": "",
+    "Use context_search / code_* for exploration, memory_* / project_record_decision to persist durable knowledge.":
+        "Use context_search / code_symbol_lookup / code_find_references for exploration, memory_search for stored knowledge.\n"
+        "Only the core tools are exposed (server.tools=core); tools named elsewhere in results may be unavailable.",
+}
+
+
+def instructions_for(tools: str) -> str:
+    text = INSTRUCTIONS
+    if tools == "core":
+        for passage, replacement in _CORE_REWORDING.items():
+            text = text.replace(passage, replacement)
+    return text
+
+
 TOOL_MODULES = [tools_project, tools_context, tools_memory, tools_code, tools_assembly, tools_tokens]
 
 
 def build_server(svc: Services) -> Any:
-    server = make_server("context-gateway", INSTRUCTIONS)
+    server = make_server("context-gateway", instructions_for(svc.settings.server.tools))
     for mod in TOOL_MODULES:
         mod.register(server, svc)
     resources.register(server, svc)

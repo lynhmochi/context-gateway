@@ -169,6 +169,9 @@ context assembly uses (`context_search` itself returns indexed sources only).
 * **26 tools** (enumerated in SPEC §4) registered by `server/tools_*.py`
   through `gateway_tool`, which runs the synchronous engine code in a worker thread, converts `GatewayError` to a
   clean `ToolError("[CODE] message Hint: …")`, and records a `tool_call` analytics event.
+* `server.tools: core` (default `all`) makes `gateway_tool` skip every tool outside `runtime.CORE_TOOLS` (6 tools), so the
+  others are never registered; `app.instructions_for` rewords the instruction passages that name them. Resources are
+  registered in both modes.
 * **4 resources** (`server/resources.py`): `context-gateway://projects` and
   `context-gateway://project/{project_id}/state|decisions|repository-map`. Metadata only, no file or memory bodies.
 * Every tool has strict Pydantic input validation, bounded limits and typed output. The published schemas omit the

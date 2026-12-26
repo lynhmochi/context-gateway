@@ -15,7 +15,7 @@ from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from .conftest import make_repo
-from .test_server import SPEC_TOOLS
+from .test_server import CORE, SPEC_TOOLS
 
 pytestmark = pytest.mark.slow
 
@@ -307,6 +307,15 @@ async def test_stdio_one_call_start_with_lean_responses(tmp_path: Path, monkeypa
         assert "registered project 'ws'" in text and "text" not in r.structured_content
         state = await call(c, "project_get_state", {"project_id": "ws"})  # the id from the footer works in later calls
         assert state["index"]["files_by_status"]["indexed"] >= 7
+
+
+async def test_stdio_core_tools_from_the_environment(tmp_path: Path, monkeypatch):
+    ws = make_repo(tmp_path / "ws")
+    monkeypatch.setenv("CG_SERVER__TOOLS", "core")
+    async with Client(stdio_client(params(ws))) as c:
+        assert {t.name for t in (await c.list_tools()).tools} == CORE
+        package = await call(c, "context_assemble", {"root_path": str(ws), "task": "fix login password check"})
+        assert "app/auth.py" in package["text"]
 
 
 async def test_stdio_server_with_watch_indexes_new_files(tmp_path: Path):

@@ -188,6 +188,8 @@ class ServerSettings(_Section):
     # structuredContent (no receipt/omitted/timing). Measured on Copilot CLI 1.0.126-4, which forwards the text blocks
     # followed by the compact structuredContent. A host that forwards only structuredContent would not see the package.
     response_detail: Literal["full", "lean"] = "full"
+    # core: register only server/runtime.py CORE_TOOLS, for MCP clients that load every tool definition upfront.
+    tools: Literal["all", "core"] = "all"
 
 
 class Settings(_Section):
