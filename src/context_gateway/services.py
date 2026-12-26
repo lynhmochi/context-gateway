@@ -166,7 +166,7 @@ class Services:
                 else:
                     problems = []
                     if rep.errors:
-                        problems.append(f"{len(rep.errors)} file(s) could not be indexed (see project_get_state)")
+                        problems.append(f"{len(rep.errors)} file(s) could not be indexed (see project_get_state or the project state resource)")
                     if rep.truncated:
                         problems.append("indexing stopped at indexing.max_files; part of the repository is not searchable")
                     self._reconciled[pid] = (time.monotonic(), problems)

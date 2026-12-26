@@ -59,7 +59,7 @@ class SourceReader:
             raise NotFound(
                 f"{rel!r} is not an indexed source of this project",
                 hint="only indexed files are served (ignored, sensitive, binary and oversized files are excluded); "
-                "run project_register / index to refresh",
+                "re-index with context_assemble(root_path=...) or project_register(index=true) (or `context-gateway index`)",
             )
         return row
 

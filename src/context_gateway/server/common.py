@@ -13,7 +13,7 @@ from ..retrieval.types import Filters
 from ..security.untrusted import detect_injection, wrap_untrusted
 from ..services import Services
 
-PID = Annotated[str, Field(description="Project id returned by project_register.", min_length=1, max_length=64)]
+PID = Annotated[str, Field(description="Project id returned by context_assemble(root_path=...) or project registration.", min_length=1, max_length=64)]
 
 
 def wrap_memory(svc: Services, m: dict[str, Any]) -> dict[str, Any]:

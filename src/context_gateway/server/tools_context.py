@@ -131,7 +131,7 @@ def register(server: Any, svc: Services) -> None:
             found = {c.item_id for c in cands}
             not_found = [i for i in item_ids if i not in found]
             if any(i.startswith("mem_") for i in not_found):
-                warnings.append("ids starting with 'mem_' are memories: fetch them with memory_get")
+                warnings.append("ids starting with 'mem_' are memories: fetch them with memory_get, or memory_search with stage='chunk'")
             rendered, meta = render(
                 cands, stage, svc.tokens, wrap=svc.settings.security.wrap_untrusted,
                 max_response_tokens=max_tokens or cfg.max_response_tokens,

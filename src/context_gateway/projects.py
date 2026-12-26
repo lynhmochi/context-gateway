@@ -26,7 +26,7 @@ class ProjectRegistry:
         if row is None:
             raise ProjectNotFound(
                 f"project {project_id!r} is not registered",
-                hint="call project_register first (or `context-gateway init`)",
+                hint="register it with context_assemble(root_path=...) or project_register (or `context-gateway init`)",
             )
         return row
 

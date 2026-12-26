@@ -39,7 +39,7 @@ def change_notices(changes: list[tuple[str, str, str]], resent: set[str]) -> lis
                    + ", ".join(revoked))
     if changed:
         out.append(f"CHANGED - {len(changed)} previously delivered memory(ies) changed status/authority/content and are "
-                   "not re-sent here; re-fetch with memory_get before relying on them: " + ", ".join(changed))
+                   "not re-sent here; re-fetch with memory_get (or memory_search with stage='chunk') before relying on them: " + ", ".join(changed))
     return out
 
 

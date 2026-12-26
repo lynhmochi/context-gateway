@@ -40,7 +40,7 @@ def register(server: Any, svc: Services) -> None:
 
     @gateway_resource(
         server, svc, URI_DECISIONS, "project-decisions",
-        "Active decisions (id, title, status, tags, updated). Content is NOT included: fetch one with memory_get.",
+        "Active decisions (id, title, status, tags, updated). Content is NOT included: fetch one with memory_get, or memory_search with stage='chunk'.",
     )
     def project_decisions(project_id: str) -> dict[str, Any]:
         listing = svc.memory.list(svc.scope(project_id), kinds=["decision"], status="active", limit=100)

@@ -48,7 +48,10 @@ async def test_core_tools_setting_hides_the_other_tools_and_their_guidance(serve
             assert c.session.initialize_result.instructions == INSTRUCTIONS  # default "all" is unchanged
             all_resources = await c.list_resources(), await c.list_resource_templates()
         async with Client(build_server(core_svc), mode="legacy") as c:
-            assert {t.name for t in (await c.list_tools()).tools} == CORE
+            listed = (await c.list_tools()).tools
+            assert {t.name for t in listed} == CORE
+            definitions = json.dumps([[t.description, t.input_schema] for t in listed])
+            assert not [n for n in SPEC_TOOLS - CORE if n in definitions]
             text = c.session.initialize_result.instructions
             assert not [n for n in (*(SPEC_TOOLS - CORE), "code_*", "memory_*") if n in text]
             assert text.partition("\nSecurity:")[1:] == INSTRUCTIONS.partition("\nSecurity:")[1:]
@@ -56,6 +59,8 @@ async def test_core_tools_setting_hides_the_other_tools_and_their_guidance(serve
 
             package = await call(c, "context_assemble", {"root_path": str(repo), "task": "fix login password check"})
             assert package["status"] == "ok" and "app/auth.py" in package["text"]
+            unknown = await c.call_tool("context_search", {"project_id": "nope", "query": "login"})
+            assert unknown.is_error and "context_assemble(root_path=...)" in unknown.content[0].text
             hidden = await c.call_tool("project_get_state", {"project_id": package["project_id"]})
             assert hidden.is_error and "Unknown tool" in hidden.content[0].text
     finally:

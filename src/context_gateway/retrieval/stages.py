@@ -150,7 +150,8 @@ def render(
                 # budget nearly exhausted: degrade to a pointer so the caller can still fetch it explicitly
                 item["representation"] = "index"
                 item["token_estimate"] = cost
-                item["omitted"] = "response token budget reached; request this item_id via context_retrieve (memories: memory_get)"
+                item["omitted"] = ("response token budget reached; request this item_id via context_retrieve "
+                                   "(memories: memory_get, or memory_search with stage='chunk')")
                 omitted.append(c.item_id)
             else:
                 text, cost, cut = fitted

@@ -19,7 +19,7 @@ from .runtime import gateway_tool
 _MAX_OMITTED_SHOWN = 25
 _MAX_OMITTED_COMPACT = 10
 _COMPACT_OMITTED_KEYS = ("item_id", "location", "category", "reason", "tokens_if_included")
-_COMPACT_OMITTED_NOTE = "omitted entries are compact; call context_explain(package_id) or use output='both' for full explanations"
+_COMPACT_OMITTED_NOTE = "omitted entries are compact; use output='both' or call context_explain(package_id) for full explanations"
 
 
 def assemble_response(svc: Services, res: AssembleResult, output: str, extra_notes: Sequence[str] = ()) -> AssembleOut:
@@ -100,7 +100,7 @@ def register(server: Any, svc: Services) -> None:
     def context_assemble(
         *,
         task: Annotated[str, Field(min_length=3, max_length=20_000, description="What the agent must do (also the retrieval query).")],
-        root_path: Annotated[str | None, Field(description="Absolute path of the workspace root. Registers and indexes the project on first use, so no separate project_register call is needed. Use instead of project_id.")] = None,
+        root_path: Annotated[str | None, Field(description="Absolute path of the workspace root. Registers and indexes the project on first use, so no separate registration call is needed. Use instead of project_id.")] = None,
         project_id: Annotated[str | None, Field(min_length=1, max_length=64, description="Registered project id. Omit when root_path is given.")] = None,
         role: Annotated[str | None, Field(max_length=200, description="Subagent role, e.g. 'test writer'. Informational.")] = None,
         profile: Annotated[str, Field(description="Task profile tuning budget allocation and ranking (names listed in the tool description).")] = "general",

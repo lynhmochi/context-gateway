@@ -727,7 +727,7 @@ class AssemblyEngine:
             if lost:
                 warnings.append(
                     f"{len(lost)} decision/constraint/protected memory(ies) could not be included in full within the budget "
-                    f"({', '.join(s.cand.item_id for s in lost[:5])}); raise the budget or fetch them with memory_get"
+                    f"({', '.join(s.cand.item_id for s in lost[:5])}); raise the budget or fetch them with memory_get, or memory_search with stage='chunk'"
                 )
         if not state.placed:
             if final_notices:
